@@ -162,3 +162,7 @@ app/src-tauri      Tauri 2 backend for desktop and Android
 The workflow and ideas are the same: codes, a relay, LAN discovery and resume. The wire protocol is rusp's own, so rusp and croc clients cannot talk to each other.
 There is no public rusp relay: host your own (it's one command) or stay on the local network.
 Not yet implemented: compression, sending from stdin as a file, QR codes, and picking whole folders in the Android app (pick files there).
+
+## License
+
+[MIT](LICENSE)
