@@ -1,0 +1,29 @@
+[package]
+name = "rusp-core"
+description = "Protocol, crypto, relay and transfer engine for rusp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "fs", "time", "sync", "rt", "macros"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+spake2 = "0.4"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+blake3 = "1"
+rand = "0.8"
+bip39 = "2"
+thiserror = "2"
+if-addrs = "0.13"
+socket2 = "0.6"
+dirs = "6"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tempfile = "3"

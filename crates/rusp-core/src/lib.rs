@@ -1,0 +1,36 @@
+//! Core of rusp: an end-to-end encrypted file transfer tool in the spirit of croc.
+//!
+//! The pieces:
+//! - [`code`]: human-friendly code phrases (`1234-word-word-word`) and the room id derived from them.
+//! - [`crypto`]: SPAKE2 key exchange and the ChaCha20-Poly1305 framed channel built on it.
+//! - [`relay`]: the relay server and its client handshake. The relay only pipes ciphertext.
+//! - [`lan`]: direct connections on the local network, found with a UDP broadcast.
+//! - [`transfer`]: the send/receive state machines that frontends (CLI, TUI, app) drive.
+
+pub mod code;
+pub mod config;
+pub mod crypto;
+pub mod error;
+pub mod events;
+pub mod lan;
+pub mod protocol;
+pub mod relay;
+pub mod transfer;
+pub mod transport;
+mod util;
+
+pub use code::Code;
+pub use config::{Overrides, Settings};
+pub use error::{Error, Result};
+pub use events::{Event, EventSink, Via};
+pub use protocol::{FileMeta, Offer};
+pub use transfer::{ReceiveOptions, ReceiveSummary, SendItem, SendRequest, Source, receive, send};
+pub use transport::Options;
+pub use util::{format_bytes, sanitize_rel_path};
+
+/// Default TCP port of a relay and UDP port of LAN discovery.
+pub const DEFAULT_PORT: u16 = 9009;
+
+/// A relay address baked in at compile time with `RUSP_DEFAULT_RELAY=host:port cargo build`.
+/// Without it, rusp works on the local network only until a relay is configured.
+pub const BUILTIN_RELAY: Option<&str> = option_env!("RUSP_DEFAULT_RELAY");

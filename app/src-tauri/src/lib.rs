@@ -1,0 +1,741 @@
+//! Tauri backend: owns the transfer, exposes commands to the Leptos UI and
+//! pushes a full [`Snapshot`] to it (event `state`) whenever anything changes.
+
+#[cfg(target_os = "android")]
+mod android;
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use rusp_core::{
+    Code, Event, Offer, ReceiveOptions, ReceiveSummary, SendRequest, Settings, Source,
+};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::{DialogExt, FilePath};
+use tauri_plugin_fs::FsExt;
+use tokio::sync::oneshot;
+
+const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+// ---------------------------------------------------------------------------
+// What the UI sees
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    #[default]
+    Idle,
+    Waiting,
+    Offer,
+    Transferring,
+    Done,
+    Failed,
+}
+
+#[derive(Serialize, Clone)]
+struct FileView {
+    path: String,
+    size: u64,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct OfferView {
+    count: usize,
+    total: u64,
+    files: Vec<FileView>,
+    more: usize,
+    text: Option<String>,
+}
+
+impl From<&Offer> for OfferView {
+    fn from(o: &Offer) -> Self {
+        const SHOWN: usize = 50;
+        OfferView {
+            count: o.files.len(),
+            total: o.total_size(),
+            files: o
+                .files
+                .iter()
+                .take(SHOWN)
+                .map(|f| FileView {
+                    path: f.path.clone(),
+                    size: f.size,
+                })
+                .collect(),
+            more: o.files.len().saturating_sub(SHOWN),
+            text: o.text.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    phase: Phase,
+    sending: bool,
+    code: Option<String>,
+    message: String,
+    offer: Option<OfferView>,
+    files: usize,
+    total: u64,
+    done: u64,
+    files_done: usize,
+    current: Option<String>,
+    speed: f64,
+    text: Option<String>,
+    saved_to: Option<String>,
+    saved_files: usize,
+    error: Option<String>,
+    warnings: Vec<String>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PickedView {
+    name: String,
+    size: u64,
+    is_dir: bool,
+    count: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SettingsView {
+    relay: String,
+    relay_password: String,
+    lan: bool,
+    download_dir: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    status: Status,
+    picked: Vec<PickedView>,
+    settings: SettingsView,
+    mobile: bool,
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum PickedSource {
+    Path(PathBuf),
+    /// A `content://` URI on Android.
+    Uri(FilePath),
+}
+
+struct Picked {
+    view: PickedView,
+    source: PickedSource,
+}
+
+#[derive(Default)]
+struct Inner {
+    picked: Vec<Picked>,
+    status: Status,
+    task: Option<tauri::async_runtime::JoinHandle<()>>,
+    decision: Option<oneshot::Sender<bool>>,
+    /// Bumped on every new transfer and on cancel, so stale events are ignored.
+    generation: u64,
+    samples: VecDeque<(Instant, u64)>,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    download_dir: PathBuf,
+}
+
+struct AppState(Mutex<Inner>);
+
+fn snapshot(inner: &Inner) -> Snapshot {
+    let s = &inner.settings;
+    Snapshot {
+        status: inner.status.clone(),
+        picked: inner.picked.iter().map(|p| p.view.clone()).collect(),
+        settings: SettingsView {
+            relay: s.relay.clone().unwrap_or_default(),
+            relay_password: s.relay_password.clone().unwrap_or_default(),
+            lan: s.lan,
+            download_dir: inner.download_dir.display().to_string(),
+        },
+        mobile: MOBILE,
+    }
+}
+
+fn publish(app: &AppHandle) {
+    let snap = snapshot(&app.state::<AppState>().0.lock().unwrap());
+    let _ = app.emit("state", snap);
+}
+
+/// Run `f` on the state if `generation` is still current, then publish.
+fn update(app: &AppHandle, generation: u64, f: impl FnOnce(&mut Inner)) {
+    {
+        let state = app.state::<AppState>();
+        let mut inner = state.0.lock().unwrap();
+        if inner.generation != generation {
+            return;
+        }
+        f(&mut inner);
+    }
+    publish(app);
+}
+
+fn apply_event(inner: &mut Inner, ev: Event) {
+    let st = &mut inner.status;
+    match ev {
+        Event::Waiting { relay, lan_port } => {
+            st.message = match (relay, lan_port) {
+                (Some(_), Some(_)) => {
+                    "Waiting for the receiver on the local network and the relay…".into()
+                }
+                (Some(_), None) => "Waiting for the receiver on the relay…".into(),
+                (None, _) => "Waiting for the receiver on the local network…".into(),
+            }
+        }
+        Event::Searching => st.message = "Looking for the sender…".into(),
+        Event::Warning { message } => st.warnings.push(message),
+        Event::Connected { via } => st.message = format!("Connected via {via}"),
+        Event::Started { files, total } => {
+            st.phase = Phase::Transferring;
+            st.files = files;
+            st.total = total;
+            st.message = "Transferring…".into();
+        }
+        Event::FileStarted { path, .. } => st.current = Some(path),
+        Event::Progress { done, .. } => {
+            st.done = done;
+            let now = Instant::now();
+            inner.samples.push_back((now, done));
+            while inner
+                .samples
+                .front()
+                .is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(3))
+            {
+                inner.samples.pop_front();
+            }
+            if let (Some((t0, b0)), Some((t1, b1))) = (inner.samples.front(), inner.samples.back())
+            {
+                let dt = t1.duration_since(*t0).as_secs_f64();
+                if dt > 0.3 {
+                    st.speed = (b1 - b0) as f64 / dt;
+                }
+            }
+        }
+        Event::FileDone { .. } => st.files_done += 1,
+        Event::Finished => {}
+    }
+}
+
+fn finish(app: &AppHandle, generation: u64, result: rusp_core::Result<Option<ReceiveSummary>>) {
+    #[cfg(target_os = "android")]
+    if let Ok(Some(summary)) = &result {
+        android::scan_media(
+            app,
+            summary
+                .files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+        );
+    }
+    update(app, generation, |inner| {
+        inner.task = None;
+        inner.decision = None;
+        let st = &mut inner.status;
+        st.current = None;
+        match result {
+            Ok(None) => {
+                st.phase = Phase::Done;
+                st.message = "Sent".into();
+            }
+            Ok(Some(summary)) => {
+                st.phase = Phase::Done;
+                st.saved_files = summary.files.len();
+                st.text = summary.text;
+                st.message = "Received".into();
+            }
+            // Declining is the user's own choice, not a failure: just go back.
+            Err(rusp_core::Error::Declined(_)) if !st.sending => *st = Status::default(),
+            Err(e) => {
+                st.phase = Phase::Failed;
+                st.error = Some(e.to_string());
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Platform bits
+// ---------------------------------------------------------------------------
+
+fn settings_path(app: &AppHandle) -> Option<PathBuf> {
+    if MOBILE {
+        app.path()
+            .app_config_dir()
+            .ok()
+            .map(|d| d.join("config.json"))
+    } else {
+        // Shared with the `rusp` CLI and TUI.
+        Settings::default_path()
+    }
+}
+
+fn resolve_download_dir(app: &AppHandle, settings: &Settings) -> PathBuf {
+    if let Some(dir) = &settings.download_dir {
+        return dir.clone();
+    }
+    if cfg!(target_os = "android") {
+        let public = PathBuf::from("/storage/emulated/0/Download/Rusp");
+        if writable(&public) {
+            return public;
+        }
+        if let Ok(dir) = app.path().app_data_dir() {
+            return dir.join("received");
+        }
+    }
+    settings.download_dir()
+}
+
+fn writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(".rusp-probe");
+    let ok = std::fs::create_dir_all(dir).is_ok() && std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+fn read_options() -> tauri_plugin_fs::OpenOptions {
+    let mut o = tauri_plugin_fs::OpenOptions::new();
+    o.read(true);
+    o
+}
+
+fn describe_path(path: PathBuf) -> Result<Picked, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let (size, count) = if meta.is_dir() {
+        let mut probe = SendRequest::default();
+        probe.add_path(&path).map_err(|e| e.to_string())?;
+        (probe.total_size(), probe.files.len())
+    } else {
+        (meta.len(), 1)
+    };
+    Ok(Picked {
+        view: PickedView {
+            name,
+            size,
+            is_dir: meta.is_dir(),
+            count,
+        },
+        source: PickedSource::Path(path),
+    })
+}
+
+/// Display name and size of a `content://` URI.
+fn content_info(app: &AppHandle, uri: &str) -> Option<(String, Option<u64>)> {
+    #[cfg(target_os = "android")]
+    return android::query_name_size(app, uri);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, uri);
+        None
+    }
+}
+
+fn describe(app: &AppHandle, fp: FilePath) -> Result<Picked, String> {
+    match fp {
+        FilePath::Path(p) => describe_path(p),
+        FilePath::Url(u) if u.scheme() == "file" => {
+            describe_path(u.to_file_path().map_err(|_| format!("bad file URL {u}"))?)
+        }
+        FilePath::Url(u) => {
+            let (name, size) = content_info(app, u.as_str()).unwrap_or_else(|| {
+                let last = u
+                    .path_segments()
+                    .and_then(|mut s| s.next_back())
+                    .unwrap_or("file");
+                (
+                    last.rsplit(['/', ':', '%'])
+                        .next()
+                        .unwrap_or("file")
+                        .to_string(),
+                    None,
+                )
+            });
+            let fp = FilePath::Url(u);
+            let size = match size {
+                Some(s) => s,
+                None => app
+                    .fs()
+                    .open(fp.clone(), read_options())
+                    .and_then(|f| f.metadata())
+                    .map(|m| m.len())
+                    .map_err(|e| format!("cannot read {name}: {e}"))?,
+            };
+            Ok(Picked {
+                view: PickedView {
+                    name,
+                    size,
+                    is_dir: false,
+                    count: 1,
+                },
+                source: PickedSource::Uri(fp),
+            })
+        }
+    }
+}
+
+fn add_picked(app: &AppHandle, items: Vec<Picked>) {
+    {
+        let state = app.state::<AppState>();
+        let mut inner = state.0.lock().unwrap();
+        for item in items {
+            let dup = inner
+                .picked
+                .iter()
+                .any(|p| match (&p.source, &item.source) {
+                    (PickedSource::Path(a), PickedSource::Path(b)) => a == b,
+                    (PickedSource::Uri(a), PickedSource::Uri(b)) => a.to_string() == b.to_string(),
+                    _ => false,
+                });
+            if !dup {
+                inner.picked.push(item);
+            }
+        }
+    }
+    publish(app);
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_snapshot(state: State<AppState>) -> Snapshot {
+    snapshot(&state.0.lock().unwrap())
+}
+
+#[tauri::command]
+async fn pick_files(app: AppHandle) -> Result<(), String> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog().file().pick_files(move |files| {
+        let _ = tx.send(files);
+    });
+    let Some(files) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    let app2 = app.clone();
+    let items = tauri::async_runtime::spawn_blocking(move || {
+        files
+            .into_iter()
+            .map(|f| describe(&app2, f))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    add_picked(&app, items);
+    Ok(())
+}
+
+/// Ask for a folder (desktop only: mobile dialogs can't pick folders).
+async fn ask_folder(app: &AppHandle) -> Result<Option<FilePath>, String> {
+    #[cfg(desktop)]
+    {
+        let (tx, rx) = oneshot::channel();
+        app.dialog().file().pick_folder(move |dir| {
+            let _ = tx.send(dir);
+        });
+        rx.await.map_err(|e| e.to_string())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err("Folders can't be picked on this platform yet; pick files instead.".into())
+    }
+}
+
+#[tauri::command]
+async fn pick_folder(app: AppHandle) -> Result<(), String> {
+    let Some(dir) = ask_folder(&app).await? else {
+        return Ok(());
+    };
+    let app2 = app.clone();
+    let item = tauri::async_runtime::spawn_blocking(move || describe(&app2, dir))
+        .await
+        .map_err(|e| e.to_string())??;
+    add_picked(&app, vec![item]);
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_picked(app: AppHandle, state: State<AppState>, index: usize) {
+    {
+        let mut inner = state.0.lock().unwrap();
+        if index < inner.picked.len() {
+            inner.picked.remove(index);
+        }
+    }
+    publish(&app);
+}
+
+#[tauri::command]
+async fn start_send(app: AppHandle, text: Option<String>) -> Result<String, String> {
+    // Walking picked folders can take a while: do it off the main thread.
+    let picked: Vec<(PickedView, PickedSource)> = {
+        let state = app.state::<AppState>();
+        let inner = state.0.lock().unwrap();
+        if inner.task.is_some() {
+            return Err("A transfer is already running.".into());
+        }
+        inner
+            .picked
+            .iter()
+            .map(|p| (p.view.clone(), p.source.clone()))
+            .collect()
+    };
+    let app2 = app.clone();
+    let req = tauri::async_runtime::spawn_blocking(move || {
+        let mut req = SendRequest {
+            text: text.filter(|t| !t.trim().is_empty()),
+            ..Default::default()
+        };
+        for (view, source) in picked {
+            match source {
+                PickedSource::Path(path) => req.add_path(&path).map_err(|e| e.to_string())?,
+                PickedSource::Uri(fp) => {
+                    let app = app2.clone();
+                    let source = Source::opener(move || app.fs().open(fp.clone(), read_options()));
+                    req.add_file(view.name, view.size, source)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok::<_, String>(req)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if req.is_empty() {
+        return Err("Add some files or type a message first.".into());
+    }
+
+    let state = app.state::<AppState>();
+    let mut inner = state.0.lock().unwrap();
+    if inner.task.is_some() {
+        return Err("A transfer is already running.".into());
+    }
+    #[cfg(target_os = "android")]
+    android::acquire_multicast_lock(&app);
+    let code = Code::generate(rusp_core::code::DEFAULT_WORDS);
+    let opts = inner.settings.options();
+    inner.generation += 1;
+    let generation = inner.generation;
+    inner.samples.clear();
+    inner.status = Status {
+        phase: Phase::Waiting,
+        sending: true,
+        code: Some(code.to_string()),
+        message: "Starting…".into(),
+        ..Default::default()
+    };
+    let code_str = code.to_string();
+    let app2 = app.clone();
+    inner.task = Some(tauri::async_runtime::spawn(async move {
+        let sink_app = app2.clone();
+        let sink = move |e: Event| update(&sink_app, generation, |inner| apply_event(inner, e));
+        let r = rusp_core::send(&opts, &code, req, &sink).await;
+        finish(&app2, generation, r.map(|()| None));
+    }));
+    drop(inner);
+    publish(&app);
+    Ok(code_str)
+}
+
+#[tauri::command]
+fn start_receive(app: AppHandle, state: State<AppState>, code: String) -> Result<(), String> {
+    let code = Code::parse(&code).map_err(|e| e.to_string())?;
+    let mut inner = state.0.lock().unwrap();
+    if inner.task.is_some() {
+        return Err("A transfer is already running.".into());
+    }
+    let out_dir = inner.download_dir.clone();
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+    let opts = inner.settings.options();
+    inner.generation += 1;
+    let generation = inner.generation;
+    inner.samples.clear();
+    inner.status = Status {
+        phase: Phase::Waiting,
+        sending: false,
+        code: Some(code.to_string()),
+        message: "Looking for the sender…".into(),
+        saved_to: Some(out_dir.display().to_string()),
+        ..Default::default()
+    };
+    let app2 = app.clone();
+    inner.task = Some(tauri::async_runtime::spawn(async move {
+        let sink_app = app2.clone();
+        let sink = move |e: Event| update(&sink_app, generation, |inner| apply_event(inner, e));
+        let offer_app = app2.clone();
+        let decide = move |offer: Offer| async move {
+            let (tx, rx) = oneshot::channel();
+            update(&offer_app, generation, |inner| {
+                inner.decision = Some(tx);
+                inner.status.phase = Phase::Offer;
+                inner.status.offer = Some(OfferView::from(&offer));
+                inner.status.message = "Incoming transfer".into();
+            });
+            rx.await.unwrap_or(false)
+        };
+        let ropts = ReceiveOptions {
+            out_dir,
+            overwrite: false,
+        };
+        let r = rusp_core::receive(&opts, &code, &ropts, &sink, decide).await;
+        finish(&app2, generation, r.map(Some));
+    }));
+    drop(inner);
+    publish(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn respond(app: AppHandle, state: State<AppState>, accept: bool) {
+    {
+        let mut inner = state.0.lock().unwrap();
+        if let Some(tx) = inner.decision.take() {
+            let _ = tx.send(accept);
+            if accept {
+                inner.status.phase = Phase::Transferring;
+                inner.status.message = "Starting…".into();
+            }
+        }
+    }
+    publish(&app);
+}
+
+#[tauri::command]
+fn cancel(app: AppHandle, state: State<AppState>) {
+    {
+        let mut inner = state.0.lock().unwrap();
+        inner.generation += 1;
+        if let Some(task) = inner.task.take() {
+            task.abort();
+        }
+        inner.decision = None;
+        inner.status = Status::default();
+    }
+    publish(&app);
+}
+
+/// Leave the finished/failed screen. Keeps the picked files after a failed send.
+#[tauri::command]
+fn dismiss(app: AppHandle, state: State<AppState>) {
+    {
+        let mut inner = state.0.lock().unwrap();
+        if inner.task.is_none() {
+            if inner.status.sending && inner.status.phase == Phase::Done {
+                inner.picked.clear();
+            }
+            inner.status = Status::default();
+        }
+    }
+    publish(&app);
+}
+
+#[tauri::command]
+fn save_settings(
+    app: AppHandle,
+    state: State<AppState>,
+    settings: SettingsView,
+) -> Result<(), String> {
+    let saved = {
+        let mut inner = state.0.lock().unwrap();
+        let opt = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+        let mut new = Settings {
+            relay: opt(&settings.relay),
+            relay_password: opt(&settings.relay_password),
+            lan: settings.lan,
+            download_dir: inner.settings.download_dir.clone(),
+        };
+        if !MOBILE {
+            new.download_dir = opt(&settings.download_dir).map(PathBuf::from);
+        }
+        inner.download_dir = resolve_download_dir(&app, &new);
+        inner.settings = new;
+        match &inner.settings_path {
+            Some(p) => inner
+                .settings
+                .save(p)
+                .map_err(|e| format!("Could not save settings: {e}")),
+            None => Ok(()),
+        }
+    };
+    publish(&app);
+    saved
+}
+
+#[tauri::command]
+async fn pick_download_dir(app: AppHandle) -> Result<Option<String>, String> {
+    Ok(ask_folder(&app)
+        .await?
+        .and_then(|d| d.into_path().ok())
+        .map(|p| p.display().to_string()))
+}
+
+#[tauri::command]
+fn open_downloads(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = state.0.lock().unwrap().download_dir.clone();
+    app.opener()
+        .open_path(dir.display().to_string(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let handle = app.handle();
+            let settings_path = settings_path(handle);
+            let settings = settings_path
+                .as_deref()
+                .and_then(|p| Settings::load(p).ok())
+                .unwrap_or_default();
+            let download_dir = resolve_download_dir(handle, &settings);
+            app.manage(AppState(Mutex::new(Inner {
+                settings,
+                settings_path,
+                download_dir,
+                ..Default::default()
+            })));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_snapshot,
+            pick_files,
+            pick_folder,
+            remove_picked,
+            start_send,
+            start_receive,
+            respond,
+            cancel,
+            dismiss,
+            save_settings,
+            pick_download_dir,
+            open_downloads,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running the Rusp app");
+}

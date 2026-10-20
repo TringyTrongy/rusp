@@ -1,0 +1,13 @@
+[package]
+name = "rusp-tui"
+description = "Terminal user interface for rusp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusp-core = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+anyhow = { workspace = true }
+ratatui = "0.30"

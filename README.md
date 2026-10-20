@@ -1,0 +1,164 @@
+# rusp
+
+Send files, folders and text between computers and phones, end-to-end encrypted.
+A [croc](https://github.com/schollz/croc)-style tool written entirely in Rust, with:
+
+- **`rusp` CLI**: `rusp send` / `rusp <code>` / `rusp relay` (Windows, Linux, macOS)
+- **Terminal UI**: run `rusp` with no arguments, with a file browser, live progress and accept/decline prompts
+- **Desktop and Android app**: Tauri 2 with a Leptos (Rust → WASM) UI
+
+```text
+$ rusp send report.pdf photos/
+Sending 214 files (700.0 MiB)
+Code is: 4821-orbit-velvet-candle
+
+On the other device run:
+    rusp 4821-orbit-velvet-candle
+```
+
+## Features
+
+- **Short codes** like `4821-orbit-velvet-candle` (4 digits + 3 of the 2048 BIP-39 words). Spaces or dashes, any case.
+- **End-to-end encryption.** The code feeds a SPAKE2 key exchange, so a wrong guess fails immediately and gives an attacker exactly one online try. Every frame is sealed with ChaCha20-Poly1305 using per-direction keys.
+- **Local network first.** The receiver broadcasts on the LAN and connects directly when the sender is nearby. Otherwise both meet at a relay, which only ever sees ciphertext.
+- **Folders, multiple files and text messages.** Empty directories are preserved.
+- **Resume.** Interrupted downloads stay as `name.rusp-part`. The next transfer of the same file continues where it stopped, after verifying the partial data matches (BLAKE3).
+- **Integrity.** Each file is hashed with BLAKE3 on both ends.
+- **Safe receiving.** Paths are sanitised: no `..`, absolute paths or Windows reserved names. Existing files are never overwritten; new ones are saved as `name (1).ext` unless you pass `--overwrite`.
+- **Self-hostable relay** with an optional password.
+
+## Install / build
+
+You need [Rust](https://rustup.rs) 1.90 or newer.
+
+```bash
+cargo build --release          # builds target/release/rusp (CLI + TUI + relay)
+cargo test                     # unit + end-to-end tests
+```
+
+### Desktop app (Windows, Linux, macOS)
+
+```bash
+cargo install tauri-cli --version "^2" --locked
+cargo install trunk --locked
+rustup target add wasm32-unknown-unknown
+cd app
+cargo tauri dev                # run with hot reload
+cargo tauri build              # installers in target/release/bundle/
+```
+
+On Linux, install the WebKitGTK build dependencies first. On Debian/Ubuntu:
+`sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev`.
+
+### Android app
+
+You need the Android SDK and NDK (Android Studio installs both), plus JDK 17 or newer.
+
+```bash
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
+export ANDROID_HOME=$HOME/Android/Sdk
+export NDK_HOME=$ANDROID_HOME/ndk/<version>
+cd app
+cargo tauri android dev                          # run on a connected device or emulator
+cargo tauri android build --apk --target aarch64 # release APK for arm64 phones
+```
+
+On Windows, `cargo tauri android build` needs **Developer Mode** (Settings → System → For developers), because it symlinks the native library into the Gradle project.
+Without Developer Mode, run `.\scripts\android-apk.ps1 -DebugSign`. It copies the library instead and leaves a test-signed APK in `dist/`.
+
+A release APK must be signed before it installs. For testing you can sign it with the debug key:
+
+```bash
+apksigner sign --ks ~/.android/debug.keystore --ks-pass pass:android \
+  --out rusp.apk app/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+```
+
+For distribution, create your own keystore and configure it in `app/src-tauri/gen/android/app/build.gradle.kts`.
+See [Tauri's signing guide](https://v2.tauri.app/distribute/sign/android/).
+
+## Usage
+
+```bash
+rusp send file.zip folder/            # send files and folders
+rusp send --text "the wifi password"  # send text (use "-" to read stdin)
+rusp send --code 1234-my-own-phrase x # choose the code yourself
+rusp 4821-orbit-velvet-candle         # receive (same as `rusp receive …`)
+rusp receive -o ~/inbox -y            # choose the folder, skip the prompt
+rusp                                   # interactive terminal UI
+```
+
+Received text goes to stdout, so `rusp <code> > note.txt` works. Ctrl+C during a receive keeps the partial files, so you can resume later.
+Codes in a command line are visible to other users of the same machine. On shared machines, run `rusp receive` without a code to be prompted, or set `RUSP_CODE`.
+
+### Relays
+
+Without a relay, both devices must be on the same local network. To transfer across the internet, run a relay anywhere both sides can reach, such as a small VPS:
+
+```bash
+rusp relay                                 # listens on 0.0.0.0:9009
+rusp relay --listen [::]:9009 --password s3cret
+```
+
+Then point clients at it, once:
+
+```bash
+rusp config --relay relay.example.com:9009 --relay-pass s3cret
+```
+
+Or use `--relay` and `--relay-pass` per command, or the `RUSP_RELAY` and `RUSP_RELAY_PASS` environment variables. In the app, set it under **Settings**.
+To ship binaries that already know your relay, build with `RUSP_DEFAULT_RELAY=relay.example.com:9009 cargo build --release`.
+
+A minimal systemd unit for the relay:
+
+```ini
+[Unit]
+Description=rusp relay
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/rusp relay --listen 0.0.0.0:9009
+Environment=RUSP_RELAY_PASS=s3cret
+DynamicUser=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Open TCP 9009 on the relay host. For LAN discovery, UDP 9009 must be reachable between devices on the local network. The CLI, the TUI and the desktop app share one config file: `rusp config` prints its path.
+
+## How it works
+
+```text
+sender                         relay / LAN                        receiver
+  │ room = SHA-256(first two code segments)                          │
+  ├──────────── join(room, sender) ──▶│◀── join(room, receiver) ─────┤  (or direct LAN connection)
+  │◀═══════════════════════ SPAKE2(full code) ══════════════════════▶│
+  │◀══════════════════ HMAC key confirmation ═══════════════════════▶│  wrong code → stops here
+  ├── Offer{files, text} ──────────────────────────────────────────▶ │
+  │◀─────────────────────────────────── Accept{resume points} ───────┤  user confirms
+  ├── FileStart, data…, FileEnd{blake3} (per file) ────────────────▶ │
+  ├── Done ────────────────────────────────────────────────────────▶ │
+  │◀──────────────────────────────────────────────────── Finished ───┤
+```
+
+- Only the hashed nameplate (`4821-orbit`) is ever visible to the relay or the LAN. The rest of the code never leaves either device; it is only used in SPAKE2.
+- After SPAKE2, HKDF-SHA256 derives a key for each direction and a confirmation key. Frames are `u32 length ‖ ChaCha20-Poly1305(kind ‖ payload)`, with the frame counter as the nonce.
+- The relay pairs one sender with one receiver per room, sends keepalives while they wait, then just copies bytes.
+- LAN discovery: the receiver broadcasts `RUSPQRY1 ‖ room` on UDP 9009. The sender replies with its TCP port and the receiver connects directly.
+
+## Project layout
+
+```text
+crates/rusp-core   protocol, crypto, relay (client + server), LAN discovery, transfer engine
+crates/rusp-cli    the `rusp` binary: send / receive / relay / config / tui
+crates/rusp-tui    ratatui terminal UI
+app/               Leptos frontend (Rust → WASM, built by Trunk)
+app/src-tauri      Tauri 2 backend for desktop and Android
+```
+
+## Compared with croc
+
+The workflow and ideas are the same: codes, a relay, LAN discovery and resume. The wire protocol is rusp's own, so rusp and croc clients cannot talk to each other.
+There is no public rusp relay: host your own (it's one command) or stay on the local network.
+Not yet implemented: compression, sending from stdin as a file, QR codes, and picking whole folders in the Android app (pick files there).

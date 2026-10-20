@@ -1,0 +1,589 @@
+use std::time::Duration;
+
+use ratatui::prelude::*;
+use ratatui::widgets::{Block, BorderType, Clear, LineGauge, List, ListItem, Paragraph, Wrap};
+use rusp_core::format_bytes;
+
+use crate::input::TextField;
+use crate::{App, HOME_ITEMS, Screen, SettingsForm, Transfer, plural};
+
+const ACCENT: Color = Color::Cyan;
+const MUTED: Color = Color::DarkGray;
+const OK: Color = Color::Green;
+const BAD: Color = Color::Red;
+const WARN: Color = Color::Yellow;
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const LOGO: [&str; 3] = ["┬─┐┬ ┬┌─┐┌─┐", "├┬┘│ │└─┐├─┘", "┴└─└─┘└─┘┴  "];
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    draw_header(f, header, app);
+    let hints = match &mut app.screen {
+        Screen::Home { sel } => {
+            draw_home(f, body, *sel);
+            "↑↓ move · Enter select · s send · r receive · q quit"
+        }
+        Screen::Browse(b) => {
+            draw_browser(f, body, b);
+            if b.goto.is_some() {
+                "Enter go · Esc cancel"
+            } else {
+                "↑↓ move · → open · ← up · Space select · a all · . hidden · g go to · s send · Esc back"
+            }
+        }
+        Screen::Text(field) => {
+            draw_prompt(f, body, " Send text ", "Message to send:", field, None);
+            "Enter send · Esc back"
+        }
+        Screen::Code { field, error } => {
+            draw_prompt(
+                f,
+                body,
+                " Receive ",
+                "Enter the code from the sender:",
+                field,
+                error.as_deref(),
+            );
+            "Enter receive · Esc back · Ctrl+U clear"
+        }
+        Screen::Settings(form) => {
+            draw_settings(f, body, form);
+            if form.editing {
+                "Enter done · Esc done"
+            } else {
+                "↑↓ move · Enter edit/toggle · s save · Esc back"
+            }
+        }
+        Screen::Transfer(t) => {
+            draw_transfer(f, body, t, app.tick);
+            if t.decision.is_some() {
+                "y accept · n decline"
+            } else if t.running() {
+                "Esc cancel"
+            } else {
+                "Enter back to menu"
+            }
+        }
+    };
+    let footer_line = match &app.flash {
+        Some(msg) => Line::from(format!(" {msg}")).fg(WARN),
+        None => Line::from(format!(" {hints}")).fg(MUTED),
+    };
+    f.render_widget(footer_line, footer);
+}
+
+fn draw_header(f: &mut Frame, area: Rect, app: &App) {
+    let opts = app.options();
+    let mut route = Vec::new();
+    if opts.lan {
+        route.push("LAN".to_string());
+    }
+    if let Some(r) = &opts.relay {
+        route.push(format!("relay {r}"));
+    }
+    let route = if route.is_empty() {
+        "no route configured".into()
+    } else {
+        route.join(" + ")
+    };
+    let left = Line::from(vec![
+        " rusp ".bold().fg(Color::Black).bg(ACCENT),
+        "  end-to-end encrypted file transfer".fg(MUTED),
+    ]);
+    f.render_widget(left, area);
+    f.render_widget(
+        Line::from(format!("{route} ")).fg(MUTED).right_aligned(),
+        area,
+    );
+}
+
+fn panel(title: &str) -> Block<'_> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(MUTED))
+        .title(Line::from(title).bold().fg(ACCENT))
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+fn fit(s: &str, width: usize) -> String {
+    let n = s.chars().count();
+    if n <= width {
+        format!("{s:<width$}")
+    } else if width > 1 {
+        let mut t: String = s.chars().take(width - 1).collect();
+        t.push('…');
+        t
+    } else {
+        String::new()
+    }
+}
+
+fn fmt_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+fn draw_home(f: &mut Frame, area: Rect, sel: usize) {
+    let box_area = centered(area, 44, 14);
+    f.render_widget(panel(""), box_area);
+    let inner = box_area.inner(Margin::new(2, 1));
+    let [logo, tagline, _, menu] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    let logo_lines: Vec<Line> = LOGO
+        .iter()
+        .map(|l| Line::from(*l).bold().fg(ACCENT))
+        .collect();
+    f.render_widget(Paragraph::new(logo_lines).centered(), logo);
+    f.render_widget(
+        Line::from("send anything, anywhere").fg(MUTED).centered(),
+        tagline,
+    );
+
+    let keys = ["s", "t", "r", "", "q"];
+    let items: Vec<ListItem> = HOME_ITEMS
+        .iter()
+        .zip(keys)
+        .enumerate()
+        .map(|(i, (label, key))| {
+            let selected = i == sel;
+            let marker = if selected { "› " } else { "  " };
+            let style = if selected {
+                Style::new().bold().fg(ACCENT)
+            } else {
+                Style::new()
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{marker}{label:<22}"), style),
+                Span::styled(key.to_string(), Style::new().fg(MUTED)),
+            ]))
+        })
+        .collect();
+    f.render_widget(List::new(items), menu.inner(Margin::new(6, 0)));
+}
+
+fn draw_browser(f: &mut Frame, area: Rect, b: &mut crate::browser::Browser) {
+    let [list_area, side] =
+        Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)]).areas(area);
+
+    let title = match &b.dir {
+        Some(d) => format!(" {} ", d.display()),
+        None => " Drives ".into(),
+    };
+    let block = panel(&title);
+    let inner = block.inner(list_area);
+    f.render_widget(block, list_area);
+
+    let [list_rect, status_rect] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(if b.goto.is_some() || b.error.is_some() {
+            1
+        } else {
+            0
+        }),
+    ])
+    .areas(inner);
+
+    let width = list_rect.width as usize;
+    let name_w = width.saturating_sub(4 + 11);
+    let items: Vec<ListItem> = b
+        .entries
+        .iter()
+        .map(|e| {
+            let marked = b.marked.contains(&e.path);
+            let mark = if marked {
+                Span::styled("● ", Style::new().fg(OK))
+            } else {
+                Span::raw("  ")
+            };
+            let (name, size, style) = if e.is_dir {
+                (
+                    format!("{}/", e.name),
+                    String::new(),
+                    Style::new().fg(ACCENT),
+                )
+            } else {
+                (e.name.clone(), format_bytes(e.size), Style::new())
+            };
+            ListItem::new(Line::from(vec![
+                mark,
+                Span::styled(fit(&name, name_w), style),
+                Span::styled(format!(" {size:>10}"), Style::new().fg(MUTED)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items).highlight_style(Style::new().bg(Color::Rgb(40, 44, 52)).bold());
+    f.render_stateful_widget(list, list_rect, &mut b.state);
+    if b.entries.is_empty() && b.error.is_none() {
+        f.render_widget(Line::from("  (empty)").fg(MUTED), list_rect);
+    }
+
+    if let Some(field) = &b.goto {
+        let label = "Go to: ";
+        let (text, cursor) = field.view(
+            (status_rect.width as usize).saturating_sub(label.len()),
+            false,
+        );
+        f.render_widget(Line::from(vec![label.fg(ACCENT), text.into()]), status_rect);
+        f.set_cursor_position((status_rect.x + (label.len() + cursor) as u16, status_rect.y));
+    } else if let Some(err) = &b.error {
+        f.render_widget(Line::from(err.as_str()).fg(BAD), status_rect);
+    }
+
+    // Selection summary.
+    let block = panel(" Selected ");
+    let inner = block.inner(side);
+    f.render_widget(block, side);
+    let files: u64 = b
+        .marked
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum();
+    let dirs = b.marked.iter().filter(|p| p.is_dir()).count();
+    let mut lines = Vec::new();
+    if b.marked.is_empty() {
+        lines.push(Line::from("Nothing selected.").fg(MUTED));
+        lines.push(Line::from(""));
+        lines.push(Line::from("Space marks files and folders."));
+        lines.push(Line::from("s sends the marked items, or the"));
+        lines.push(Line::from("highlighted one if none are marked."));
+    } else {
+        let mut summary = plural(b.marked.len() - dirs, "file");
+        if dirs > 0 {
+            summary.push_str(&format!(", {}", plural(dirs, "folder")));
+        }
+        lines.push(Line::from(summary).bold());
+        lines.push(Line::from(format!("{} in files", format_bytes(files))).fg(MUTED));
+        lines.push(Line::from(""));
+        let w = inner.width as usize;
+        for p in b
+            .marked
+            .iter()
+            .take(inner.height.saturating_sub(3) as usize)
+        {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string());
+            let name = if p.is_dir() { format!("{name}/") } else { name };
+            lines.push(Line::from(fit(&format!("• {name}"), w)));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_prompt(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    label: &str,
+    field: &TextField,
+    error: Option<&str>,
+) {
+    let box_area = centered(area, 70, 8);
+    f.render_widget(Clear, box_area);
+    let block = panel(title);
+    let inner = block.inner(box_area).inner(Margin::new(1, 1));
+    f.render_widget(block, box_area);
+    let [l, input, _, err] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    f.render_widget(Line::from(label), l);
+    let (text, cursor) = field.view(input.width.saturating_sub(2) as usize, false);
+    f.render_widget(Line::from(vec!["› ".fg(ACCENT), text.bold()]), input);
+    f.set_cursor_position((input.x + 2 + cursor as u16, input.y));
+    if let Some(e) = error {
+        f.render_widget(Line::from(e).fg(BAD), err);
+    }
+}
+
+fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
+    let box_area = centered(area, 78, 14);
+    let block = panel(" Settings ");
+    let inner = block.inner(box_area).inner(Margin::new(1, 1));
+    f.render_widget(block, box_area);
+    let rows = Layout::vertical([Constraint::Length(2); 5]).split(inner);
+    let label_w = 18usize;
+    let value_w = (inner.width as usize).saturating_sub(label_w + 2);
+
+    // (label, text field and whether to mask it, help)
+    type Row<'a> = (&'a str, Option<(&'a TextField, bool)>, &'a str);
+    let entries: [Row; SettingsForm::ROWS] = [
+        (
+            "Relay",
+            Some((&form.relay, false)),
+            "host:port; empty = local network only",
+        ),
+        (
+            "Relay password",
+            Some((&form.password, true)),
+            "only if the relay requires one",
+        ),
+        ("LAN discovery", None, "try a direct connection first"),
+        (
+            "Download folder",
+            Some((&form.download, false)),
+            "where received files are saved",
+        ),
+    ];
+    for (i, (label, field, help)) in entries.iter().enumerate() {
+        let selected = form.sel == i;
+        let style = if selected {
+            Style::new().bold().fg(ACCENT)
+        } else {
+            Style::new()
+        };
+        let marker = if selected { "› " } else { "  " };
+        let row = rows[i];
+        let (value, cursor) = match field {
+            Some((f, mask)) => {
+                let (v, c) = f.view(value_w, *mask);
+                (
+                    if v.is_empty() && !(selected && form.editing) {
+                        "—".to_string()
+                    } else {
+                        v
+                    },
+                    Some(c),
+                )
+            }
+            None => ((if form.lan { "on" } else { "off" }).to_string(), None),
+        };
+        f.render_widget(
+            Line::from(vec![
+                Span::styled(format!("{marker}{:<w$}", label, w = label_w - 2), style),
+                Span::raw(value),
+            ]),
+            row,
+        );
+        f.render_widget(
+            Line::from(format!("{:w$}{help}", "", w = label_w)).fg(MUTED),
+            Rect {
+                y: row.y + 1,
+                height: 1,
+                ..row
+            },
+        );
+        if selected
+            && form.editing
+            && let Some(c) = cursor
+        {
+            f.set_cursor_position((row.x + label_w as u16 + c as u16, row.y));
+        }
+    }
+    if let Some(msg) = &form.message {
+        f.render_widget(Line::from(msg.as_str()).fg(OK), rows[4]);
+    }
+}
+
+fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
+    let title = if t.sending {
+        " Sending "
+    } else {
+        " Receiving "
+    };
+    let block = panel(title);
+    let inner = block.inner(area).inner(Margin::new(2, 1));
+    f.render_widget(block, area);
+
+    let code_h = if t.sending { 4 } else { 2 };
+    let [code_area, status_area, _, progress_area, _, rest] = Layout::vertical([
+        Constraint::Length(code_h),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(3),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+
+    // Code
+    let mut code_lines = vec![Line::from(vec![
+        "Code  ".fg(MUTED),
+        Span::styled(t.code.clone(), Style::new().bold().fg(ACCENT)),
+    ])];
+    if t.sending {
+        code_lines.push(Line::from(""));
+        code_lines.push(Line::from(vec![
+            "On the other device run ".fg(MUTED),
+            format!("rusp {}", t.code).bold(),
+            " or choose Receive and type the code.".fg(MUTED),
+        ]));
+    }
+    f.render_widget(Paragraph::new(code_lines), code_area);
+
+    // Status
+    let status = match &t.outcome {
+        None => Line::from(vec![
+            Span::styled(
+                format!("{} ", SPINNER[tick % SPINNER.len()]),
+                Style::new().fg(ACCENT),
+            ),
+            Span::raw(t.status.clone()),
+        ]),
+        Some(Ok(msg)) => {
+            let took = t
+                .elapsed
+                .map(|d| format!(" in {}", fmt_duration(d)))
+                .unwrap_or_default();
+            Line::from(vec!["✓ ".bold().fg(OK), format!("{msg}{took}").bold()])
+        }
+        Some(Err(e)) => Line::from(vec!["✗ ".bold().fg(BAD), e.clone().fg(BAD)]),
+    };
+    f.render_widget(
+        Paragraph::new(status).wrap(Wrap { trim: true }),
+        status_area,
+    );
+
+    // Progress
+    if t.started.is_some() && t.total > 0 {
+        let [total_row, file_row, stats_row] =
+            Layout::vertical([Constraint::Length(1); 3]).areas(progress_area);
+        let ratio = (t.done as f64 / t.total as f64).clamp(0.0, 1.0);
+        f.render_widget(
+            LineGauge::default()
+                .filled_style(Style::new().fg(ACCENT))
+                .unfilled_style(Style::new().fg(MUTED))
+                .label(format!("Total {:>3.0}% ", ratio * 100.0))
+                .ratio(ratio),
+            total_row,
+        );
+        if let Some((name, done, size)) = &t.current {
+            let r = if *size == 0 {
+                1.0
+            } else {
+                (*done as f64 / *size as f64).clamp(0.0, 1.0)
+            };
+            f.render_widget(
+                LineGauge::default()
+                    .filled_style(Style::new().fg(OK))
+                    .unfilled_style(Style::new().fg(MUTED))
+                    .label(format!("File  {:>3.0}% ", r * 100.0))
+                    .ratio(r),
+                file_row,
+            );
+            let _ = name;
+        }
+        let mut stats = format!(
+            "{} / {} · {} of {}",
+            format_bytes(t.done),
+            format_bytes(t.total),
+            t.files_done,
+            plural(t.files, "file")
+        );
+        if t.running() {
+            if let Some(speed) = t.speed() {
+                stats.push_str(&format!(" · {}/s", format_bytes(speed as u64)));
+                if speed > 0.0 {
+                    let eta =
+                        Duration::from_secs_f64(t.total.saturating_sub(t.done) as f64 / speed);
+                    stats.push_str(&format!(" · {} left", fmt_duration(eta)));
+                }
+            }
+            if let Some((name, _, _)) = &t.current {
+                stats.push_str(&format!(" · {name}"));
+            }
+        }
+        f.render_widget(
+            Line::from(fit(&stats, stats_row.width as usize)).fg(MUTED),
+            stats_row,
+        );
+    }
+
+    // Received text, then log
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(text) = &t.received_text {
+        lines.push(Line::from("Message").bold().fg(ACCENT));
+        lines.extend(text.lines().map(|l| Line::from(l.to_string())));
+        lines.push(Line::from(""));
+    }
+    for (warn, msg) in t.log.iter().rev().take(rest.height as usize).rev() {
+        let color = if *warn { WARN } else { MUTED };
+        lines.push(Line::from(msg.clone()).fg(color));
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rest);
+
+    if let (Some(offer), true) = (&t.offer, t.decision.is_some()) {
+        draw_offer(f, area, offer);
+    }
+}
+
+fn draw_offer(f: &mut Frame, area: Rect, offer: &rusp_core::Offer) {
+    let shown = offer.files.len().min(12);
+    let width = 72.min(area.width);
+    // Border plus one column of padding on each side.
+    let w = width.saturating_sub(4) as usize;
+    let mut lines = Vec::new();
+    if offer.files.is_empty() {
+        lines.push(Line::from("The sender wants to share a text message.").bold());
+    } else {
+        lines.push(
+            Line::from(format!(
+                "{} · {}",
+                plural(offer.files.len(), "file"),
+                format_bytes(offer.total_size())
+            ))
+            .bold(),
+        );
+    }
+    lines.push(Line::from(""));
+    for file in offer.files.iter().take(shown) {
+        let size = format_bytes(file.size);
+        let name_w = w.saturating_sub(size.len() + 3);
+        lines.push(Line::from(vec![
+            Span::raw(format!("• {} ", fit(&file.path, name_w))),
+            Span::styled(size, Style::new().fg(MUTED)),
+        ]));
+    }
+    if offer.files.len() > shown {
+        lines.push(Line::from(format!("  … and {} more", offer.files.len() - shown)).fg(MUTED));
+    }
+    if let Some(text) = &offer.text {
+        lines.push(Line::from(""));
+        lines.push(Line::from("Message:").fg(MUTED));
+        lines.extend(text.lines().take(6).map(|l| Line::from(fit(l, w))));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        " y ".bold().fg(Color::Black).bg(OK),
+        " accept   ".into(),
+        " n ".bold().fg(Color::Black).bg(BAD),
+        " decline".into(),
+    ]));
+
+    let popup = centered(area, width, lines.len() as u16 + 4);
+    f.render_widget(Clear, popup);
+    let block = panel(" Incoming ");
+    let inner = block.inner(popup).inner(Margin::new(1, 1));
+    f.render_widget(block, popup);
+    f.render_widget(Paragraph::new(lines), inner);
+}

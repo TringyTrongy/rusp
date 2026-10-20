@@ -1,0 +1,21 @@
+[package]
+name = "rusp-cli"
+description = "Send files and folders between computers, end-to-end encrypted"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rusp"
+path = "src/main.rs"
+
+[dependencies]
+rusp-core = { workspace = true }
+rusp-tui = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
+indicatif = "0.18"
