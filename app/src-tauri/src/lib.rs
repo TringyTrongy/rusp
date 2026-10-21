@@ -171,8 +171,75 @@ fn snapshot(inner: &Inner) -> Snapshot {
 }
 
 fn publish(app: &AppHandle) {
-    let snap = snapshot(&app.state::<AppState>().0.lock().unwrap());
+    let state = app.state::<AppState>();
+    let inner = state.0.lock().unwrap();
+    // Under the lock, so the service sees changes in the order they happened.
+    #[cfg(target_os = "android")]
+    android::transfer_changed(app, inner.task.is_some().then_some(&inner.status));
+    let snap = snapshot(&inner);
+    drop(inner);
     let _ = app.emit("state", snap);
+}
+
+/// What the ongoing notification says while a transfer runs on Android.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Debug, PartialEq)]
+struct Notice {
+    title: String,
+    text: String,
+    /// `None` shows an indeterminate progress bar.
+    percent: Option<u8>,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn notice(st: &Status) -> Notice {
+    use rusp_core::format_bytes;
+    let file_name = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
+    let verb = if st.sending { "Sending" } else { "Receiving" };
+    match st.phase {
+        Phase::Offer => {
+            let what = match &st.offer {
+                Some(o) if o.count == 1 => file_name(&o.files[0].path),
+                Some(o) if o.count > 1 => format!("{} files, {}", o.count, format_bytes(o.total)),
+                _ => "A message".into(),
+            };
+            Notice {
+                title: "Incoming transfer".into(),
+                text: format!("{what} — open Rusp to accept"),
+                percent: None,
+            }
+        }
+        Phase::Transferring if st.total > 0 => {
+            let percent = (st.done.min(st.total) * 100 / st.total) as u8;
+            let title = match &st.current {
+                Some(path) => format!("{verb} {} — {percent}%", file_name(path)),
+                None => format!("{verb} — {percent}%"),
+            };
+            let mut text = format!("{} of {}", format_bytes(st.done), format_bytes(st.total));
+            if st.speed > 0.0 {
+                text += &format!(" · {}/s", format_bytes(st.speed as u64));
+            }
+            if st.files > 1 {
+                let n = (st.files_done + 1).min(st.files);
+                text += &format!(" · file {n} of {}", st.files);
+            }
+            Notice {
+                title,
+                text,
+                percent: Some(percent),
+            }
+        }
+        _ => Notice {
+            title: match &st.code {
+                Some(code) if st.sending && st.phase == Phase::Waiting => {
+                    format!("Sending · code {code}")
+                }
+                _ => verb.into(),
+            },
+            text: st.message.clone(),
+            percent: None,
+        },
+    }
 }
 
 /// Run `f` on the state if `generation` is still current, then publish.
@@ -762,4 +829,52 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Rusp app");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notice_shows_file_and_progress() {
+        let st = Status {
+            phase: Phase::Transferring,
+            current: Some("photos/big.bin".into()),
+            files: 3,
+            files_done: 1,
+            total: 1000,
+            done: 420,
+            ..Default::default()
+        };
+        let n = notice(&st);
+        assert_eq!(n.title, "Receiving big.bin — 42%");
+        assert_eq!(n.text, "420 B of 1000 B · file 2 of 3");
+        assert_eq!(n.percent, Some(42));
+    }
+
+    #[test]
+    fn notice_while_waiting_and_on_offer() {
+        let mut st = Status {
+            phase: Phase::Waiting,
+            sending: true,
+            code: Some("1234-red-fox".into()),
+            message: "Waiting for the receiver…".into(),
+            ..Default::default()
+        };
+        let n = notice(&st);
+        assert_eq!(n.title, "Sending · code 1234-red-fox");
+        assert_eq!(n.text, "Waiting for the receiver…");
+        assert_eq!(n.percent, None);
+
+        st.sending = false;
+        st.phase = Phase::Offer;
+        st.offer = Some(OfferView {
+            count: 2,
+            total: 2048,
+            files: vec![],
+            more: 0,
+            text: None,
+        });
+        assert_eq!(notice(&st).text, "2 files, 2.0 KiB — open Rusp to accept");
+    }
 }
