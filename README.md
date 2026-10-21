@@ -29,6 +29,17 @@ On the other device run:
 - **QR codes.** The sender also shows the code as a QR code (in the app, the terminal UI, and with `rusp send --qr`); the Android app scans it with the camera.
 - **Share to Rusp on Android.** Rusp appears in the share sheet: shared files land in the Send list, shared text and links in the message.
 
+## Download
+
+Each release on the [Releases page](https://github.com/TringyTrongy/rusp/releases) has:
+
+- the `rusp` CLI for Linux (static, x86_64 and arm64), Windows and macOS (Apple silicon and Intel)
+- the desktop app: `.msi` and `-setup.exe` for Windows, `.deb`, `.rpm` and `.AppImage` for Linux, a universal `.dmg` for macOS
+- the Android app as an arm64 `.apk`
+- the relay as a container image, `ghcr.io/tringytrongy/rusp-relay`
+
+Releases are built by [.github/workflows/release.yml](.github/workflows/release.yml) when a version tag (`v0.2.0`) is pushed.
+
 ## Install / build
 
 You need [Rust](https://rustup.rs) 1.90 or newer.
@@ -110,6 +121,13 @@ rusp config --relay relay.example.com:9009 --relay-pass s3cret
 
 Or use `--relay` and `--relay-pass` per command, or the `RUSP_RELAY` and `RUSP_RELAY_PASS` environment variables. In the app, set it under **Settings**.
 To ship binaries that already know your relay, build with `RUSP_DEFAULT_RELAY=relay.example.com:9009 cargo build --release`.
+
+The relay also comes as a small container image (a static binary, nothing else):
+
+```bash
+docker run -d --restart unless-stopped -p 9009:9009 -e RUSP_RELAY_PASS=s3cret ghcr.io/tringytrongy/rusp-relay
+docker build -t rusp-relay .               # or build it from this repository
+```
 
 A minimal systemd unit for the relay:
 

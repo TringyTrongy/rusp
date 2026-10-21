@@ -1,0 +1,246 @@
+name: Release
+
+# Pushing a tag like v0.2.0 builds everything and attaches it to a draft
+# release, which you then review and publish. Running the workflow by hand
+# builds the same files as workflow artifacts, without a release.
+#
+# Optional settings (Settings > Secrets and variables > Actions):
+#   variable RUSP_DEFAULT_RELAY  host:port of a public relay to build into the CLI and apps
+#   secrets  ANDROID_KEYSTORE (base64 of a .jks/.p12), ANDROID_KEYSTORE_PASSWORD,
+#            ANDROID_KEY_ALIAS  sign the APK; without them it is published unsigned
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSP_DEFAULT_RELAY: ${{ vars.RUSP_DEFAULT_RELAY }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          app_version=$(jq -r .version app/src-tauri/tauri.conf.json)
+          if [ "$version" != "$app_version" ]; then
+            echo "::error::Cargo.toml says $version but tauri.conf.json says $app_version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version"
+              exit 1
+            fi
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create a draft release
+        if: steps.version.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --draft --title "rusp $GITHUB_REF_NAME" --generate-notes
+
+  cli:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      # Static Linux binaries: zig is the C toolchain for the musl targets.
+      - if: matrix.zig
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - if: matrix.zig
+        run: pip install cargo-zigbuild
+      - name: Build
+        shell: bash
+        run: cargo ${{ matrix.zig && 'zigbuild' || 'build' }} --release --locked -p rusp-cli --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name="rusp-${{ needs.prepare.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "pkg/$name"
+          cp LICENSE README.md "pkg/$name/"
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp "target/${{ matrix.target }}/release/rusp.exe" "pkg/$name/"
+            (cd pkg && 7z a -tzip "$name.zip" "$name" > /dev/null)
+            echo "ASSET=pkg/$name.zip" >> "$GITHUB_ENV"
+          else
+            cp "target/${{ matrix.target }}/release/rusp" "pkg/$name/"
+            tar -C pkg -czf "pkg/$name.tar.gz" "$name"
+            echo "ASSET=pkg/$name.tar.gz" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: ${{ env.ASSET }}
+      - if: needs.prepare.outputs.release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
+
+  app:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, targets: "wasm32-unknown-unknown", args: "" }
+          - { os: ubuntu-22.04, targets: "wasm32-unknown-unknown", args: "" }
+          - os: macos-latest
+            targets: "wasm32-unknown-unknown,aarch64-apple-darwin,x86_64-apple-darwin"
+            args: "--target universal-apple-darwin"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app
+      - if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: cargo-bins/cargo-binstall@main
+      - run: cargo binstall -y --locked trunk@0.22.0 tauri-cli@2.12.3
+      - name: Build
+        working-directory: app
+        run: cargo tauri build ${{ matrix.args }}
+      - name: Collect installers
+        shell: bash
+        run: |
+          mkdir -p out
+          find target -path '*/release/bundle/*' -type f \
+            \( -name '*.msi' -o -name '*-setup.exe' -o -name '*.deb' -o -name '*.rpm' \
+               -o -name '*.AppImage' -o -name '*.dmg' \) -exec cp {} out/ \;
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ matrix.os }}
+          path: out/*
+      - if: needs.prepare.outputs.release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" out/* --clobber
+
+  android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: cargo-bins/cargo-binstall@main
+      - run: cargo binstall -y --locked trunk@0.22.0 tauri-cli@2.12.3
+      - name: Build
+        working-directory: app
+        run: |
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo tauri android build --apk --target aarch64
+      - name: Sign
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          apk=$(find app/src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' | head -1)
+          name="rusp-${{ needs.prepare.outputs.version }}-android-arm64"
+          mkdir -p out
+          if [ -n "$KEYSTORE" ]; then
+            tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+            echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            "$tools/zipalign" -f -p 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+            "$tools/apksigner" sign --ks "$RUNNER_TEMP/release.keystore" \
+              --ks-pass env:KEYSTORE_PASSWORD --ks-key-alias "$KEY_ALIAS" \
+              --out "out/$name.apk" "$RUNNER_TEMP/aligned.apk"
+            rm -f "$RUNNER_TEMP/release.keystore" out/*.idsig
+          else
+            echo "::warning::No ANDROID_KEYSTORE secret, so the APK is unsigned."
+            cp "$apk" "out/$name-unsigned.apk"
+          fi
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: out/*
+      - if: needs.prepare.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" out/* --clobber
+
+  relay-image:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rusp-relay" >> "$GITHUB_OUTPUT"
+      # The static binary must run in an empty image: check it on amd64 first.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: rusp-relay:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - run: docker run --rm rusp-relay:test --help
+      - if: needs.prepare.outputs.release == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.release == 'true' }}
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ needs.prepare.outputs.version }}
+            ${{ steps.image.outputs.name }}:latest
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

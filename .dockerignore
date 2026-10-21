@@ -1,0 +1,9 @@
+.git
+.github
+target
+dist
+app/dist
+app/src-tauri/gen/android/.gradle
+app/src-tauri/gen/android/app/build
+app/src-tauri/gen/android/buildSrc/build
+**/*.rusp-part

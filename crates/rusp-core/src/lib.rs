@@ -32,5 +32,9 @@ pub use util::{format_bytes, sanitize_rel_path};
 pub const DEFAULT_PORT: u16 = 9009;
 
 /// A relay address baked in at compile time with `RUSP_DEFAULT_RELAY=host:port cargo build`.
-/// Without it, rusp works on the local network only until a relay is configured.
-pub const BUILTIN_RELAY: Option<&str> = option_env!("RUSP_DEFAULT_RELAY");
+/// Without it (or with it empty), rusp works on the local network only until a
+/// relay is configured.
+pub const BUILTIN_RELAY: Option<&str> = match option_env!("RUSP_DEFAULT_RELAY") {
+    Some(relay) if !relay.is_empty() => Some(relay),
+    _ => None,
+};
