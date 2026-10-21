@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rusp_core::{
-    Code, Event, Offer, ReceiveOptions, ReceiveSummary, SendRequest, Settings, Source,
+    Code, Event, Offer, ReceiveOptions, ReceiveSummary, SendRequest, Settings, Source, Via,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -80,6 +80,8 @@ struct Status {
     sending: bool,
     code: Option<String>,
     message: String,
+    /// How the two sides are connected, once they are.
+    via: Option<String>,
     offer: Option<OfferView>,
     files: usize,
     total: u64,
@@ -200,7 +202,13 @@ fn apply_event(inner: &mut Inner, ev: Event) {
         }
         Event::Searching => st.message = "Looking for the sender…".into(),
         Event::Warning { message } => st.warnings.push(message),
-        Event::Connected { via } => st.message = format!("Connected via {via}"),
+        Event::Connected { via } => {
+            st.message = format!("Connected via {via}");
+            st.via = Some(match via {
+                Via::Lan(addr) => format!("Direct over the local network · {addr}"),
+                Via::Relay(relay) => format!("Through relay {relay}"),
+            });
+        }
         Event::Started { files, total } => {
             st.phase = Phase::Transferring;
             st.files = files;
@@ -475,6 +483,21 @@ async fn pick_folder(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Files and folders dropped onto the window (desktop).
+#[tauri::command]
+async fn add_paths(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+    let items = tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|p| describe_path(PathBuf::from(p)))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    add_picked(&app, items);
+    Ok(())
+}
+
 #[tauri::command]
 fn remove_picked(app: AppHandle, state: State<AppState>, index: usize) {
     {
@@ -726,6 +749,7 @@ pub fn run() {
             get_snapshot,
             pick_files,
             pick_folder,
+            add_paths,
             remove_picked,
             start_send,
             start_receive,

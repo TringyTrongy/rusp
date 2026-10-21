@@ -1,11 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2cc8dc"/>
-      <stop offset="1" stop-color="#6a5cff"/>
-    </linearGradient>
-  </defs>
-  <rect width="1024" height="1024" rx="224" fill="#11141a"/>
-  <rect x="302" y="302" width="420" height="420" rx="96" fill="url(#g)" transform="rotate(45 512 512)"/>
-  <path d="M418 512h176M536 448l64 64-64 64" stroke="#0d1014" stroke-width="48" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect width="1024" height="1024" rx="224" fill="#14204a"/>
+  <rect x="262" y="168" width="500" height="724" rx="56" fill="#070b1c" opacity="0.55"/>
+  <path d="M262 206a56 56 0 0 1 56-56h388a56 56 0 0 1 56 56V512.0H262z" fill="#2a2e38"/>
+  <path d="M262 512.0h500V818a56 56 0 0 1-56 56H318a56 56 0 0 1-56-56z" fill="#1c1f27"/>
+  <path transform="translate(351.53 747.91) scale(0.90559 -0.90559)" d="M310 510Q318 505 316 495L297 378Q296 367 283 370Q272 374 256 374Q241 374 230 370Q207 366 193.0 342.5Q179 319 179 288V13Q179 8 175.5 4.5Q172 1 167 1H50Q45 1 41.5 4.5Q38 8 38 13V502Q38 507 41.5 510.5Q45 514 50 514H167Q172 514 175.5 510.5Q179 507 179 502V463Q179 459 180.5 458.5Q182 458 184 461Q211 520 268 520Q295 520 310 510Z" fill="#f3f4f6"/>
+  <rect x="262" y="507.0" width="500" height="10" fill="#07080b"/>
+  <rect x="670" y="194" width="44" height="44" rx="6" fill="#f5c518"/>
 </svg>

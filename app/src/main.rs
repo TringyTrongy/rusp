@@ -1,14 +1,17 @@
 //! Rusp app UI (Leptos, compiled to WASM). All state lives in the Tauri
 //! backend; this renders the latest snapshot and calls commands.
 
+mod icons;
 mod tauri;
 
 use std::time::Duration;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
+use crate::icons::{Ico, Icon};
 use crate::tauri::{NoArgs, call, run};
 
 // ---------------------------------------------------------------------------
@@ -39,6 +42,7 @@ struct Status {
     sending: bool,
     code: Option<String>,
     message: String,
+    via: Option<String>,
     offer: Option<OfferView>,
     files: usize,
     total: u64,
@@ -86,12 +90,29 @@ impl Snapshot {
     }
 }
 
+#[derive(Deserialize)]
+struct DropPayload {
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
+// Shared state and helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Send,
+    Receive,
+    Settings,
+}
 
 #[derive(Clone, Copy)]
 struct Ctx {
     snap: RwSignal<Snapshot>,
     toast: RwSignal<Option<String>>,
+    tab: RwSignal<Tab>,
+    dragging: RwSignal<bool>,
 }
 
 impl Ctx {
@@ -116,6 +137,22 @@ impl Ctx {
                 self.notify(e);
             }
         });
+    }
+
+    fn drop_paths(self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.snap.with_untracked(Snapshot::busy) {
+            self.notify("Finish the current transfer before adding files.");
+            return;
+        }
+        #[derive(Serialize)]
+        struct Args {
+            paths: Vec<String>,
+        }
+        self.tab.set(Tab::Send);
+        self.act("add_paths", Args { paths });
     }
 }
 
@@ -145,14 +182,43 @@ fn plural(n: usize, word: &str) -> String {
     }
 }
 
-fn extension_badge(name: &str, is_dir: bool) -> String {
+fn badge(name: &str, is_dir: bool) -> String {
     if is_dir {
         return "DIR".into();
     }
-    match name.rsplit_once('.') {
-        Some((_, ext)) if !ext.is_empty() && ext.len() <= 4 => ext.to_uppercase(),
+    let base = name.rsplit('/').next().unwrap_or(name);
+    match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 4 => {
+            ext.to_uppercase()
+        }
         _ => "FILE".into(),
     }
+}
+
+fn route_label(s: &SettingsView) -> String {
+    let relay = s.relay.trim();
+    match (s.lan, relay.is_empty()) {
+        (true, false) => format!("Local network · {relay}"),
+        (true, true) => "Local network only".into(),
+        (false, false) => format!("Relay {relay}"),
+        (false, true) => "No route set".into(),
+    }
+}
+
+fn prefers_reduced_motion() -> bool {
+    use wasm_bindgen::JsCast;
+    let win = js_sys::global();
+    let Ok(f) = js_sys::Reflect::get(&win, &"matchMedia".into()) else {
+        return false;
+    };
+    let Ok(f) = f.dyn_into::<js_sys::Function>() else {
+        return false;
+    };
+    f.call1(&win, &"(prefers-reduced-motion: reduce)".into())
+        .ok()
+        .and_then(|mql| js_sys::Reflect::get(&mql, &"matches".into()).ok())
+        .and_then(|m| m.as_bool())
+        .unwrap_or(false)
 }
 
 fn main() {
@@ -160,53 +226,52 @@ fn main() {
     leptos::mount::mount_to_body(App);
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Tab {
-    Send,
-    Receive,
-    Settings,
-}
+// ---------------------------------------------------------------------------
+// Shell
+// ---------------------------------------------------------------------------
 
 #[component]
 fn App() -> impl IntoView {
     let snap = RwSignal::new(Snapshot::default());
     let toast = RwSignal::new(None::<String>);
     let tab = RwSignal::new(Tab::Send);
-    provide_context(Ctx { snap, toast });
+    let dragging = RwSignal::new(false);
+    let ctx = Ctx {
+        snap,
+        toast,
+        tab,
+        dragging,
+    };
+    provide_context(ctx);
 
     spawn_local(async move {
         tauri::listen("state", move |s: Snapshot| snap.set(s)).await;
         match call::<Snapshot>("get_snapshot", &NoArgs {}).await {
             Ok(s) => snap.set(s),
-            Err(e) => ctx().notify(e),
+            Err(e) => ctx.notify(e),
         }
+        // Desktop drag and drop onto the window.
+        tauri::listen("tauri://drag-enter", move |_: IgnoredAny| {
+            dragging.set(true)
+        })
+        .await;
+        tauri::listen("tauri://drag-leave", move |_: IgnoredAny| {
+            dragging.set(false)
+        })
+        .await;
+        tauri::listen("tauri://drag-drop", move |p: DropPayload| {
+            dragging.set(false);
+            ctx.drop_paths(p.paths);
+        })
+        .await;
     });
 
     let busy = Memo::new(move |_| snap.with(Snapshot::busy));
-    let tab_button = move |t: Tab, label: &'static str| {
-        view! {
-            <button class="tab" class:active=move || tab.get() == t on:click=move |_| tab.set(t)>
-                {label}
-            </button>
-        }
-    };
 
     view! {
-        <div class="app">
-            <header class="top">
-                <div class="brand">
-                    <span class="brand-mark"></span>
-                    <span class="brand-name">"rusp"</span>
-                </div>
-                <Show when=move || !busy.get()>
-                    <nav class="tabs">
-                        {tab_button(Tab::Send, "Send")}
-                        {tab_button(Tab::Receive, "Receive")}
-                        {tab_button(Tab::Settings, "Settings")}
-                    </nav>
-                </Show>
-            </header>
-            <main class="content">
+        <div class="shell" class:busy=move || busy.get()>
+            <Band busy />
+            <main class="main">
                 {move || {
                     if busy.get() {
                         view! { <TransferView /> }.into_any()
@@ -227,6 +292,194 @@ fn App() -> impl IntoView {
         </div>
     }
 }
+
+/// The blue band: wordmark, route and tabs; during a transfer it becomes the
+/// board that carries the code.
+#[component]
+fn Band(busy: Memo<bool>) -> impl IntoView {
+    let ctx = ctx();
+    let route = Memo::new(move |_| ctx.snap.with(|s| route_label(&s.settings)));
+    let status = Memo::new(move |_| ctx.snap.with(|s| s.status.clone()));
+    let code = Memo::new(move |_| status.with(|s| s.code.clone().unwrap_or_default()));
+    let sending = Memo::new(move |_| status.with(|s| s.sending));
+    let waiting = Memo::new(move |_| status.with(|s| s.phase == "waiting"));
+    let tab_button = move |t: Tab, label: &'static str| {
+        view! {
+            <button
+                class="tab"
+                role="tab"
+                aria-selected=move || (ctx.tab.get() == t).to_string()
+                class:active=move || ctx.tab.get() == t
+                on:click=move |_| ctx.tab.set(t)
+            >
+                {label}
+            </button>
+        }
+    };
+    let copy_code = move |_| {
+        let c = code.get_untracked();
+        spawn_local(async move {
+            match tauri::copy(&c).await {
+                Ok(()) => ctx.notify("Code copied"),
+                Err(e) => ctx.notify(format!("Couldn't copy: {e}")),
+            }
+        });
+    };
+
+    view! {
+        <header class="band">
+            <div class="column">
+                <div class="band-top">
+                    <span class="wordmark" role="img" aria-label="rusp">
+                        {"rusp"
+                            .chars()
+                            .map(|c| view! { <span class="mark-tile" aria-hidden="true">{c.to_string()}</span> })
+                            .collect_view()}
+                    </span>
+                    <span class="route">{move || route.get()}</span>
+                </div>
+                <Show
+                    when=move || busy.get()
+                    fallback=move || {
+                        view! {
+                            <nav class="tabs" role="tablist" aria-label="Sections">
+                                {tab_button(Tab::Send, "Send")}
+                                {tab_button(Tab::Receive, "Receive")}
+                                {tab_button(Tab::Settings, "Settings")}
+                            </nav>
+                        }
+                    }
+                >
+                    <div class="board-head">
+                        <h1>{move || if sending.get() { "Sending" } else { "Receiving" }}</h1>
+                    </div>
+                    {move || {
+                        let c = code.get();
+                        let compact = Signal::derive(move || !waiting.get());
+                        (!c.is_empty()).then(|| view! { <FlapBoard code=c compact /> })
+                    }}
+                    <Show when=move || sending.get() && waiting.get()>
+                        <div class="board-foot">
+                            <p>
+                                "On the other device, choose Receive and enter this code, or run "
+                                <code>{move || format!("rusp {}", code.get())}</code>
+                            </p>
+                            <button class="btn on-band" on:click=copy_code>
+                                <Ico icon=Icon::Copy />
+                                "Copy code"
+                            </button>
+                        </div>
+                    </Show>
+                </Show>
+            </div>
+        </header>
+    }
+}
+
+/// The code on split-flap tiles: the nameplate digits on the first row, each
+/// word on its own row. Tiles riffle through letters and settle left to right.
+#[component]
+fn FlapBoard(code: String, compact: Signal<bool>) -> impl IntoView {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const TICK_MS: f64 = 46.0;
+    let rows: Vec<Vec<char>> = code
+        .split('-')
+        .map(|w| w.to_uppercase().chars().collect())
+        .collect();
+    let mut finals = Vec::new();
+    let mut settle_at = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, ch) in row.iter().enumerate() {
+            finals.push(*ch);
+            settle_at.push(4 + c as u32 * 2 + r as u32 * 3);
+        }
+    }
+    let reduce = prefers_reduced_motion();
+    // (glyph, flip parity): changing the parity restarts the flap animation.
+    let tiles = RwSignal::new(
+        finals
+            .iter()
+            .map(|&c| if reduce { (c, false) } else { (' ', false) })
+            .collect::<Vec<_>>(),
+    );
+    if !reduce {
+        // Timed from the clock, not by counting ticks: a throttled background
+        // tab still lands on the real code as soon as it runs again.
+        let started = js_sys::Date::now();
+        let handle = StoredValue::new(None::<IntervalHandle>);
+        let h = set_interval_with_handle(
+            move || {
+                let elapsed = js_sys::Date::now() - started;
+                let mut settled = true;
+                tiles.update(|v| {
+                    for (i, tile) in v.iter_mut().enumerate() {
+                        if elapsed < f64::from(settle_at[i]) * TICK_MS {
+                            let pick = (js_sys::Math::random() * ALPHABET.len() as f64) as usize;
+                            *tile = (ALPHABET[pick.min(ALPHABET.len() - 1)] as char, !tile.1);
+                            settled = false;
+                        } else if tile.0 != finals[i] {
+                            *tile = (finals[i], !tile.1);
+                        }
+                    }
+                });
+                if settled && let Some(h) = handle.get_value() {
+                    h.clear();
+                }
+            },
+            Duration::from_millis(TICK_MS as u64),
+        )
+        .ok();
+        handle.set_value(h);
+        on_cleanup(move || {
+            if let Some(h) = handle.try_get_value().flatten() {
+                h.clear();
+            }
+        });
+    }
+
+    let label = format!("Code {}", code.replace('-', " "));
+    // Every row is the same width, padded with blank flaps like a real board.
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(8);
+    let mut index = 0;
+    let row_views = rows
+        .iter()
+        .enumerate()
+        .map(|(r, row)| {
+            let cells = row
+                .iter()
+                .map(|ch| {
+                    let i = index;
+                    index += 1;
+                    let digit = ch.is_ascii_digit() && r == 0;
+                    view! {
+                        <span
+                            class="flap"
+                            class:digit=digit
+                            class:a=move || tiles.with(|v| v[i].1)
+                            class:b=move || tiles.with(|v| !v[i].1)
+                        >
+                            <span class="glyph">{move || tiles.with(|v| v[i].0.to_string())}</span>
+                        </span>
+                    }
+                })
+                .collect_view();
+            let pad = (row.len()..width)
+                .map(|_| view! { <span class="flap pad"></span> })
+                .collect_view();
+            view! { <div class="board-row">{cells}{pad}</div> }
+        })
+        .collect_view();
+
+    view! {
+        <div class="board" class:compact=move || compact.get() role="img" aria-label=label>
+            <div class="board-rows" aria-hidden="true">{row_views}</div>
+        </div>
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Send
+// ---------------------------------------------------------------------------
 
 #[component]
 fn SendView() -> impl IntoView {
@@ -253,27 +506,43 @@ fn SendView() -> impl IntoView {
     };
 
     view! {
-        <section class="card">
-            <div class="card-head">
+        <section class="section files" class:dropping=move || ctx.dragging.get()>
+            <div class="section-head">
                 <h2>"Files"</h2>
-                <span class="muted">
+                <span class="meta num">
                     {move || {
-                        let p = picked.get();
-                        if p.is_empty() {
-                            String::new()
-                        } else {
-                            let files: usize = p.iter().map(|x| x.count).sum();
-                            let size: u64 = p.iter().map(|x| x.size).sum();
-                            format!("{} · {}", plural(files, "file"), fmt_bytes(size))
-                        }
+                        picked
+                            .with(|p| {
+                                if p.is_empty() {
+                                    String::new()
+                                } else {
+                                    let files: usize = p.iter().map(|x| x.count).sum();
+                                    let size: u64 = p.iter().map(|x| x.size).sum();
+                                    format!("{} · {}", plural(files, "file"), fmt_bytes(size))
+                                }
+                            })
                     }}
                 </span>
             </div>
             <Show
                 when=move || !picked.with(Vec::is_empty)
-                fallback=|| view! { <p class="empty">"Nothing added yet. Pick files, or just send a message."</p> }
+                fallback=move || {
+                    view! {
+                        <p class="empty">
+                            {move || {
+                                if ctx.dragging.get() {
+                                    "Drop to add these files."
+                                } else if mobile.get() {
+                                    "Add files, or just send a message."
+                                } else {
+                                    "Drop files here or add them below. A message on its own works too."
+                                }
+                            }}
+                        </p>
+                    }
+                }
             >
-                <ul class="files">
+                <ul class="manifest" aria-label="Files to send">
                     {move || {
                         picked
                             .get()
@@ -284,25 +553,22 @@ fn SendView() -> impl IntoView {
                                 struct Args {
                                     index: usize,
                                 }
-                                let meta = if p.is_dir {
-                                    format!("{} · {}", plural(p.count, "file"), fmt_bytes(p.size))
-                                } else {
-                                    fmt_bytes(p.size)
-                                };
+                                let remove_label = format!("Remove {}", p.name);
                                 view! {
-                                    <li class="file">
-                                        <span class="badge" class:dir=p.is_dir>{extension_badge(&p.name, p.is_dir)}</span>
-                                        <span class="file-text">
-                                            <span class="file-name">{p.name.clone()}</span>
-                                            <span class="file-meta">{meta}</span>
+                                    <li class="line">
+                                        <span class="badge" class:dir=p.is_dir>{badge(&p.name, p.is_dir)}</span>
+                                        <span class="line-main">
+                                            <span class="line-name">{p.name.clone()}</span>
+                                            {p.is_dir.then(|| view! { <span class="line-sub">{plural(p.count, "file")}</span> })}
                                         </span>
+                                        <span class="line-end num">{fmt_bytes(p.size)}</span>
                                         <button
                                             class="icon-btn"
+                                            aria-label=remove_label
                                             title="Remove"
-                                            aria-label="Remove"
                                             on:click=move |_| ctx.act("remove_picked", Args { index })
                                         >
-                                            "✕"
+                                            <Ico icon=Icon::Close />
                                         </button>
                                     </li>
                                 }
@@ -311,22 +577,26 @@ fn SendView() -> impl IntoView {
                     }}
                 </ul>
             </Show>
-            <div class="row">
+            <div class="actions">
                 <button class="btn secondary" on:click=move |_| ctx.act("pick_files", NoArgs {})>
-                    "+ Add files"
+                    <Ico icon=Icon::Plus />
+                    "Add files"
                 </button>
                 <Show when=move || !mobile.get()>
                     <button class="btn secondary" on:click=move |_| ctx.act("pick_folder", NoArgs {})>
-                        "+ Add folder"
+                        <Ico icon=Icon::FolderPlus />
+                        "Add folder"
                     </button>
                 </Show>
             </div>
         </section>
-        <section class="card">
-            <label class="card-head" for="message">
-                <h2>"Message"</h2>
-                <span class="muted">"optional"</span>
-            </label>
+        <section class="section">
+            <div class="section-head">
+                <label class="h2" for="message">
+                    "Message"
+                </label>
+                <span class="meta">"Optional"</span>
+            </div>
             <textarea
                 id="message"
                 rows="3"
@@ -335,11 +605,17 @@ fn SendView() -> impl IntoView {
                 on:input=move |ev| text.set(event_target_value(&ev))
             ></textarea>
         </section>
-        <button class="btn primary big" on:click=send>
-            "Send"
-        </button>
+        <div class="dock">
+            <button class="btn primary" on:click=send>
+                "Send"
+            </button>
+        </div>
     }
 }
+
+// ---------------------------------------------------------------------------
+// Receive
+// ---------------------------------------------------------------------------
 
 #[component]
 fn ReceiveView() -> impl IntoView {
@@ -360,13 +636,15 @@ fn ReceiveView() -> impl IntoView {
     };
 
     view! {
-        <section class="card">
-            <label class="card-head" for="code">
-                <h2>"Code"</h2>
-            </label>
+        <section class="section">
+            <div class="section-head">
+                <label class="h2" for="code">
+                    "Code"
+                </label>
+            </div>
             <input
                 id="code"
-                class="code-input"
+                class="code-field"
                 placeholder="1234-word-word-word"
                 autocomplete="off"
                 autocapitalize="off"
@@ -380,13 +658,25 @@ fn ReceiveView() -> impl IntoView {
                     }
                 }
             />
-            <p class="hint">"Saving to " <span class="path">{move || dir.get()}</span></p>
+            <p class="hint">"Type the code from the sending device. Spaces work as well as dashes."</p>
         </section>
-        <button class="btn primary big" on:click=move |_| receive()>
-            "Receive"
-        </button>
+        <section class="section quiet">
+            <div class="kv">
+                <span class="kv-key">"Saving to"</span>
+                <span class="kv-value path">{move || dir.get()}</span>
+            </div>
+        </section>
+        <div class="dock">
+            <button class="btn primary" on:click=move |_| receive()>
+                "Receive"
+            </button>
+        </div>
     }
 }
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
 
 #[component]
 fn SettingsPanel() -> impl IntoView {
@@ -435,7 +725,22 @@ fn SettingsPanel() -> impl IntoView {
     };
 
     view! {
-        <section class="card form">
+        <section class="section">
+            <div class="section-head">
+                <h2>"Route"</h2>
+            </div>
+            <label class="switch">
+                <input
+                    type="checkbox"
+                    prop:checked=move || lan.get()
+                    on:change=move |ev| lan.set(event_target_checked(&ev))
+                />
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="switch-text">
+                    <span class="switch-title">"Local network"</span>
+                    <span class="switch-sub">"Connect directly when both devices share a network."</span>
+                </span>
+            </label>
             <div class="field">
                 <label for="relay">"Relay server"</label>
                 <input
@@ -448,8 +753,8 @@ fn SettingsPanel() -> impl IntoView {
                     on:input=move |ev| relay.set(event_target_value(&ev))
                 />
                 <p class="hint">
-                    "Used when the devices aren't on the same network. Host your own with "
-                    <code>"rusp relay"</code> ". Leave empty for local network only."
+                    "For devices on different networks. Host one with " <code>"rusp relay"</code>
+                    "; it only ever sees encrypted data."
                 </p>
             </div>
             <div class="field">
@@ -457,23 +762,19 @@ fn SettingsPanel() -> impl IntoView {
                 <input
                     id="password"
                     type="password"
-                    placeholder="only if your relay needs one"
+                    placeholder="Only if your relay asks for one"
                     prop:value=move || password.get()
                     on:input=move |ev| password.set(event_target_value(&ev))
                 />
             </div>
-            <label class="switch">
-                <input
-                    type="checkbox"
-                    prop:checked=move || lan.get()
-                    on:change=move |ev| lan.set(event_target_checked(&ev))
-                />
-                <span class="switch-track"></span>
-                <span>"Look for the other device on the local network first"</span>
-            </label>
+        </section>
+        <section class="section">
+            <div class="section-head">
+                <h2>"Received files"</h2>
+            </div>
             <div class="field">
-                <label for="dir">"Save received files to"</label>
-                <div class="row tight">
+                <label for="dir">"Save to"</label>
+                <div class="field-row">
                     <input
                         id="dir"
                         prop:value=move || dir.get()
@@ -482,17 +783,104 @@ fn SettingsPanel() -> impl IntoView {
                     />
                     <Show when=move || !mobile.get()>
                         <button class="btn secondary" on:click=choose_dir>
-                            "Choose…"
+                            <Ico icon=Icon::Folder />
+                            "Choose"
                         </button>
                     </Show>
                 </div>
+                <p class="hint">"Existing files are never replaced; a new copy gets a number."</p>
             </div>
         </section>
-        <button class="btn primary big" on:click=save>
-            "Save"
-        </button>
-        <p class="about">"Every transfer is end-to-end encrypted with a key derived from the code (SPAKE2 + ChaCha20-Poly1305). Relays only ever see ciphertext."</p>
+        <div class="dock">
+            <button class="btn primary" on:click=save>
+                "Save settings"
+            </button>
+        </div>
     }
+}
+
+// ---------------------------------------------------------------------------
+// Transfer
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq)]
+struct Line {
+    name: String,
+    sub: Option<String>,
+    size: u64,
+    badge: String,
+    dir: bool,
+}
+
+/// What is being moved, in send order: picked items when sending, the offer when receiving.
+fn transfer_lines(s: &Snapshot) -> Vec<Line> {
+    if s.status.sending {
+        return s
+            .picked
+            .iter()
+            .map(|p| Line {
+                name: p.name.clone(),
+                sub: p.is_dir.then(|| plural(p.count, "file")),
+                size: p.size,
+                badge: badge(&p.name, p.is_dir),
+                dir: p.is_dir,
+            })
+            .collect();
+    }
+    let Some(o) = &s.status.offer else {
+        return Vec::new();
+    };
+    let mut lines: Vec<Line> = o
+        .files
+        .iter()
+        .map(|f| Line {
+            name: f.path.clone(),
+            sub: None,
+            size: f.size,
+            badge: badge(&f.path, false),
+            dir: false,
+        })
+        .collect();
+    if o.more > 0 {
+        let shown: u64 = lines.iter().map(|l| l.size).sum();
+        lines.push(Line {
+            name: format!("{} more", plural(o.more, "file")),
+            sub: None,
+            size: o.total.saturating_sub(shown),
+            badge: "MORE".into(),
+            dir: false,
+        });
+    }
+    lines
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LineState {
+    Listed,
+    Waiting,
+    Moving(f64),
+    Arrived,
+}
+
+fn line_states(lines: &[Line], phase: &str, done: u64) -> Vec<LineState> {
+    let mut start = 0u64;
+    lines
+        .iter()
+        .map(|l| {
+            let end = start + l.size;
+            let state = match phase {
+                "done" => LineState::Arrived,
+                "transferring" if done >= end && (l.size > 0 || done > start) => LineState::Arrived,
+                "transferring" if done >= start && done < end => {
+                    LineState::Moving((done - start) as f64 / l.size.max(1) as f64)
+                }
+                "transferring" => LineState::Waiting,
+                _ => LineState::Listed,
+            };
+            start = end;
+            state
+        })
+        .collect()
 }
 
 #[component]
@@ -501,34 +889,34 @@ fn TransferView() -> impl IntoView {
     let status = Memo::new(move |_| ctx.snap.with(|s| s.status.clone()));
     let mobile = Memo::new(move |_| ctx.snap.with(|s| s.mobile));
     let phase = Memo::new(move |_| status.with(|s| s.phase.clone()));
-    let sending = Memo::new(move |_| status.with(|s| s.sending));
-    let code = Memo::new(move |_| status.with(|s| s.code.clone().unwrap_or_default()));
+    let lines = Memo::new(move |_| ctx.snap.with(transfer_lines));
+    let states = Memo::new(move |_| {
+        let (phase, done) = status.with(|s| (s.phase.clone(), s.done));
+        lines.with(|l| line_states(l, &phase, done))
+    });
     let running = move || !matches!(phase.get().as_str(), "done" | "failed");
-    let pct = move || {
-        status.with(|s| {
-            if s.total == 0 {
-                0.0
-            } else {
-                (s.done as f64 / s.total as f64 * 100.0).min(100.0)
-            }
+    // Known before the transfer starts: the picked sizes when sending, the offer when receiving.
+    let total = Memo::new(move |_| {
+        ctx.snap.with(|s| match (s.status.total, s.status.sending) {
+            (t, _) if t > 0 => t,
+            (_, true) => s.picked.iter().map(|p| p.size).sum(),
+            (_, false) => s.status.offer.as_ref().map_or(0, |o| o.total),
         })
-    };
+    });
 
-    let copy_code = move |_| {
-        let c = code.get_untracked();
-        spawn_local(async move {
-            match tauri::copy(&c).await {
-                Ok(()) => ctx.notify("Code copied"),
-                Err(e) => ctx.notify(format!("Could not copy: {e}")),
-            }
-        });
-    };
+    let show_progress =
+        move || total.get() > 0 && matches!(phase.get().as_str(), "transferring" | "done");
+
     let copy_text = move |_| {
-        let t = status.with_untracked(|s| s.text.clone().unwrap_or_default());
+        let t = status.with_untracked(|s| {
+            s.text
+                .clone()
+                .or_else(|| s.offer.as_ref().and_then(|o| o.text.clone()))
+        });
         spawn_local(async move {
-            match tauri::copy(&t).await {
+            match tauri::copy(&t.unwrap_or_default()).await {
                 Ok(()) => ctx.notify("Message copied"),
-                Err(e) => ctx.notify(format!("Could not copy: {e}")),
+                Err(e) => ctx.notify(format!("Couldn't copy: {e}")),
             }
         });
     };
@@ -538,159 +926,223 @@ fn TransferView() -> impl IntoView {
         accept: bool,
     }
 
+    let lamp = move || match phase.get().as_str() {
+        "done" => "lamp ok",
+        "failed" => "lamp bad",
+        "waiting" => "lamp live",
+        _ => "lamp on",
+    };
+    let headline = move || {
+        status.with(|s| match s.phase.as_str() {
+            "done" if s.sending && s.files > 0 => {
+                format!("Sent {} · {}", plural(s.files, "file"), fmt_bytes(s.total))
+            }
+            "done" if s.sending => "Message sent".into(),
+            "done" if s.saved_files == 0 => "Message received".into(),
+            "done" => format!(
+                "Received {} · {}",
+                plural(s.saved_files, "file"),
+                fmt_bytes(s.total)
+            ),
+            "failed" => "Transfer stopped".into(),
+            "offer" => "Incoming transfer".into(),
+            _ => s.message.clone(),
+        })
+    };
+    let detail = move || {
+        status.with(|s| match s.phase.as_str() {
+            "failed" => s.error.clone(),
+            "done" if !s.sending && s.saved_files > 0 => {
+                s.saved_to.clone().map(|p| format!("Saved to {p}"))
+            }
+            "done" if s.files > 0 || s.saved_files > 0 => {
+                Some("Every file was checked against its hash on arrival.".into())
+            }
+            "offer" => Some("Nothing is saved until you accept.".into()),
+            _ => s.via.clone(),
+        })
+    };
+
     view! {
-        <section class="card transfer">
-            <div class="card-head">
-                <h2>{move || if sending.get() { "Sending" } else { "Receiving" }}</h2>
-                <Show when=move || !sending.get()>
-                    <span class="muted mono">{move || code.get()}</span>
-                </Show>
+        <section class="section status" aria-live="polite">
+            <span class=lamp aria-hidden="true"></span>
+            <div class="status-text">
+                <p class="status-head">{headline}</p>
+                {move || detail().map(|d| view! { <p class="status-detail">{d}</p> })}
             </div>
-
-            <Show when=move || sending.get() && phase.get() == "waiting">
-                <div class="code-box">
-                    <div class="code mono">{move || code.get()}</div>
-                    <button class="btn secondary small" on:click=copy_code>
-                        "Copy"
-                    </button>
-                </div>
-                <p class="hint">
-                    "On the other device, open Rusp → Receive and enter this code, or run "
-                    <code>{move || format!("rusp {}", code.get())}</code>
-                </p>
-            </Show>
-
-            <Show when=running>
-                <div class="status-line">
-                    <span class="spinner" aria-hidden="true"></span>
-                    <span>{move || status.with(|s| s.message.clone())}</span>
-                </div>
-            </Show>
-
-            <Show when=move || phase.get() == "offer">
-                {move || {
-                    status
-                        .get()
-                        .offer
-                        .map(|o| {
-                            let summary = if o.count == 0 {
-                                "A text message".to_string()
-                            } else {
-                                format!("{} · {}", plural(o.count, "file"), fmt_bytes(o.total))
-                            };
-                            view! {
-                                <div class="offer">
-                                    <p class="offer-summary">{summary}</p>
-                                    <ul class="files compact">
-                                        {o
-                                            .files
-                                            .into_iter()
-                                            .map(|f| {
-                                                view! {
-                                                    <li class="file">
-                                                        <span class="badge">{extension_badge(&f.path, false)}</span>
-                                                        <span class="file-text">
-                                                            <span class="file-name">{f.path}</span>
-                                                            <span class="file-meta">{fmt_bytes(f.size)}</span>
-                                                        </span>
-                                                    </li>
-                                                }
-                                            })
-                                            .collect_view()}
-                                    </ul>
-                                    {(o.more > 0).then(|| view! { <p class="muted">{format!("…and {} more", o.more)}</p> })}
-                                    {o.text.map(|t| view! { <pre class="message">{t}</pre> })}
-                                </div>
-                            }
-                        })
-                }}
-                <div class="row">
-                    <button class="btn secondary" on:click=move |_| ctx.act("respond", Accept { accept: false })>
-                        "Decline"
-                    </button>
-                    <button class="btn primary" on:click=move |_| ctx.act("respond", Accept { accept: true })>
-                        "Accept"
-                    </button>
-                </div>
-            </Show>
-
-            <Show when=move || status.with(|s| s.total > 0 && matches!(s.phase.as_str(), "transferring" | "done"))>
-                <div class="progress">
-                    <div class="bar">
-                        <div class="fill" style:width=move || format!("{:.1}%", pct())></div>
-                    </div>
-                    <div class="progress-meta">
-                        <span>{move || format!("{:.0}%", pct())}</span>
-                        <span class="muted">
-                            {move || {
-                                status
-                                    .with(|s| {
-                                        let mut parts = vec![
-                                            format!("{} / {}", fmt_bytes(s.done), fmt_bytes(s.total)),
-                                            format!("{} of {}", s.files_done, plural(s.files, "file")),
-                                        ];
-                                        if s.phase == "transferring" && s.speed > 0.0 {
-                                            parts.push(format!("{}/s", fmt_bytes(s.speed as u64)));
-                                        }
-                                        parts.join(" · ")
-                                    })
-                            }}
-                        </span>
-                    </div>
-                    <Show when=move || phase.get() == "transferring">
-                        <p class="current">{move || status.with(|s| s.current.clone().unwrap_or_default())}</p>
-                    </Show>
-                </div>
-            </Show>
-
-            <Show when=move || phase.get() == "done">
-                <div class="result ok">
-                    <span class="result-icon">"✓"</span>
-                    <div>
-                        <p class="result-title">
-                            {move || {
-                                status
-                                    .with(|s| {
-                                        if s.sending && s.files > 0 {
-                                            format!("Sent {} · {}", plural(s.files, "file"), fmt_bytes(s.total))
-                                        } else if s.sending {
-                                            "Message sent".to_string()
-                                        } else if s.saved_files == 0 {
-                                            "Message received".to_string()
-                                        } else {
-                                            format!("Received {}", plural(s.saved_files, "file"))
-                                        }
-                                    })
-                            }}
-                        </p>
-                        <Show when=move || status.with(|s| !s.sending && s.saved_files > 0)>
-                            <p class="muted path">{move || status.with(|s| s.saved_to.clone().unwrap_or_default())}</p>
-                        </Show>
-                    </div>
-                </div>
-                <Show when=move || status.with(|s| s.text.is_some())>
-                    <pre class="message">{move || status.with(|s| s.text.clone().unwrap_or_default())}</pre>
-                    <button class="btn secondary small" on:click=copy_text>
-                        "Copy message"
-                    </button>
-                </Show>
-            </Show>
-
-            <Show when=move || phase.get() == "failed">
-                <div class="result bad">
-                    <span class="result-icon">"!"</span>
-                    <p>{move || status.with(|s| s.error.clone().unwrap_or_default())}</p>
-                </div>
-            </Show>
-
-            <ul class="warnings">
-                {move || {
-                    status.with(|s| s.warnings.iter().map(|w| view! { <li>{w.clone()}</li> }).collect_view())
-                }}
-            </ul>
         </section>
 
-        <div class="row">
+        <Show when=show_progress>
+            <section class="section progress" class:done=move || phase.get() == "done">
+                <div class="rail" aria-hidden="true">
+                    {move || {
+                        let t = total.get().max(1) as f64;
+                        lines
+                            .with(|ls| {
+                                states
+                                    .with(|st| {
+                                        ls.iter()
+                                            .zip(st.iter())
+                                            .map(|(l, s)| {
+                                                let width = l.size as f64 / t * 100.0;
+                                                let fill = match s {
+                                                    LineState::Arrived => 100.0,
+                                                    LineState::Moving(f) => f * 100.0,
+                                                    _ => 0.0,
+                                                };
+                                                view! {
+                                                    <span class="seg" style:flex-grow=format!("{width:.4}")>
+                                                        <span class="seg-fill" style:width=format!("{fill:.1}%")></span>
+                                                    </span>
+                                                }
+                                            })
+                                            .collect_view()
+                                    })
+                            })
+                    }}
+                </div>
+                <div class="progress-meta num">
+                    <span class="pct">
+                        {move || {
+                            status
+                                .with(|s| {
+                                    let pct = if s.total == 0 {
+                                        0.0
+                                    } else {
+                                        (s.done as f64 / s.total as f64 * 100.0).min(100.0)
+                                    };
+                                    format!("{pct:.0}%")
+                                })
+                        }}
+                    </span>
+                    <span>
+                        {move || {
+                            status
+                                .with(|s| {
+                                    let mut parts = vec![
+                                        format!("{} of {}", fmt_bytes(s.done), fmt_bytes(s.total)),
+                                        format!("{} of {}", s.files_done, plural(s.files, "file")),
+                                    ];
+                                    if s.phase == "transferring" && s.speed > 0.0 {
+                                        parts.push(format!("{}/s", fmt_bytes(s.speed as u64)));
+                                    }
+                                    parts.join(" · ")
+                                })
+                        }}
+                    </span>
+                </div>
+            </section>
+        </Show>
+
+        <Show when=move || !lines.with(Vec::is_empty)>
+            <section class="section">
+                <div class="section-head">
+                    <h2>"Files"</h2>
+                    <span class="meta num">
+                        {move || {
+                            ctx.snap
+                                .with(|s| {
+                                    let count = if s.status.sending {
+                                        s.picked.iter().map(|p| p.count).sum()
+                                    } else {
+                                        s.status.offer.as_ref().map_or(0, |o| o.count)
+                                    };
+                                    format!("{} · {}", plural(count, "file"), fmt_bytes(total.get()))
+                                })
+                        }}
+                    </span>
+                </div>
+                <ul class="manifest" class:moving=move || phase.get() == "transferring" aria-label="Files">
+                    {move || {
+                        lines
+                            .get()
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, l)| {
+                                let state = move || states.with(|s| s.get(i).copied().unwrap_or(LineState::Listed));
+                                let size = l.size;
+                                view! {
+                                    <li
+                                        class="line"
+                                        class:active=move || matches!(state(), LineState::Moving(_))
+                                        class:arrived=move || state() == LineState::Arrived
+                                    >
+                                        <span class="badge" class:dir=l.dir>{l.badge.clone()}</span>
+                                        <span class="line-main">
+                                            <span class="line-name">{l.name.clone()}</span>
+                                            {l.sub.clone().map(|s| view! { <span class="line-sub">{s}</span> })}
+                                        </span>
+                                        <span class="line-end num">
+                                            {move || match state() {
+                                                LineState::Arrived => {
+                                                    view! {
+                                                        <span class="verified">
+                                                            <Ico icon=Icon::Check />
+                                                            "verified"
+                                                        </span>
+                                                    }
+                                                        .into_any()
+                                                }
+                                                LineState::Moving(f) => {
+                                                    view! { <span>{format!("{:.0}%", f * 100.0)}</span> }.into_any()
+                                                }
+                                                _ => view! { <span>{fmt_bytes(size)}</span> }.into_any(),
+                                            }}
+                                        </span>
+                                    </li>
+                                }
+                            })
+                            .collect_view()
+                    }}
+                </ul>
+            </section>
+        </Show>
+
+        {move || {
+            let show = matches!(phase.get().as_str(), "offer" | "done");
+            status
+                .with(|s| s.text.clone().or_else(|| s.offer.as_ref().and_then(|o| o.text.clone())))
+                .filter(|_| show)
+                .map(|t| {
+                    view! {
+                        <section class="section">
+                            <div class="section-head">
+                                <h2>"Message"</h2>
+                                <button class="btn ghost" on:click=copy_text>
+                                    <Ico icon=Icon::Copy />
+                                    "Copy"
+                                </button>
+                            </div>
+                            <pre class="message">{t}</pre>
+                        </section>
+                    }
+                })
+        }}
+
+        <Show when=move || status.with(|s| !s.warnings.is_empty())>
+            <section class="section">
+                <ul class="warnings">
+                    {move || {
+                        status
+                            .with(|s| {
+                                s.warnings
+                                    .iter()
+                                    .map(|w| {
+                                        view! {
+                                            <li>
+                                                <Ico icon=Icon::Alert />
+                                                <span>{w.clone()}</span>
+                                            </li>
+                                        }
+                                    })
+                                    .collect_view()
+                            })
+                    }}
+                </ul>
+            </section>
+        </Show>
+
+        <div class="dock">
             <Show
                 when=running
                 fallback=move || {
@@ -699,6 +1151,7 @@ fn TransferView() -> impl IntoView {
                             !mobile.get() && status.with(|s| !s.sending && s.saved_files > 0)
                         }>
                             <button class="btn secondary" on:click=move |_| ctx.act("open_downloads", NoArgs {})>
+                                <Ico icon=Icon::Folder />
                                 "Open folder"
                             </button>
                         </Show>
@@ -708,10 +1161,21 @@ fn TransferView() -> impl IntoView {
                     }
                 }
             >
-                // While an offer is pending, Decline already covers this.
-                <Show when=move || phase.get() != "offer">
-                    <button class="btn secondary" on:click=move |_| ctx.act("cancel", NoArgs {})>
-                        "Cancel"
+                <Show
+                    when=move || phase.get() == "offer"
+                    fallback=move || {
+                        view! {
+                            <button class="btn secondary" on:click=move |_| ctx.act("cancel", NoArgs {})>
+                                "Cancel"
+                            </button>
+                        }
+                    }
+                >
+                    <button class="btn secondary" on:click=move |_| ctx.act("respond", Accept { accept: false })>
+                        "Decline"
+                    </button>
+                    <button class="btn primary" on:click=move |_| ctx.act("respond", Accept { accept: true })>
+                        "Accept"
                     </button>
                 </Show>
             </Show>

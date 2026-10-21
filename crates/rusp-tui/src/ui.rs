@@ -7,11 +7,16 @@ use rusp_core::format_bytes;
 use crate::input::TextField;
 use crate::{App, HOME_ITEMS, Screen, SettingsForm, Transfer, plural};
 
-const ACCENT: Color = Color::Cyan;
+// The departure-board palette shared with the app: board blue, flap charcoal,
+// platform yellow for whatever is live.
+const BOARD: Color = Color::Rgb(20, 32, 74);
+const FLAP: Color = Color::Rgb(34, 37, 46);
+const GLYPH: Color = Color::Rgb(243, 244, 246);
+const ACCENT: Color = Color::Rgb(245, 197, 24);
 const MUTED: Color = Color::DarkGray;
-const OK: Color = Color::Green;
-const BAD: Color = Color::Red;
-const WARN: Color = Color::Yellow;
+const OK: Color = Color::Rgb(76, 197, 132);
+const BAD: Color = Color::Rgb(242, 107, 96);
+const WARN: Color = Color::Rgb(232, 181, 75);
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LOGO: [&str; 3] = ["┬─┐┬ ┬┌─┐┌─┐", "├┬┘│ │└─┐├─┘", "┴└─└─┘└─┘┴  "];
 
@@ -92,7 +97,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         route.join(" + ")
     };
     let left = Line::from(vec![
-        " rusp ".bold().fg(Color::Black).bg(ACCENT),
+        " rusp ".bold().fg(GLYPH).bg(BOARD),
         "  end-to-end encrypted file transfer".fg(MUTED),
     ]);
     f.render_widget(left, area);
@@ -235,7 +240,7 @@ fn draw_browser(f: &mut Frame, area: Rect, b: &mut crate::browser::Browser) {
             ]))
         })
         .collect();
-    let list = List::new(items).highlight_style(Style::new().bg(Color::Rgb(40, 44, 52)).bold());
+    let list = List::new(items).highlight_style(Style::new().bg(BOARD).fg(GLYPH).bold());
     f.render_stateful_widget(list, list_rect, &mut b.state);
     if b.entries.is_empty() && b.error.is_none() {
         f.render_widget(Line::from("  (empty)").fg(MUTED), list_rect);
@@ -405,6 +410,37 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
     }
 }
 
+/// The code as a row of split-flap cells: nameplate digits in yellow, words in
+/// white. Cells narrow when the full-size row would not fit in `width` columns.
+fn flap_line(code: &str, width: u16) -> Line<'static> {
+    let words: Vec<&str> = code.split('-').collect();
+    let chars: usize = words.iter().map(|w| w.chars().count()).sum();
+    let wide = chars * 4 + words.len().saturating_sub(1) * 2 <= width as usize;
+    let mut spans = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(if wide { "  " } else { " " }));
+        }
+        for ch in word.chars() {
+            let fg = if i == 0 && ch.is_ascii_digit() {
+                ACCENT
+            } else {
+                GLYPH
+            };
+            let cell = if wide {
+                format!(" {} ", ch.to_ascii_uppercase())
+            } else {
+                ch.to_ascii_uppercase().to_string()
+            };
+            spans.push(Span::styled(cell, Style::new().bold().fg(fg).bg(FLAP)));
+            if wide {
+                spans.push(Span::raw(" "));
+            }
+        }
+    }
+    Line::from(spans)
+}
+
 fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
     let title = if t.sending {
         " Sending "
@@ -427,10 +463,7 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
     .areas(inner);
 
     // Code
-    let mut code_lines = vec![Line::from(vec![
-        "Code  ".fg(MUTED),
-        Span::styled(t.code.clone(), Style::new().bold().fg(ACCENT)),
-    ])];
+    let mut code_lines = vec![flap_line(&t.code, code_area.width)];
     if t.sending {
         code_lines.push(Line::from(""));
         code_lines.push(Line::from(vec![
