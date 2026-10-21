@@ -351,7 +351,15 @@ fn Band(busy: Memo<bool>) -> impl IntoView {
                     }
                 >
                     <div class="board-head">
-                        <h1>{move || if sending.get() { "Sending" } else { "Receiving" }}</h1>
+                        <h1>
+                            {move || match (status.with(|s| s.phase.clone()).as_str(), sending.get()) {
+                                ("done", true) => "Sent",
+                                ("done", false) => "Received",
+                                ("failed", _) => "Stopped",
+                                (_, true) => "Sending",
+                                (_, false) => "Receiving",
+                            }}
+                        </h1>
                     </div>
                     {move || {
                         let c = code.get();
@@ -440,6 +448,20 @@ fn FlapBoard(code: String, compact: Signal<bool>) -> impl IntoView {
     let label = format!("Code {}", code.replace('-', " "));
     // Every row is the same width, padded with blank flaps like a real board.
     let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(8);
+    // Compact, the rows pair up in two columns ("1303 OPEN" over "VOID LIFE"),
+    // each padded to its column's width; the stylesheet sizes the tiles so the
+    // widest pairing fits on the line.
+    let column_width: Vec<usize> = (0..2)
+        .map(|col| {
+            rows.iter()
+                .skip(col)
+                .step_by(2)
+                .map(Vec::len)
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let pair_cells: usize = column_width.iter().sum();
     let mut index = 0;
     let row_views = rows
         .iter()
@@ -464,14 +486,23 @@ fn FlapBoard(code: String, compact: Signal<bool>) -> impl IntoView {
                 })
                 .collect_view();
             let pad = (row.len()..width)
-                .map(|_| view! { <span class="flap pad"></span> })
+                .map(|p| {
+                    let spare = p >= column_width[r % 2];
+                    view! { <span class="flap pad" class:spare=spare></span> }
+                })
                 .collect_view();
             view! { <div class="board-row">{cells}{pad}</div> }
         })
         .collect_view();
 
     view! {
-        <div class="board" class:compact=move || compact.get() role="img" aria-label=label>
+        <div
+            class="board"
+            class:compact=move || compact.get()
+            style=format!("--pair-cells: {}", pair_cells.max(1))
+            role="img"
+            aria-label=label
+        >
             <div class="board-rows" aria-hidden="true">{row_views}</div>
         </div>
     }
