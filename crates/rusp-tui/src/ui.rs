@@ -469,7 +469,7 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
         code_lines.push(Line::from(vec![
             "On the other device run ".fg(MUTED),
             format!("rusp {}", t.code).bold(),
-            " or choose Receive and type the code.".fg(MUTED),
+            " or choose Receive and scan or type the code.".fg(MUTED),
         ]));
     }
     f.render_widget(Paragraph::new(code_lines), code_area);
@@ -550,6 +550,33 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
             Line::from(fit(&stats, stats_row.width as usize)).fg(MUTED),
             stats_row,
         );
+    }
+
+    // While the sender waits, the code as a QR code for the app's scanner,
+    // beside the log (or above it in a narrow terminal), when it fits.
+    let mut rest = rest;
+    if t.sending && t.started.is_none() && t.outcome.is_none() {
+        let qr = crate::qr::rows(&t.code);
+        let (w, h) = (
+            qr.first().map_or(0, |r| r.chars().count()) as u16,
+            qr.len() as u16,
+        );
+        let side_by_side = rest.width >= w + 3 + 24 && rest.height >= h;
+        let stacked = rest.width >= w && rest.height >= h + 2;
+        if side_by_side || stacked {
+            let [qr_area, log_area] = if side_by_side {
+                Layout::horizontal([Constraint::Length(w + 3), Constraint::Min(0)]).areas(rest)
+            } else {
+                Layout::vertical([Constraint::Length(h + 1), Constraint::Min(0)]).areas(rest)
+            };
+            let style = Style::new().fg(Color::Black).bg(Color::White);
+            let lines: Vec<Line> = qr
+                .into_iter()
+                .map(|r| Line::from(Span::styled(r, style)))
+                .collect();
+            f.render_widget(Paragraph::new(lines), qr_area);
+            rest = log_area;
+        }
     }
 
     // Received text, then log

@@ -151,6 +151,8 @@ struct Inner {
     settings: Settings,
     settings_path: Option<PathBuf>,
     download_dir: PathBuf,
+    /// Shared into the app and not yet picked up by the UI.
+    shared: SharedView,
 }
 
 struct AppState(Mutex<Inner>);
@@ -565,6 +567,102 @@ async fn add_paths(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Files and text shared into the app from another app's share sheet
+/// (Android), which the runtime hands over as URLs: `content://` URIs for
+/// files, and text as a link or a `data:text/plain` URL. The files join the
+/// picked list; the UI picks up the count and the text for the message.
+#[cfg(target_os = "android")]
+fn receive_shared(app: &AppHandle, urls: Vec<tauri::Url>) {
+    let mut files = Vec::new();
+    let mut texts = Vec::new();
+    for url in urls {
+        match url.scheme() {
+            "content" | "file" => files.push(url),
+            "data" => texts.extend(data_url_text(&url)),
+            _ => texts.push(link_text(&url)),
+        }
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let app2 = app.clone();
+        let items = tauri::async_runtime::spawn_blocking(move || {
+            files
+                .into_iter()
+                .filter_map(|u| match describe(&app2, FilePath::Url(u)) {
+                    Ok(item) => Some(item),
+                    Err(e) => {
+                        tracing::warn!("skipping a shared file: {e}");
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        {
+            let state = app.state::<AppState>();
+            let mut inner = state.0.lock().unwrap();
+            inner.shared.files += items.len();
+            for text in texts {
+                match &mut inner.shared.text {
+                    Some(t) => {
+                        t.push('\n');
+                        t.push_str(&text);
+                    }
+                    None => inner.shared.text = Some(text),
+                }
+            }
+        }
+        add_picked(&app, items);
+        let _ = app.emit("shared", ());
+    });
+}
+
+/// The text of a `data:text/plain,…` URL.
+#[cfg(any(target_os = "android", test))]
+fn data_url_text(url: &tauri::Url) -> Option<String> {
+    let (kind, data) = url.path().split_once(',')?;
+    if !kind.starts_with("text/plain") {
+        return None;
+    }
+    let text = percent_encoding::percent_decode_str(data).decode_utf8_lossy();
+    Some(text.into_owned()).filter(|t| !t.trim().is_empty())
+}
+
+/// Shared text that starts with a link arrives parsed as a URL, so
+/// "https://example.com see this" comes in as ".../see%20this". Undo the
+/// escapes URL parsing adds for characters it doesn't allow.
+#[cfg(any(target_os = "android", test))]
+fn link_text(url: &tauri::Url) -> String {
+    const ADDED: [(&str, &str); 8] = [
+        ("%20", " "),
+        ("%22", "\""),
+        ("%27", "'"),
+        ("%3C", "<"),
+        ("%3E", ">"),
+        ("%60", "`"),
+        ("%7B", "{"),
+        ("%7D", "}"),
+    ];
+    ADDED
+        .iter()
+        .fold(url.to_string(), |s, (escaped, c)| s.replace(escaped, c))
+}
+
+/// What arrived from other apps' share sheets since the UI last asked.
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SharedView {
+    files: usize,
+    text: Option<String>,
+}
+
+#[tauri::command]
+fn take_shared(state: State<AppState>) -> Option<SharedView> {
+    let shared = std::mem::take(&mut state.0.lock().unwrap().shared);
+    (shared.files > 0 || shared.text.is_some()).then_some(shared)
+}
+
 #[tauri::command]
 fn remove_picked(app: AppHandle, state: State<AppState>, index: usize) {
     {
@@ -817,6 +915,7 @@ pub fn run() {
             pick_files,
             pick_folder,
             add_paths,
+            take_shared,
             remove_picked,
             start_send,
             start_receive,
@@ -827,13 +926,42 @@ pub fn run() {
             pick_download_dir,
             open_downloads,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running the Rusp app");
+        .build(tauri::generate_context!())
+        .expect("error while building the Rusp app")
+        .run(|_app, _event| {
+            #[cfg(target_os = "android")]
+            if let tauri::RunEvent::Opened { urls } = _event {
+                receive_shared(_app, urls);
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_text_comes_out_of_data_urls() {
+        let url = tauri::Url::parse(
+            "data:text/plain,see%20you%20at%208%20%E2%80%94%20bring%20the%20cable",
+        )
+        .unwrap();
+        assert_eq!(
+            data_url_text(&url).as_deref(),
+            Some("see you at 8 \u{2014} bring the cable")
+        );
+        let blank = tauri::Url::parse("data:text/plain,%20").unwrap();
+        assert_eq!(data_url_text(&blank), None);
+        let image = tauri::Url::parse("data:image/png,abc").unwrap();
+        assert_eq!(data_url_text(&image), None);
+    }
+
+    #[test]
+    fn shared_links_keep_their_words() {
+        let text = "https://github.com/schollz/croc shared from the browser";
+        let url = tauri::Url::parse(text).unwrap();
+        assert_eq!(link_text(&url), text);
+    }
 
     #[test]
     fn notice_shows_file_and_progress() {

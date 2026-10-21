@@ -58,6 +58,9 @@ enum Command {
         /// Number of words in a generated code.
         #[arg(long, default_value_t = rusp_core::code::DEFAULT_WORDS as u8, value_parser = clap::value_parser!(u8).range(2..=8))]
         words: u8,
+        /// Also show the code as a QR code, to scan with the Rusp app.
+        #[arg(long)]
+        qr: bool,
     },
     /// Receive with a code (also: `rusp <code>`).
     #[command(visible_alias = "r")]
@@ -165,7 +168,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             text,
             code,
             words,
-        }) => send(&settings, &overrides, paths, text, code, words.into()).await,
+            qr,
+        }) => send(&settings, &overrides, paths, text, code, words.into(), qr).await,
         Some(Command::Receive {
             code,
             out,
@@ -268,6 +272,7 @@ async fn send(
     text: Option<String>,
     code: Option<String>,
     words: usize,
+    qr: bool,
 ) -> anyhow::Result<()> {
     let opts = settings.options_with(overrides);
     let mut req = SendRequest::default();
@@ -308,6 +313,14 @@ async fn send(
     eprintln!("On the other device run:");
     eprintln!("    rusp {code}");
     eprintln!();
+    if qr {
+        eprintln!("Or scan this in the Rusp app (Receive, then Scan code):");
+        eprintln!();
+        for row in rusp_tui::qr::rows(code.as_str()) {
+            eprintln!("    {}", console::style(row).black().on_white());
+        }
+        eprintln!();
+    }
     if opts.relay.is_none() {
         eprintln!("(No relay configured: the receiver must be on the same network.");
         eprintln!(

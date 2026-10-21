@@ -2,6 +2,7 @@
 //! backend; this renders the latest snapshot and calls commands.
 
 mod icons;
+mod qr;
 mod tauri;
 
 use std::time::Duration;
@@ -12,6 +13,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::icons::{Ico, Icon};
+use crate::qr::{CodeQr, Scanner};
 use crate::tauri::{NoArgs, call, run};
 
 // ---------------------------------------------------------------------------
@@ -96,6 +98,14 @@ struct DropPayload {
     paths: Vec<String>,
 }
 
+/// Files and text shared into the app from another app (Android).
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SharedView {
+    files: usize,
+    text: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Shared state and helpers
 // ---------------------------------------------------------------------------
@@ -113,6 +123,8 @@ struct Ctx {
     toast: RwSignal<Option<String>>,
     tab: RwSignal<Tab>,
     dragging: RwSignal<bool>,
+    /// The message being written on the Send tab.
+    draft: RwSignal<String>,
 }
 
 impl Ctx {
@@ -153,6 +165,30 @@ impl Ctx {
         }
         self.tab.set(Tab::Send);
         self.act("add_paths", Args { paths });
+    }
+
+    /// Picks up anything shared into the app from another app's share sheet:
+    /// the backend adds the files, and shared text goes into the message.
+    fn take_shared(self) {
+        spawn_local(async move {
+            let shared = match call::<Option<SharedView>>("take_shared", &NoArgs {}).await {
+                Ok(Some(s)) if s.files > 0 || s.text.is_some() => s,
+                Ok(_) => return,
+                Err(e) => return self.notify(e),
+            };
+            self.tab.set(Tab::Send);
+            if let Some(text) = shared.text {
+                self.draft.update(|d| {
+                    if !d.trim().is_empty() {
+                        d.push('\n');
+                    }
+                    d.push_str(&text);
+                });
+            }
+            if shared.files > 0 {
+                self.notify(format!("Added {}", plural(shared.files, "shared file")));
+            }
+        });
     }
 }
 
@@ -236,11 +272,13 @@ fn App() -> impl IntoView {
     let toast = RwSignal::new(None::<String>);
     let tab = RwSignal::new(Tab::Send);
     let dragging = RwSignal::new(false);
+    let draft = RwSignal::new(String::new());
     let ctx = Ctx {
         snap,
         toast,
         tab,
         dragging,
+        draft,
     };
     provide_context(ctx);
 
@@ -250,6 +288,10 @@ fn App() -> impl IntoView {
             Ok(s) => snap.set(s),
             Err(e) => ctx.notify(e),
         }
+        // Shared from another app: at launch (possibly before this page
+        // loaded), or later while the app was running.
+        tauri::listen("shared", move |_: IgnoredAny| ctx.take_shared()).await;
+        ctx.take_shared();
         // Desktop drag and drop onto the window.
         tauri::listen("tauri://drag-enter", move |_: IgnoredAny| {
             dragging.set(true)
@@ -368,14 +410,21 @@ fn Band(busy: Memo<bool>) -> impl IntoView {
                     }}
                     <Show when=move || sending.get() && waiting.get()>
                         <div class="board-foot">
-                            <p>
-                                "On the other device, choose Receive and enter this code, or run "
-                                <code>{move || format!("rusp {}", code.get())}</code>
-                            </p>
-                            <button class="btn on-band" on:click=copy_code>
-                                <Ico icon=Icon::Copy />
-                                "Copy code"
-                            </button>
+                            <div class="board-foot-main">
+                                <p>
+                                    "On the other device, choose Receive and scan or type this code, or run "
+                                    <code>{move || format!("rusp {}", code.get())}</code>
+                                </p>
+                                <button class="btn on-band" on:click=copy_code>
+                                    <Ico icon=Icon::Copy />
+                                    "Copy code"
+                                </button>
+                            </div>
+                            {move || {
+                                let c = code.get();
+                                (!c.is_empty())
+                                    .then(|| view! { <figure class="qr-card"><CodeQr code=c /></figure> })
+                            }}
                         </div>
                     </Show>
                 </Show>
@@ -515,7 +564,7 @@ fn FlapBoard(code: String, compact: Signal<bool>) -> impl IntoView {
 #[component]
 fn SendView() -> impl IntoView {
     let ctx = ctx();
-    let text = RwSignal::new(String::new());
+    let text = ctx.draft;
     let picked = Memo::new(move |_| ctx.snap.with(|s| s.picked.clone()));
     let mobile = Memo::new(move |_| ctx.snap.with(|s| s.mobile));
 
@@ -527,10 +576,7 @@ fn SendView() -> impl IntoView {
                 text: Option<String>,
             }
             match call::<String>("start_send", &Args { text: Some(t) }).await {
-                // This view is usually gone by now (the transfer screen replaced it).
-                Ok(_) => {
-                    let _ = text.try_set(String::new());
-                }
+                Ok(_) => text.set(String::new()),
                 Err(e) => ctx.notify(e),
             }
         });
@@ -652,6 +698,8 @@ fn SendView() -> impl IntoView {
 fn ReceiveView() -> impl IntoView {
     let ctx = ctx();
     let code = RwSignal::new(String::new());
+    let scanning = RwSignal::new(false);
+    let mobile = Memo::new(move |_| ctx.snap.with(|s| s.mobile));
     let dir = Memo::new(move |_| ctx.snap.with(|s| s.settings.download_dir.clone()));
     let receive = move || {
         #[derive(Serialize)]
@@ -689,8 +737,34 @@ fn ReceiveView() -> impl IntoView {
                     }
                 }
             />
-            <p class="hint">"Type the code from the sending device. Spaces work as well as dashes."</p>
+            <p class="hint">
+                {move || {
+                    if mobile.get() {
+                        "Scan the QR code on the sending device, or type its code. Spaces work as well as dashes."
+                    } else {
+                        "Type the code from the sending device. Spaces work as well as dashes."
+                    }
+                }}
+            </p>
+            <Show when=move || mobile.get()>
+                <div class="actions">
+                    <button class="btn secondary" on:click=move |_| scanning.set(true)>
+                        <Ico icon=Icon::Scan />
+                        "Scan code"
+                    </button>
+                </div>
+            </Show>
         </section>
+        <Show when=move || scanning.get()>
+            <Scanner
+                on_code=Callback::new(move |c: String| {
+                    scanning.set(false);
+                    code.set(c);
+                    receive();
+                })
+                on_close=Callback::new(move |()| scanning.set(false))
+            />
+        </Show>
         <section class="section quiet">
             <div class="kv">
                 <span class="kv-key">"Saving to"</span>

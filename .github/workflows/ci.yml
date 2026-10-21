@@ -19,3 +19,6 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # The app's frontend (QR drawing and decoding) builds natively for its unit tests.
+      - run: cargo test -p rusp-ui
+        if: matrix.os == 'ubuntu-latest'

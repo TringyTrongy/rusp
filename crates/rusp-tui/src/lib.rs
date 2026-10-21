@@ -2,6 +2,7 @@
 
 mod browser;
 mod input;
+pub mod qr;
 mod ui;
 
 use std::collections::VecDeque;

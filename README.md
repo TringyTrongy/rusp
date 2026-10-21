@@ -26,6 +26,8 @@ On the other device run:
 - **Integrity.** Each file is hashed with BLAKE3 on both ends.
 - **Safe receiving.** Paths are sanitised: no `..`, absolute paths or Windows reserved names. Existing files are never overwritten; new ones are saved as `name (1).ext` unless you pass `--overwrite`.
 - **Self-hostable relay** with an optional password.
+- **QR codes.** The sender also shows the code as a QR code (in the app, the terminal UI, and with `rusp send --qr`); the Android app scans it with the camera.
+- **Share to Rusp on Android.** Rusp appears in the share sheet: shared files land in the Send list, shared text and links in the message.
 
 ## Install / build
 
@@ -82,6 +84,7 @@ See [Tauri's signing guide](https://v2.tauri.app/distribute/sign/android/).
 rusp send file.zip folder/            # send files and folders
 rusp send --text "the wifi password"  # send text (use "-" to read stdin)
 rusp send --code 1234-my-own-phrase x # choose the code yourself
+rusp send --qr photo.jpg              # also show the code as a QR code
 rusp 4821-orbit-velvet-candle         # receive (same as `rusp receive …`)
 rusp receive -o ~/inbox -y            # choose the folder, skip the prompt
 rusp                                   # interactive terminal UI
@@ -161,7 +164,7 @@ app/src-tauri      Tauri 2 backend for desktop and Android
 
 The workflow and ideas are the same: codes, a relay, LAN discovery and resume. The wire protocol is rusp's own, so rusp and croc clients cannot talk to each other.
 There is no public rusp relay: host your own (it's one command) or stay on the local network.
-Not yet implemented: compression, sending from stdin as a file, QR codes, and picking whole folders in the Android app (pick files there).
+Not yet implemented: compression, sending from stdin as a file, and picking whole folders in the Android app (pick files there).
 
 ## License
 
