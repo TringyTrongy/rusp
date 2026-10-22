@@ -6,7 +6,9 @@
 #
 #   .\scripts\android-apk.ps1               # unsigned APK
 #   .\scripts\android-apk.ps1 -DebugSign    # signed with ~/.android/debug.keystore, for testing
-param([switch]$DebugSign)
+#   .\scripts\android-apk.ps1 -ReleaseSign  # signed with the release key, so it can update an
+#                                           # installed release (~/.android/rusp-release.jks)
+param([switch]$DebugSign, [switch]$ReleaseSign)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -46,13 +48,23 @@ $apk = Get-ChildItem "$android\app\build\outputs\apk" -Recurse -Filter "*release
     Sort-Object LastWriteTime | Select-Object -Last 1
 $out = "$root\dist"
 New-Item -ItemType Directory -Force $out | Out-Null
-if ($DebugSign) {
+if ($DebugSign -or $ReleaseSign) {
     $bt = (Get-ChildItem "$env:ANDROID_HOME\build-tools" | Sort-Object Name | Select-Object -Last 1).FullName
     $aligned = "$out\rusp-aligned.apk"
     & "$bt\zipalign.exe" -f -p 4 $apk.FullName $aligned
-    $signed = "$out\rusp-$version-arm64-debugsigned.apk"
-    & "$bt\apksigner.bat" sign --ks "$env:USERPROFILE\.android\debug.keystore" --ks-pass pass:android `
-        --key-pass pass:android --ks-key-alias androiddebugkey --out $signed $aligned
+    if ($ReleaseSign) {
+        # The key the release workflow signs with (GitHub secret ANDROID_KEYSTORE); its
+        # password is read from a file next to it so it never appears on a command line.
+        $env:KEYSTORE_PASSWORD = (Get-Content "$env:USERPROFILE\.android\rusp-release-password.txt" -Raw).Trim()
+        $signed = "$out\rusp-$version-arm64.apk"
+        & "$bt\apksigner.bat" sign --ks "$env:USERPROFILE\.android\rusp-release.jks" `
+            --ks-pass env:KEYSTORE_PASSWORD --ks-key-alias rusp --out $signed $aligned
+        Remove-Item Env:KEYSTORE_PASSWORD
+    } else {
+        $signed = "$out\rusp-$version-arm64-debugsigned.apk"
+        & "$bt\apksigner.bat" sign --ks "$env:USERPROFILE\.android\debug.keystore" --ks-pass pass:android `
+            --key-pass pass:android --ks-key-alias androiddebugkey --out $signed $aligned
+    }
     Remove-Item $aligned, "$signed.idsig" -ErrorAction SilentlyContinue
     Write-Host "APK: $signed"
 } else {

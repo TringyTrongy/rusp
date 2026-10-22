@@ -77,7 +77,7 @@ cargo tauri android build --apk --target aarch64 # release APK for arm64 phones
 ```
 
 On Windows, `cargo tauri android build` needs **Developer Mode** (Settings → System → For developers), because it symlinks the native library into the Gradle project.
-Without Developer Mode, run `.\scripts\android-apk.ps1 -DebugSign`. It copies the library instead and leaves a test-signed APK in `dist/`.
+Without Developer Mode, run `.\scripts\android-apk.ps1 -DebugSign`. It copies the library instead and leaves a test-signed APK in `dist/`. With the release key in `~/.android/rusp-release.jks`, `-ReleaseSign` signs it like the published APK, so it installs over a release.
 
 A release APK must be signed before it installs. For testing you can sign it with the debug key:
 
