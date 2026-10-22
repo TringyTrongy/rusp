@@ -231,6 +231,16 @@ fn badge(name: &str, is_dir: bool) -> String {
     }
 }
 
+/// Errors from the core are lowercase fragments ("relay refused the
+/// connection: …"); shown on their own, they read better capitalised.
+fn sentence(s: &str) -> String {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 fn route_label(s: &SettingsView) -> String {
     let relay = s.relay.trim();
     match (s.lan, relay.is_empty()) {
@@ -575,9 +585,10 @@ fn SendView() -> impl IntoView {
             struct Args {
                 text: Option<String>,
             }
-            match call::<String>("start_send", &Args { text: Some(t) }).await {
-                Ok(_) => text.set(String::new()),
-                Err(e) => ctx.notify(e),
+            // The message stays until the send succeeds (see the Done button),
+            // like the picked files, so a failed send can be retried as it was.
+            if let Err(e) = call::<String>("start_send", &Args { text: Some(t) }).await {
+                ctx.notify(e);
             }
         });
     };
@@ -1056,7 +1067,7 @@ fn TransferView() -> impl IntoView {
     };
     let detail = move || {
         status.with(|s| match s.phase.as_str() {
-            "failed" => s.error.clone(),
+            "failed" => s.error.as_deref().map(sentence),
             "done" if !s.sending && s.saved_files > 0 => {
                 s.saved_to.clone().map(|p| format!("Saved to {p}"))
             }
@@ -1260,7 +1271,15 @@ fn TransferView() -> impl IntoView {
                                 "Open folder"
                             </button>
                         </Show>
-                        <button class="btn primary" on:click=move |_| ctx.act("dismiss", NoArgs {})>
+                        <button
+                            class="btn primary"
+                            on:click=move |_| {
+                                if status.with_untracked(|s| s.sending && s.phase == "done") {
+                                    ctx.draft.set(String::new());
+                                }
+                                ctx.act("dismiss", NoArgs {});
+                            }
+                        >
                             "Done"
                         </button>
                     }
