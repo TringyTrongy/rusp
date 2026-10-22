@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Clear, LineGauge, List, ListItem, Paragraph, Wrap};
-use rusp_core::format_bytes;
+use rusp_core::{Code, format_bytes};
 
 use crate::input::TextField;
 use crate::{App, HOME_ITEMS, Screen, SettingsForm, Transfer, plural};
@@ -60,6 +60,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_settings(f, body, form);
             if form.editing {
                 "Enter done · Esc done"
+            } else if form.sel == SettingsForm::CODES_ROW {
+                "↑↓ move · ←→ change · s save · Esc back"
             } else {
                 "↑↓ move · Enter edit/toggle · s save · Esc back"
             }
@@ -332,11 +334,11 @@ fn draw_prompt(
 }
 
 fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
-    let box_area = centered(area, 78, 14);
+    let box_area = centered(area, 78, 16);
     let block = panel(" Settings ");
     let inner = block.inner(box_area).inner(Margin::new(1, 1));
     f.render_widget(block, box_area);
-    let rows = Layout::vertical([Constraint::Length(2); 5]).split(inner);
+    let rows = Layout::vertical([Constraint::Length(2); SettingsForm::ROWS + 1]).split(inner);
     let label_w = 18usize;
     let value_w = (inner.width as usize).saturating_sub(label_w + 2);
 
@@ -358,6 +360,11 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
             "Download folder",
             Some((&form.download, false)),
             "where received files are saved",
+        ),
+        (
+            "Codes",
+            None,
+            "what a send shows; words are longer and stronger",
         ),
     ];
     for (i, (label, field, help)) in entries.iter().enumerate() {
@@ -381,7 +388,10 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
                     Some(c),
                 )
             }
-            None => ((if form.lan { "on" } else { "off" }).to_string(), None),
+            None if i == SettingsForm::LAN_ROW => {
+                ((if form.lan { "on" } else { "off" }).to_string(), None)
+            }
+            None => (form.codes.to_string(), None),
         };
         f.render_widget(
             Line::from(vec![
@@ -406,15 +416,21 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
         }
     }
     if let Some(msg) = &form.message {
-        f.render_widget(Line::from(msg.as_str()).fg(OK), rows[4]);
+        f.render_widget(Line::from(msg.as_str()).fg(OK), rows[SettingsForm::ROWS]);
     }
 }
 
 /// The code as a row of split-flap cells: digits in yellow, words in white.
-/// Cells narrow when the full-size row would not fit in `width` columns.
+/// A six-digit code shows as two groups of three. Cells narrow when the
+/// full-size row would not fit in `width` columns.
 fn flap_line(code: &str, width: u16) -> Line<'static> {
-    let words: Vec<&str> = code.split('-').collect();
     let numeric = code.chars().all(|c| c.is_ascii_digit() || c == '-');
+    let digits: String = code.chars().filter(char::is_ascii_digit).collect();
+    let words: Vec<&str> = if numeric && digits.len() == 6 {
+        vec![&digits[..3], &digits[3..]]
+    } else {
+        code.split('-').collect()
+    };
     let chars: usize = words.iter().map(|w| w.chars().count()).sum();
     let wide = chars * 4 + words.len().saturating_sub(1) * 2 <= width as usize;
     let mut spans = Vec::new();
@@ -466,11 +482,12 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
 
     // Code
     let mut code_lines = vec![flap_line(&t.code, code_area.width)];
-    if t.sending {
+    if t.sending && !t.code.is_empty() {
+        let typed = Code::parse(&t.code).map_or_else(|_| t.code.clone(), |c| c.compact().into());
         code_lines.push(Line::from(""));
         code_lines.push(Line::from(vec![
             "On the other device run ".fg(MUTED),
-            format!("rusp {}", t.code).bold(),
+            format!("rusp {typed}").bold(),
             " or choose Receive and scan or type the code.".fg(MUTED),
         ]));
     }

@@ -10,22 +10,21 @@ A [croc](https://github.com/schollz/croc)-style tool written entirely in Rust, w
 ```text
 $ rusp send report.pdf photos/
 Sending 214 files (700.0 MiB)
-Code is: 482-913
-
-On the other device run:
-    rusp 482-913
+Code: 482 913
+On the other device: rusp 482913
 ```
 
 ## Features
 
-- **Six-digit codes** like `482 913`, quick to read out and type on a phone. Spaces or dashes, either way. For more strength, `rusp send --words 3` makes a word code like `4821-orbit-velvet-candle` (4 digits + 3 of the 2048 BIP-39 words).
-- **End-to-end encryption.** The code feeds a SPAKE2 key exchange, so a wrong guess fails immediately and gives an attacker exactly one online try: a 1-in-10,000 chance with a six-digit code, and the failed attempt cancels the transfer where both sides see it. Every frame is sealed with ChaCha20-Poly1305 using per-direction keys.
+- **Six-digit codes** like `482 913`, quick to read out and type on a phone. Spaces or dashes, either way. For more strength, `rusp send --words 3` makes a word code like `4821-orbit-velvet-candle` (4 digits + 3 of the 2048 BIP-39 words); `rusp config --code words` makes that the default, as does the Codes setting in the app and the terminal UI.
+- **End-to-end encryption.** The code feeds a SPAKE2 key exchange, so a wrong guess fails immediately and gives an attacker exactly one online try: a 1-in-10,000 chance with a six-digit code. A code allows one try. After a wrong one it stops working on both sides ("Someone entered a wrong code, so this code stopped working"), and the sender sends again for a new code. Every frame is sealed with ChaCha20-Poly1305 using per-direction keys.
+- **Codes are checked before they are shown.** The sender first takes its place on the relay and asks the local network whether anyone else is using the code's room, and only shows a code that is free. On the receiving side, the app starts on Enter rather than at the sixth digit, so a typo doesn't use up the sender's code.
 - **Local network first.** The receiver broadcasts on the LAN and connects directly when the sender is nearby. Otherwise both meet at a relay, which only ever sees ciphertext.
 - **Folders, multiple files and text messages.** Empty directories are preserved.
 - **Resume.** Interrupted downloads stay as `name.rusp-part`. The next transfer of the same file continues where it stopped, after verifying the partial data matches (BLAKE3).
 - **Integrity.** Each file is hashed with BLAKE3 on both ends.
 - **Safe receiving.** Paths are sanitised: no `..`, absolute paths or Windows reserved names. Existing files are never overwritten; new ones are saved as `name (1).ext` unless you pass `--overwrite`.
-- **Self-hostable relay** with an optional password.
+- **Self-hostable relay** with an optional password and limits per address.
 - **QR codes.** The sender also shows the code as a QR code (in the app, the terminal UI, and with `rusp send --qr`); the Android app scans it with the camera.
 - **Share to Rusp on Android.** Rusp appears in the share sheet: shared files land in the Send list, shared text and links in the message.
 
@@ -97,7 +96,8 @@ rusp send --text "the wifi password"  # send text (use "-" to read stdin)
 rusp send --code 1234-my-own-phrase x # choose the code yourself
 rusp send --words 3 secret.pdf        # a longer, stronger word code
 rusp send --qr photo.jpg              # also show the code as a QR code
-rusp 482-913                          # receive (same as `rusp receive …`)
+rusp 482 913                          # receive (same as `rusp receive …`)
+rusp config --code words:4            # make 4-word codes the default
 rusp receive -o ~/inbox -y            # choose the folder, skip the prompt
 rusp                                   # interactive terminal UI
 ```
@@ -113,6 +113,8 @@ Without a relay, both devices must be on the same local network. To transfer acr
 rusp relay                                 # listens on 0.0.0.0:9009
 rusp relay --listen [::]:9009 --password s3cret
 ```
+
+Give a relay that others can reach a password. Six-digit codes share 100 rooms, so on an open relay a stranger could hold rooms to get in the way of transfers. Senders notice this and draw a new code, and after a few such codes they suggest a password or word codes. The relay also limits each address to 8 connections waiting at once and 30 joins a minute, answering beyond that as if the room were taken; `--max-waiting-per-ip N` and `--joins-per-minute N` change the limits (0 turns one off).
 
 Then point clients at it, once:
 
@@ -164,10 +166,12 @@ sender                         relay / LAN                        receiver
   │◀──────────────────────────────────────────────────── Finished ───┤
 ```
 
-- Only the hashed room (the first two digits, `48`) is ever visible to the relay or the LAN. The rest of the code never leaves either device; it is only used in SPAKE2. Two senders whose codes share a room can't wait on one relay at the same time, so the second is given a new code automatically. (A word code's room is its first two segments, such as `4821-orbit`.)
+- Only the hashed room (the first two digits, `48`) is ever visible to the relay or the LAN. The rest of the code never leaves either device; it is only used in SPAKE2. (A word code's room is its first two segments, such as `4821-orbit`.)
+- Reserve, then show. The sender holds the room on the relay and asks the LAN whether another sender is answering for it, for at most 1.5 seconds, and draws another code if the room is taken. Nobody can know a code before it is shown, so a peer that pairs with the sender before then is dropped without starting SPAKE2, and a new code is drawn. If the relay only reports the room as taken after the code was shown, the sender shows a new code and says so.
 - After SPAKE2, HKDF-SHA256 derives a key for each direction and a confirmation key. Frames are `u32 length ‖ ChaCha20-Poly1305(kind ‖ payload)`, with the frame counter as the nonce.
 - The relay pairs one sender with one receiver per room, sends keepalives while they wait, then just copies bytes.
-- LAN discovery: the receiver broadcasts `RUSPQRY1 ‖ room` on UDP 9009. The sender replies with its TCP port and the receiver connects directly.
+- LAN discovery: the receiver broadcasts `RUSPQRY1 ‖ room` on UDP 9009. The sender replies with its TCP port and a random id, and the receiver connects directly. If two senders nearby answer for the same room, the receiver connects to neither ("Two devices nearby are using codes that start with 48") rather than spend someone's code, and asks for a new one.
+- Six-digit codes need rusp 0.2 or newer on both sides. Word codes, and codes chosen with `--code`, work between 0.1 and 0.2 in both directions, except a chosen code of exactly six digits, which 0.2 reads as a six-digit code.
 
 ## Project layout
 

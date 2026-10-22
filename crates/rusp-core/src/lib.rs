@@ -1,7 +1,7 @@
 //! Core of rusp: an end-to-end encrypted file transfer tool in the spirit of croc.
 //!
 //! The pieces:
-//! - [`code`]: human-friendly code phrases (`1234-word-word-word`) and the room id derived from them.
+//! - [`code`]: six-digit codes (`482 913`) or word codes (`1234-word-word-word`), and the room id derived from them.
 //! - [`crypto`]: SPAKE2 key exchange and the ChaCha20-Poly1305 framed channel built on it.
 //! - [`session`]: links (authenticated channels read by their own task) and the
 //!   two directions of a transfer over them.
@@ -24,7 +24,7 @@ pub mod transfer;
 pub mod transport;
 mod util;
 
-pub use code::Code;
+pub use code::{Code, CodeStyle};
 pub use config::{Overrides, Settings};
 pub use error::{Error, Result};
 pub use events::{Event, EventSink, PeerView, Via};

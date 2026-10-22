@@ -68,6 +68,15 @@ struct PickedView {
     count: usize,
 }
 
+/// The kind of code a send gets: `"digits"` or `{"words": n}`.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum CodeStyle {
+    #[default]
+    Digits,
+    Words(u8),
+}
+
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 struct SettingsView {
@@ -75,6 +84,7 @@ struct SettingsView {
     relay_password: String,
     lan: bool,
     download_dir: String,
+    code_style: CodeStyle,
 }
 
 #[derive(Deserialize, Clone, Default, PartialEq)]
@@ -231,9 +241,9 @@ fn badge(name: &str, is_dir: bool) -> String {
     }
 }
 
-/// Typed digits grouped as "482 913", and whether all six are there. `None`
-/// when the input isn't digits (a word code), so it's left as typed.
-fn format_digits(typed: &str) -> Option<(String, bool)> {
+/// Typed digits grouped as "482 913". `None` when the input isn't digits (a
+/// word code), so it's left as typed.
+fn format_digits(typed: &str) -> Option<String> {
     if !typed
         .chars()
         .all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
@@ -241,22 +251,34 @@ fn format_digits(typed: &str) -> Option<(String, bool)> {
         return None;
     }
     let digits: String = typed.chars().filter(char::is_ascii_digit).take(6).collect();
-    let shown = if digits.len() > 3 {
+    Some(if digits.len() > 3 {
         format!("{} {}", &digits[..3], &digits[3..])
     } else {
-        digits.clone()
-    };
-    Some((shown, digits.len() == 6))
+        digits
+    })
+}
+
+/// A code as one word on a command line: `482913` for a six-digit code.
+fn compact_code(code: &str) -> String {
+    if code.chars().all(|c| c.is_ascii_digit() || c == '-') {
+        code.replace('-', "")
+    } else {
+        code.to_string()
+    }
 }
 
 /// Errors from the core are lowercase fragments ("relay refused the
-/// connection: …"); shown on their own, they read better capitalised.
+/// connection: …"); shown on their own, they read better as sentences.
 fn sentence(s: &str) -> String {
     let mut chars = s.chars();
-    chars
+    let mut out: String = chars
         .next()
         .map(|c| c.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if !out.is_empty() && !out.ends_with(['.', '!', '?', '…']) {
+        out.push('.');
+    }
+    out
 }
 
 fn route_label(s: &SettingsView) -> String {
@@ -387,7 +409,7 @@ fn Band(busy: Memo<bool>) -> impl IntoView {
         }
     };
     let copy_code = move |_| {
-        let c = code.get_untracked();
+        let c = compact_code(&code.get_untracked());
         spawn_local(async move {
             match tauri::copy(&c).await {
                 Ok(()) => ctx.notify("Code copied"),
@@ -436,12 +458,13 @@ fn Band(busy: Memo<bool>) -> impl IntoView {
                         let compact = Signal::derive(move || !waiting.get());
                         (!c.is_empty()).then(|| view! { <FlapBoard code=c compact /> })
                     }}
-                    <Show when=move || sending.get() && waiting.get()>
+                    // Until the code arrives, the transfer screen says it is getting one.
+                    <Show when=move || sending.get() && waiting.get() && !code.with(String::is_empty)>
                         <div class="board-foot">
                             <div class="board-foot-main">
                                 <p>
                                     "On the other device, choose Receive and scan or type this code, or run "
-                                    <code>{move || format!("rusp {}", code.get())}</code>
+                                    <code>{move || format!("rusp {}", compact_code(&code.get()))}</code>
                                 </p>
                                 <button class="btn on-band" on:click=copy_code>
                                     <Ico icon=Icon::Copy />
@@ -794,17 +817,11 @@ fn ReceiveView() -> impl IntoView {
                 enterkeyhint="go"
                 prop:value=move || code.get()
                 on:input=move |ev| {
+                    // Grouped as typed, but only Enter or the button starts:
+                    // a typo would spend the sender's code. A word code (from
+                    // `rusp send --words`) is left as typed.
                     let typed = event_target_value(&ev);
-                    match format_digits(&typed) {
-                        // Six digits are a whole code: start right away.
-                        Some((shown, true)) => {
-                            code.set(shown);
-                            receive();
-                        }
-                        Some((shown, false)) => code.set(shown),
-                        // A word code (from `rusp send --words`): leave it as typed.
-                        None => code.set(typed),
-                    }
+                    code.set(format_digits(&typed).unwrap_or(typed));
                 }
                 on:keydown=move |ev| {
                     if ev.key() == "Enter" {
@@ -867,6 +884,8 @@ fn SettingsPanel() -> impl IntoView {
     let password = RwSignal::new(String::new());
     let lan = RwSignal::new(true);
     let dir = RwSignal::new(String::new());
+    let words = RwSignal::new(false);
+    let word_count = RwSignal::new(3u8);
     // Load (and reload after saving) from the backend.
     Effect::new(move |_| {
         let s = saved.get();
@@ -874,6 +893,13 @@ fn SettingsPanel() -> impl IntoView {
         password.set(s.relay_password);
         lan.set(s.lan);
         dir.set(s.download_dir);
+        match s.code_style {
+            CodeStyle::Digits => words.set(false),
+            CodeStyle::Words(n) => {
+                words.set(true);
+                word_count.set(n);
+            }
+        }
     });
 
     let save = move |_| {
@@ -886,6 +912,11 @@ fn SettingsPanel() -> impl IntoView {
             relay_password: password.get_untracked(),
             lan: lan.get_untracked(),
             download_dir: dir.get_untracked(),
+            code_style: if words.get_untracked() {
+                CodeStyle::Words(word_count.get_untracked())
+            } else {
+                CodeStyle::Digits
+            },
         };
         spawn_local(async move {
             match run("save_settings", &Args { settings }).await {
@@ -947,6 +978,46 @@ fn SettingsPanel() -> impl IntoView {
                     on:input=move |ev| password.set(event_target_value(&ev))
                 />
             </div>
+        </section>
+        <section class="section">
+            <div class="section-head">
+                <h2>"Codes"</h2>
+            </div>
+            <label class="switch">
+                <input
+                    type="checkbox"
+                    prop:checked=move || words.get()
+                    on:change=move |ev| words.set(event_target_checked(&ev))
+                />
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="switch-text">
+                    <span class="switch-title">"Word codes"</span>
+                    <span class="switch-sub">
+                        "Send with a code like 4821-orbit-velvet-candle instead of 6 digits: longer to type, much harder to guess."
+                    </span>
+                </span>
+            </label>
+            <Show when=move || words.get()>
+                <div class="field">
+                    <label for="words">"Words per code"</label>
+                    <input
+                        id="words"
+                        type="number"
+                        min="2"
+                        max="8"
+                        inputmode="numeric"
+                        prop:value=move || word_count.get().to_string()
+                        on:change=move |ev| {
+                            // Anything but a number puts the last one back.
+                            let n = event_target_value(&ev)
+                                .trim()
+                                .parse::<u8>()
+                                .map_or(word_count.get_untracked(), |n| n.clamp(2, 8));
+                            word_count.set(n);
+                        }
+                    />
+                </div>
+            </Show>
         </section>
         <section class="section">
             <div class="section-head">
@@ -1105,6 +1176,16 @@ fn TransferView() -> impl IntoView {
     struct Accept {
         accept: bool,
     }
+    // The picked files and the message are still there after a failed send.
+    let failed_send = move || status.with(|s| s.sending && s.phase == "failed");
+    let send_again = move |_| {
+        #[derive(Serialize)]
+        struct Args {
+            text: Option<String>,
+        }
+        let text = Some(ctx.draft.get_untracked());
+        ctx.act("start_send", Args { text });
+    };
 
     let lamp = move || match phase.get().as_str() {
         "done" => "lamp ok",
@@ -1336,7 +1417,9 @@ fn TransferView() -> impl IntoView {
                             </button>
                         </Show>
                         <button
-                            class="btn primary"
+                            class="btn"
+                            class:primary=move || !failed_send()
+                            class:secondary=failed_send
                             on:click=move |_| {
                                 if status.with_untracked(|s| s.sending && s.phase == "done") {
                                     ctx.draft.set(String::new());
@@ -1346,6 +1429,11 @@ fn TransferView() -> impl IntoView {
                         >
                             "Done"
                         </button>
+                        <Show when=failed_send>
+                            <button class="btn primary" on:click=send_again>
+                                "Send again"
+                            </button>
+                        </Show>
                     }
                 }
             >

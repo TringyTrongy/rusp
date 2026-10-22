@@ -1,15 +1,15 @@
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use rusp_core::code::DEFAULT_WORDS;
 use rusp_core::relay::{Relay, RelayConfig};
 use rusp_core::{
-    Code, Event, EventSink, Incoming, Offer, Overrides, ReceiveOptions, SendRequest, Settings,
-    format_bytes,
+    Code, CodeStyle, Event, EventSink, Incoming, Offer, Overrides, ReceiveOptions, SendRequest,
+    Settings, format_bytes,
 };
 
 /// Send files, folders and text between computers, end-to-end encrypted.
@@ -58,14 +58,14 @@ enum Command {
         #[arg(long)]
         code: Option<String>,
         /// Use a stronger word code with this many words (like 4821-orbit-velvet-candle)
-        /// instead of six digits.
+        /// instead of six digits. `rusp config --code words` makes that the default.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(2..=8))]
         words: Option<u8>,
         /// Also show the code as a QR code, to scan with the Rusp app.
         #[arg(long)]
         qr: bool,
     },
-    /// Receive with a code (also: `rusp <code>`).
+    /// Receive with a code (also: `rusp <code>`, or `rusp 482 913`).
     #[command(visible_alias = "r")]
     Receive {
         /// The code from the sender. Prompted for (or read from $RUSP_CODE) if omitted.
@@ -85,9 +85,16 @@ enum Command {
         /// Address to listen on. Repeat for several (e.g. IPv4 and IPv6).
         #[arg(short, long, default_value = "0.0.0.0:9009")]
         listen: Vec<String>,
-        /// Require clients to know this password.
+        /// Require clients to know this password. Set one on any relay that
+        /// others can reach, so strangers can't hold its rooms.
         #[arg(long, env = "RUSP_RELAY_PASS")]
         password: Option<String>,
+        /// Connections one address may have waiting for a peer (0 = no limit).
+        #[arg(long, value_name = "N", default_value_t = RelayConfig::default().max_waiting_per_ip)]
+        max_waiting_per_ip: usize,
+        /// Rooms one address may join per minute (0 = no limit).
+        #[arg(long, value_name = "N", default_value_t = RelayConfig::default().joins_per_minute)]
+        joins_per_minute: usize,
     },
     /// Show or change saved settings.
     ///
@@ -96,6 +103,10 @@ enum Command {
         /// Look for the other side on the local network first.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         lan: Option<bool>,
+        /// The kind of code `rusp send` makes: six digits, or words
+        /// (`words:5` for five; three by default).
+        #[arg(long, value_name = "digits|words[:N]", value_parser = parse_code_style)]
+        code: Option<CodeStyle>,
         /// Default folder for received files.
         #[arg(long, value_name = "DIR")]
         download_dir: Option<PathBuf>,
@@ -112,13 +123,39 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_code_style(s: &str) -> Result<CodeStyle, String> {
+    let s = s.trim().to_ascii_lowercase();
+    let (kind, count) = match s.split_once(':') {
+        Some((kind, count)) => (kind, Some(count)),
+        None => (s.as_str(), None),
+    };
+    match (kind, count) {
+        ("digits", None) => Ok(CodeStyle::Digits),
+        ("words", None) => Ok(CodeStyle::Words(DEFAULT_WORDS as u8)),
+        ("words", Some(n)) => match n.parse() {
+            Ok(n @ 2..=8) => Ok(CodeStyle::Words(n)),
+            _ => Err("a word code has 2 to 8 words".into()),
+        },
+        _ => Err("expected digits, words, or words:N".into()),
+    }
+}
+
 const SUBCOMMANDS: &[&str] = &[
     "send", "s", "receive", "r", "relay", "config", "tui", "help",
 ];
 
-/// `rusp 482-913` (or a word code) is shorthand for `rusp receive …`.
-fn rewrite_args() -> Vec<String> {
-    let mut args: Vec<String> = std::env::args().collect();
+/// `rusp 482-913` (or a word code) is shorthand for `rusp receive …`, and a
+/// six-digit code may be typed as two groups: `rusp 482 913`.
+fn rewrite_args(mut args: Vec<String>) -> Vec<String> {
+    let half = |s: &str| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit());
+    let at = match args.get(1).map(String::as_str) {
+        Some("receive" | "r") => 2,
+        _ => 1,
+    };
+    if args.len() > at + 1 && half(&args[at]) && half(&args[at + 1]) {
+        let code = args[at..at + 2].concat();
+        args.splice(at..at + 2, [code]);
+    }
     if let Some(first) = args.get(1)
         && !first.starts_with('-')
         && !SUBCOMMANDS.contains(&first.as_str())
@@ -131,7 +168,7 @@ fn rewrite_args() -> Vec<String> {
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse_from(rewrite_args());
+    let cli = Cli::parse_from(rewrite_args(std::env::args().collect()));
     if let Err(e) = run(cli).await {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -172,28 +209,32 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             code,
             words,
             qr,
-        }) => {
-            send(
-                &settings,
-                &overrides,
-                paths,
-                text,
-                code,
-                words.map(usize::from),
-                qr,
-            )
-            .await
-        }
+        }) => send(&settings, &overrides, paths, text, code, words, qr).await,
         Some(Command::Receive {
             code,
             out,
             yes,
             overwrite,
         }) => receive(&settings, &overrides, code, out, yes, overwrite).await,
-        Some(Command::Relay { listen, password }) => relay(listen, password).await,
-        Some(Command::Config { lan, download_dir }) => {
-            config(settings, settings_path, cli.net, lan, download_dir)
+        Some(Command::Relay {
+            listen,
+            password,
+            max_waiting_per_ip,
+            joins_per_minute,
+        }) => {
+            let cfg = RelayConfig {
+                password: password.filter(|p| !p.is_empty()),
+                max_waiting_per_ip,
+                joins_per_minute,
+                ..Default::default()
+            };
+            relay(listen, cfg).await
         }
+        Some(Command::Config {
+            lan,
+            code,
+            download_dir,
+        }) => config(settings, settings_path, cli.net, lan, code, download_dir),
     }
 }
 
@@ -202,17 +243,44 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 struct CliEvents {
     bar: ProgressBar,
     files: std::sync::atomic::AtomicUsize,
+    /// Also draw the code as a QR code.
+    qr: bool,
 }
 
 impl CliEvents {
-    fn new() -> Self {
+    fn new(qr: bool) -> Self {
         let bar = ProgressBar::new_spinner();
         bar.set_style(ProgressStyle::with_template("{spinner:.cyan} {msg}").unwrap());
         bar.enable_steady_tick(Duration::from_millis(100));
         CliEvents {
             bar,
             files: Default::default(),
+            qr,
         }
+    }
+
+    fn show_code(&self, code: &str, display: &str, changed: bool) {
+        let typed = Code::parse(code).map_or_else(|_| code.to_string(), |c| c.compact().into());
+        let mut lines = Vec::new();
+        if changed {
+            lines.push("Code changed (the previous one was in use)".to_string());
+        }
+        lines.push(format!("Code: {display}"));
+        lines.push(format!("On the other device: rusp {typed}"));
+        lines.push(String::new());
+        if self.qr {
+            lines.push("Or scan this in the Rusp app (Receive, then Scan code):".into());
+            lines.push(String::new());
+            for row in rusp_tui::qr::rows(code) {
+                lines.push(format!("    {}", console::style(row).black().on_white()));
+            }
+            lines.push(String::new());
+        }
+        self.bar.suspend(|| {
+            for line in lines {
+                eprintln!("{line}");
+            }
+        });
     }
 }
 
@@ -278,10 +346,12 @@ impl EventSink for CliEvents {
             Event::Progress { done, .. } => bar.set_position(done),
             Event::FileDone { .. } => {}
             Event::Finished => bar.finish_and_clear(),
-            Event::Code { .. }
-            | Event::Peer(_)
-            | Event::Direct { .. }
-            | Event::LinkChanged { .. } => {}
+            Event::Code {
+                code,
+                display,
+                changed,
+            } => self.show_code(&code, &display, changed),
+            Event::Peer(_) | Event::Direct { .. } | Event::LinkChanged { .. } => {}
         }
     }
 }
@@ -292,7 +362,7 @@ async fn send(
     paths: Vec<PathBuf>,
     text: Option<String>,
     code: Option<String>,
-    words: Option<usize>,
+    words: Option<u8>,
     qr: bool,
 ) -> anyhow::Result<()> {
     let opts = settings.options_with(overrides);
@@ -311,13 +381,10 @@ async fn send(
     if req.is_empty() {
         bail!("nothing to send: give some files or folders, or --text");
     }
-    // A code chosen up front (yours, or a word code); otherwise a six-digit
-    // code is picked while connecting, and replaced if its room is taken.
-    let fixed = match (code, words) {
-        (Some(c), _) => Some(Code::parse(&c)?),
-        (None, Some(n)) => Some(Code::generate_words(n)),
-        (None, None) => None,
-    };
+    // Your own code is used as it is; otherwise one is drawn while
+    // connecting, and replaced if its room is taken.
+    let fixed = code.map(|c| Code::parse(&c)).transpose()?;
+    let style = words.map_or(settings.code_style, CodeStyle::Words);
 
     let mut what = Vec::new();
     if !req.files.is_empty() {
@@ -339,36 +406,16 @@ async fn send(
         );
         eprintln!();
     }
-    let shown = AtomicBool::new(false);
-    let show_code = |code: &Code| {
-        if shown.swap(true, AtomicOrdering::Relaxed) {
-            eprintln!(
-                "Another transfer was using that code's room on the relay; use this code instead."
-            );
-        }
-        eprintln!("Code is: {code}");
-        eprintln!();
-        eprintln!("On the other device run:");
-        eprintln!("    rusp {code}");
-        eprintln!();
-        if qr {
-            eprintln!("Or scan this in the Rusp app (Receive, then Scan code):");
-            eprintln!();
-            for row in rusp_tui::qr::rows(code.as_str()) {
-                eprintln!("    {}", console::style(row).black().on_white());
-            }
-            eprintln!();
-        }
-    };
-    if let Some(code) = &fixed {
-        show_code(code);
-    }
-
-    let events = CliEvents::new();
+    let events = CliEvents::new(qr);
+    events.bar.set_message(if fixed.is_some() {
+        "Checking the code…"
+    } else {
+        "Getting a code…"
+    });
     let sending = async {
         match &fixed {
             Some(code) => rusp_core::send(&opts, code, req, &events).await,
-            None => rusp_core::send_with_new_code(&opts, req, &events, &show_code).await,
+            None => rusp_core::send_with_new_code(&opts, style, req, &events).await,
         }
     };
     let result = tokio::select! {
@@ -404,7 +451,7 @@ async fn receive(
         overwrite,
     };
 
-    let events = CliEvents::new();
+    let events = CliEvents::new(false);
     let bar = events.bar.clone();
     let decide = move |incoming: Incoming| async move {
         let offer = incoming.offer;
@@ -504,16 +551,12 @@ fn prompt(question: &str) -> anyhow::Result<String> {
     Ok(line.trim().to_string())
 }
 
-async fn relay(listen: Vec<String>, password: Option<String>) -> anyhow::Result<()> {
+async fn relay(listen: Vec<String>, cfg: RelayConfig) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let cfg = RelayConfig {
-        password: password.filter(|p| !p.is_empty()),
-        ..Default::default()
-    };
     let protected = cfg.password.is_some();
     let relay = Relay::bind(&listen, cfg)
         .await
@@ -540,11 +583,15 @@ fn config(
     path: Option<PathBuf>,
     net: NetArgs,
     lan: Option<bool>,
+    code: Option<CodeStyle>,
     download_dir: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let path = path.context("no config directory on this platform")?;
-    let changed =
-        net.relay.is_some() || net.relay_pass.is_some() || lan.is_some() || download_dir.is_some();
+    let changed = net.relay.is_some()
+        || net.relay_pass.is_some()
+        || lan.is_some()
+        || code.is_some()
+        || download_dir.is_some();
     if let Some(r) = net.relay {
         settings.relay = Some(r).filter(|r| !r.trim().is_empty());
     }
@@ -553,6 +600,9 @@ fn config(
     }
     if let Some(l) = lan {
         settings.lan = l;
+    }
+    if let Some(c) = code {
+        settings.code_style = c;
     }
     if let Some(d) = download_dir {
         settings.download_dir = Some(std::path::absolute(&d).unwrap_or(d));
@@ -577,7 +627,69 @@ fn config(
         }
     );
     println!("lan discovery  {}", if settings.lan { "on" } else { "off" });
+    println!("codes          {}", settings.code_style);
     println!("download dir   {}", settings.download_dir().display());
     println!("config file    {}", path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn a_code_alone_receives() {
+        assert_eq!(
+            rewrite_args(args("rusp 482-913")),
+            args("rusp receive 482-913")
+        );
+        assert_eq!(
+            rewrite_args(args("rusp 482913")),
+            args("rusp receive 482913")
+        );
+        assert_eq!(
+            rewrite_args(args("rusp 482 913")),
+            args("rusp receive 482913")
+        );
+        assert_eq!(
+            rewrite_args(args("rusp 482 913 -o inbox")),
+            args("rusp receive 482913 -o inbox")
+        );
+        assert_eq!(
+            rewrite_args(args("rusp receive 482 913")),
+            args("rusp receive 482913")
+        );
+        assert_eq!(
+            rewrite_args(args("rusp 4821-orbit-velvet-candle")),
+            args("rusp receive 4821-orbit-velvet-candle")
+        );
+    }
+
+    #[test]
+    fn other_arguments_are_left_alone() {
+        for line in [
+            "rusp send 482 913",
+            "rusp 48 913",
+            "rusp 4821 913",
+            "rusp config --lan off",
+            "rusp tui",
+        ] {
+            assert_eq!(rewrite_args(args(line)), args(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn code_styles_parse() {
+        assert_eq!(parse_code_style("digits"), Ok(CodeStyle::Digits));
+        assert_eq!(parse_code_style("Words"), Ok(CodeStyle::Words(3)));
+        assert_eq!(parse_code_style("words:5"), Ok(CodeStyle::Words(5)));
+        assert!(parse_code_style("words:9").is_err());
+        assert!(parse_code_style("words:1").is_err());
+        assert!(parse_code_style("digits:6").is_err());
+        assert!(parse_code_style("emoji").is_err());
+    }
 }

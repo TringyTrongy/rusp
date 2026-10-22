@@ -18,16 +18,20 @@ fn payload(code: &str) -> String {
     code.to_uppercase()
 }
 
-/// Whether scanned text is shaped like a code: six digits, or a word code
-/// (digits, then at least two words).
+/// Whether scanned text is shaped like a code: six digits (`482913`, `482-913`
+/// or `482 913`), or a word code (digits, then at least two words).
 pub fn looks_like_code(text: &str) -> bool {
+    let three = |s: &[u8]| s.len() == 3 && s.iter().all(u8::is_ascii_digit);
+    let b = text.as_bytes();
+    match b.len() {
+        6 if three(&b[..3]) && three(&b[3..]) => return true,
+        7 if three(&b[..3]) && matches!(b[3], b'-' | b' ') && three(&b[4..]) => return true,
+        _ => {}
+    }
     let parts: Vec<&str> = text
         .split(|c: char| c == '-' || c.is_whitespace())
         .filter(|p| !p.is_empty())
         .collect();
-    if parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
-        return parts.concat().len() == 6;
-    }
     parts.len() >= 3
         && parts[0].chars().all(|c| c.is_ascii_digit())
         && parts[1..]
@@ -285,7 +289,13 @@ mod tests {
     fn recognises_codes() {
         assert!(looks_like_code("482-913"));
         assert!(looks_like_code("482913"));
+        assert!(looks_like_code("482 913"));
         assert!(!looks_like_code("4821"));
+        assert!(!looks_like_code("48 29 13"));
+        assert!(!looks_like_code("482--913"));
+        assert!(!looks_like_code("482_913"));
+        assert!(!looks_like_code("4829135"));
+        assert!(!looks_like_code("482-9135"));
         assert!(looks_like_code("1303-OPEN-VOID-LIFE"));
         assert!(looks_like_code("7745 ball umbrella cat"));
         assert!(!looks_like_code("https://example.com/a-b-c"));

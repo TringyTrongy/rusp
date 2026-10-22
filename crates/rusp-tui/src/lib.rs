@@ -16,7 +16,8 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use rusp_core::{
-    Code, Event, Incoming, Offer, Overrides, ReceiveOptions, ReceiveSummary, SendRequest, Settings,
+    Code, CodeStyle, Event, Incoming, Offer, Overrides, ReceiveOptions, ReceiveSummary,
+    SendRequest, Settings,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -67,8 +68,6 @@ fn spawn_input_thread(tx: mpsc::UnboundedSender<Msg>) {
 pub(crate) enum Msg {
     Term(TermEvent),
     Core(Event),
-    /// The code a send is waiting under (replaced if its relay room was taken).
-    Code(String),
     Offer(Offer, oneshot::Sender<bool>),
     Finished(Result<Outcome, String>),
 }
@@ -99,13 +98,28 @@ pub(crate) struct SettingsForm {
     pub password: TextField,
     pub lan: bool,
     pub download: TextField,
+    pub codes: CodeStyle,
     pub sel: usize,
     pub editing: bool,
     pub message: Option<String>,
 }
 
+/// The choices of the Codes row, in order.
+const CODE_STYLES: [CodeStyle; 8] = [
+    CodeStyle::Digits,
+    CodeStyle::Words(2),
+    CodeStyle::Words(3),
+    CodeStyle::Words(4),
+    CodeStyle::Words(5),
+    CodeStyle::Words(6),
+    CodeStyle::Words(7),
+    CodeStyle::Words(8),
+];
+
 impl SettingsForm {
-    pub const ROWS: usize = 4;
+    pub const ROWS: usize = 5;
+    pub const LAN_ROW: usize = 2;
+    pub const CODES_ROW: usize = 4;
 
     fn new(s: &Settings) -> Self {
         Self {
@@ -113,10 +127,21 @@ impl SettingsForm {
             password: TextField::new(s.relay_password.clone().unwrap_or_default()),
             lan: s.lan,
             download: TextField::new(s.download_dir().display().to_string()),
+            codes: s.code_style,
             sel: 0,
             editing: false,
             message: None,
         }
+    }
+
+    /// Step the Codes row forward or back, wrapping around.
+    fn step_codes(&mut self, forward: bool) {
+        let n = CODE_STYLES.len();
+        let at = CODE_STYLES
+            .iter()
+            .position(|c| *c == self.codes)
+            .unwrap_or(0);
+        self.codes = CODE_STYLES[if forward { at + 1 } else { at + n - 1 } % n];
     }
 
     fn field_mut(&mut self) -> Option<&mut TextField> {
@@ -135,6 +160,7 @@ impl SettingsForm {
             relay_password: opt(&self.password),
             lan: self.lan,
             download_dir: opt(&self.download).map(PathBuf::from),
+            code_style: self.codes,
         }
     }
 }
@@ -198,6 +224,13 @@ impl Transfer {
 
     fn on_event(&mut self, ev: Event) {
         match ev {
+            Event::Code { code, changed, .. } => {
+                self.code = code;
+                if changed {
+                    self.log
+                        .push((true, "Code changed (the previous one was in use)".into()));
+                }
+            }
             Event::Waiting { relay, lan_port } => {
                 self.status = match (relay, lan_port) {
                     (Some(r), Some(_)) => {
@@ -260,10 +293,7 @@ impl Transfer {
             }
             Event::FileDone { .. } => self.files_done += 1,
             Event::Finished => {}
-            Event::Code { .. }
-            | Event::Peer(_)
-            | Event::Direct { .. }
-            | Event::LinkChanged { .. } => {}
+            Event::Peer(_) | Event::Direct { .. } | Event::LinkChanged { .. } => {}
         }
     }
 }
@@ -335,11 +365,6 @@ impl App {
             Msg::Core(ev) => {
                 if let Screen::Transfer(t) = &mut self.screen {
                     t.on_event(ev);
-                }
-            }
-            Msg::Code(code) => {
-                if let Screen::Transfer(t) = &mut self.screen {
-                    t.code = code;
                 }
             }
             Msg::Offer(offer, decision) => {
@@ -542,8 +567,18 @@ impl App {
                         KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
                             form.sel = (form.sel + 1) % SettingsForm::ROWS
                         }
-                        KeyCode::Enter | KeyCode::Char(' ') if form.sel == 2 => {
+                        KeyCode::Enter | KeyCode::Char(' ')
+                            if form.sel == SettingsForm::LAN_ROW =>
+                        {
                             form.lan = !form.lan
+                        }
+                        KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right
+                            if form.sel == SettingsForm::CODES_ROW =>
+                        {
+                            form.step_codes(true)
+                        }
+                        KeyCode::Left if form.sel == SettingsForm::CODES_ROW => {
+                            form.step_codes(false)
                         }
                         KeyCode::Enter => form.editing = true,
                         KeyCode::Char('s') => {
@@ -601,20 +636,18 @@ impl App {
     }
 
     fn start_send(&mut self, req: SendRequest) -> Screen {
+        // The code arrives with Event::Code once its room is reserved.
         let mut t = Transfer::new(true, String::new(), PathBuf::new());
-        t.status = "Starting…".into();
+        t.status = "Getting a code…".into();
         let opts = self.options();
+        let style = self.settings.code_style;
         let tx = self.tx.clone();
         t.task = Some(tokio::spawn(async move {
             let sink_tx = tx.clone();
             let sink = move |e: Event| {
                 let _ = sink_tx.send(Msg::Core(e));
             };
-            let code_tx = tx.clone();
-            let show_code = move |c: &Code| {
-                let _ = code_tx.send(Msg::Code(c.to_string()));
-            };
-            let r = rusp_core::send_with_new_code(&opts, req, &sink, &show_code).await;
+            let r = rusp_core::send_with_new_code(&opts, style, req, &sink).await;
             let _ = tx.send(Msg::Finished(
                 r.map(|_| Outcome::Sent).map_err(|e| e.to_string()),
             ));
@@ -713,7 +746,12 @@ mod snapshots {
         let settings = render(&mut a);
         assert!(settings.contains("relay.example.com"));
 
-        let mut t = Transfer::new(true, "4821-orbit-velvet-candle".into(), PathBuf::new());
+        let mut t = Transfer::new(true, String::new(), PathBuf::new());
+        t.on_event(Event::Code {
+            code: "4821-orbit-velvet-candle".into(),
+            display: "4821-orbit-velvet-candle".into(),
+            changed: false,
+        });
         t.on_event(Event::Connected {
             via: Via::Lan("192.168.1.20:51234".into()),
         });
@@ -765,9 +803,46 @@ mod snapshots {
         let offer = render(&mut a);
         assert!(offer.contains("accept"));
 
-        for s in [home, browse, code, settings, sending, offer] {
+        let mut t = Transfer::new(true, String::new(), PathBuf::new());
+        t.on_event(Event::Code {
+            code: "482-913".into(),
+            display: "482 913".into(),
+            changed: false,
+        });
+        a.screen = Screen::Transfer(Box::new(t));
+        let digits = render(&mut a);
+        assert!(digits.contains("rusp 482913"));
+
+        for s in [home, browse, code, settings, sending, offer, digits] {
             println!("{s}");
         }
+    }
+
+    #[test]
+    fn a_changed_code_replaces_the_shown_one() {
+        let mut t = Transfer::new(true, String::new(), PathBuf::new());
+        for (code, changed) in [("482-913", false), ("170-266", true)] {
+            t.on_event(Event::Code {
+                code: code.into(),
+                display: code.replace('-', " "),
+                changed,
+            });
+        }
+        assert_eq!(t.code, "170-266");
+        assert_eq!(t.log.len(), 1);
+        assert!(t.log[0].1.starts_with("Code changed"));
+    }
+
+    #[test]
+    fn codes_row_steps_through_the_styles() {
+        let mut form = SettingsForm::new(&Settings::default());
+        assert_eq!(form.codes, CodeStyle::Digits);
+        form.step_codes(false);
+        assert_eq!(form.codes, CodeStyle::Words(8));
+        form.step_codes(true);
+        form.step_codes(true);
+        assert_eq!(form.codes, CodeStyle::Words(2));
+        assert_eq!(form.to_settings().code_style, CodeStyle::Words(2));
     }
 
     #[test]

@@ -11,9 +11,15 @@
 //! ```
 //! `auth` is HMAC-SHA256(relay password, challenge ‖ room ‖ role). It is only
 //! checked when the relay was started with a password.
+//!
+//! The first status after the request already says how things stand: the
+//! room was free (`WAITING`), the peer was in it (`PAIRED`) or someone else
+//! holds it (`ROOM_BUSY`). A sender uses that to check a code before showing
+//! it ([`reserve`]). The relay also answers `ROOM_BUSY` to an address that has
+//! too many connections waiting or joins too often.
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +54,9 @@ const ROLE_RECEIVER: u8 = 2;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEPALIVE: Duration = Duration::from_secs(20);
+const MINUTE: Duration = Duration::from_secs(60);
+/// Addresses tracked before idle ones are forgotten.
+const TRACKED_ADDRESSES: usize = 1024;
 const PIPE_BUFFER: usize = 256 << 10;
 
 fn role_byte(role: Role) -> u8 {
@@ -70,16 +79,31 @@ fn auth_mac(password: &str, challenge: &[u8; 32], room: &RoomId, role: u8) -> Hm
 // Client
 // ---------------------------------------------------------------------------
 
-/// Connect to a relay and wait until the peer for `room` arrives.
-/// `wait` bounds how long to wait for the peer (`None` = until the relay gives up).
-pub async fn join(
+/// What a relay said about a room when we asked for a place in it.
+pub enum Reservation {
+    /// The room is ours until the peer arrives: see [`Waiting::paired`].
+    Waiting(Waiting),
+    /// Someone was already waiting in the room, and is now paired with us.
+    Paired(TcpStream),
+    /// Someone with the same role holds the room, or this address has too
+    /// many connections at the relay.
+    Busy,
+}
+
+/// A place held in a room on a relay.
+pub struct Waiting {
+    s: TcpStream,
+}
+
+/// Connect to a relay and ask for a place in `room`, without waiting for the
+/// peer: the relay's first answer says whether the room is free, taken, or
+/// already has the peer in it.
+pub async fn reserve(
     addr: &str,
     password: Option<&str>,
     room: RoomId,
     role: Role,
-    wait: Option<Duration>,
-    on_waiting: impl FnOnce(),
-) -> Result<TcpStream> {
+) -> Result<Reservation> {
     let unreachable = |source| Error::RelayUnreachable {
         addr: addr.into(),
         source,
@@ -112,36 +136,65 @@ pub async fn join(
         req.extend_from_slice(&room);
         req.extend_from_slice(&auth);
         s.write_all(&req).await?;
-        Ok::<_, Error>(())
+        s.read_u8().await.map_err(Error::from)
     };
-    match timeout(HANDSHAKE_TIMEOUT, handshake).await {
+    let status = match timeout(HANDSHAKE_TIMEOUT, handshake).await {
         Ok(r) => r?,
         Err(_) => return Err(Error::Relay("handshake timed out".into())),
-    }
-
-    let mut on_waiting = Some(on_waiting);
-    let pairing = async {
-        loop {
-            match s.read_u8().await? {
-                ST_WAITING => {
-                    if let Some(f) = on_waiting.take() {
-                        f();
-                    }
-                }
-                ST_PAIRED => return Ok(()),
-                ST_AUTH_FAILED => return Err(Error::Relay("wrong relay password".into())),
-                ST_ROOM_BUSY => return Err(Error::RoomBusy),
-                ST_TIMEOUT => return Err(Error::NoPeer),
-                ST_BAD_REQUEST => return Err(Error::Relay("bad request".into())),
-                other => return Err(Error::Relay(format!("unexpected status {other:#x}"))),
-            }
-        }
     };
-    match wait {
-        Some(d) => timeout(d, pairing).await.map_err(|_| Error::NoPeer)??,
-        None => pairing.await?,
+    match status {
+        ST_WAITING => Ok(Reservation::Waiting(Waiting { s })),
+        ST_PAIRED => Ok(Reservation::Paired(s)),
+        ST_ROOM_BUSY => Ok(Reservation::Busy),
+        other => Err(status_error(other)),
     }
-    Ok(s)
+}
+
+fn status_error(status: u8) -> Error {
+    match status {
+        ST_AUTH_FAILED => Error::Relay("wrong relay password".into()),
+        ST_ROOM_BUSY => Error::CodeInUse,
+        ST_TIMEOUT => Error::NoPeer,
+        ST_BAD_REQUEST => Error::Relay("bad request".into()),
+        other => Error::Relay(format!("unexpected status {other:#x}")),
+    }
+}
+
+impl Waiting {
+    /// Wait until the peer arrives. `wait` bounds how long (`None` = until
+    /// the relay gives up).
+    pub async fn paired(mut self, wait: Option<Duration>) -> Result<TcpStream> {
+        let pairing = async {
+            loop {
+                match self.s.read_u8().await? {
+                    ST_WAITING => {}
+                    ST_PAIRED => return Ok(()),
+                    other => return Err(status_error(other)),
+                }
+            }
+        };
+        match wait {
+            Some(d) => timeout(d, pairing).await.map_err(|_| Error::NoPeer)??,
+            None => pairing.await?,
+        }
+        Ok(self.s)
+    }
+}
+
+/// Connect to a relay and wait until the peer for `room` arrives.
+/// `wait` bounds how long to wait for the peer (`None` = until the relay gives up).
+pub async fn join(
+    addr: &str,
+    password: Option<&str>,
+    room: RoomId,
+    role: Role,
+    wait: Option<Duration>,
+) -> Result<TcpStream> {
+    match reserve(addr, password, room, role).await? {
+        Reservation::Waiting(w) => w.paired(wait).await,
+        Reservation::Paired(s) => Ok(s),
+        Reservation::Busy => Err(Error::CodeInUse),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -154,6 +207,10 @@ pub struct RelayConfig {
     pub password: Option<String>,
     /// How long the first side of a room may wait for the second.
     pub max_wait: Duration,
+    /// Connections one address may have waiting for a peer at once (0 = no limit).
+    pub max_waiting_per_ip: usize,
+    /// Rooms one address may join per minute (0 = no limit).
+    pub joins_per_minute: usize,
 }
 
 impl Default for RelayConfig {
@@ -161,20 +218,40 @@ impl Default for RelayConfig {
         Self {
             password: None,
             max_wait: Duration::from_secs(60 * 60),
+            max_waiting_per_ip: 8,
+            joins_per_minute: 30,
         }
     }
 }
 
-struct Waiting {
+struct Waiter {
     role: u8,
     token: u64,
     tx: oneshot::Sender<TcpStream>,
 }
 
+/// What one address is doing at the relay.
+#[derive(Default)]
+struct Client {
+    waiting: usize,
+    joins: VecDeque<Instant>,
+}
+
+impl Client {
+    fn idle(&self, now: Instant) -> bool {
+        self.waiting == 0
+            && self
+                .joins
+                .back()
+                .is_none_or(|t| now.duration_since(*t) >= MINUTE)
+    }
+}
+
 struct State {
     cfg: RelayConfig,
-    rooms: Mutex<HashMap<RoomId, Waiting>>,
+    rooms: Mutex<HashMap<RoomId, Waiter>>,
     next_token: AtomicU64,
+    clients: Mutex<HashMap<IpAddr, Client>>,
 }
 
 impl State {
@@ -182,6 +259,64 @@ impl State {
         let mut rooms = self.rooms.lock().unwrap();
         if rooms.get(room).is_some_and(|w| w.token == token) {
             rooms.remove(room);
+        }
+    }
+
+    /// Count a join from `ip`; false when it has joined too often lately.
+    fn allow_join(&self, ip: IpAddr) -> bool {
+        let limit = self.cfg.joins_per_minute;
+        if limit == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let mut clients = self.clients.lock().unwrap();
+        if clients.len() >= TRACKED_ADDRESSES && !clients.contains_key(&ip) {
+            clients.retain(|_, c| !c.idle(now));
+        }
+        let joins = &mut clients.entry(ip).or_default().joins;
+        while joins
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= MINUTE)
+        {
+            joins.pop_front();
+        }
+        if joins.len() >= limit {
+            return false;
+        }
+        joins.push_back(now);
+        true
+    }
+
+    /// A waiting slot for `ip`, or `None` when it already has too many.
+    fn start_waiting(self: &Arc<Self>, ip: IpAddr) -> Option<WaitSlot> {
+        let limit = self.cfg.max_waiting_per_ip;
+        if limit == 0 {
+            return Some(WaitSlot(None));
+        }
+        let mut clients = self.clients.lock().unwrap();
+        let client = clients.entry(ip).or_default();
+        if client.waiting >= limit {
+            return None;
+        }
+        client.waiting += 1;
+        Some(WaitSlot(Some((self.clone(), ip))))
+    }
+}
+
+/// One of an address's waiting connections; gives the slot back when dropped.
+struct WaitSlot(Option<(Arc<State>, IpAddr)>);
+
+impl Drop for WaitSlot {
+    fn drop(&mut self) {
+        let Some((state, ip)) = self.0.take() else {
+            return;
+        };
+        let mut clients = state.clients.lock().unwrap();
+        if let Some(c) = clients.get_mut(&ip) {
+            c.waiting -= 1;
+            if c.idle(Instant::now()) {
+                clients.remove(&ip);
+            }
         }
     }
 }
@@ -203,6 +338,7 @@ impl Relay {
                 cfg,
                 rooms: Mutex::default(),
                 next_token: AtomicU64::new(1),
+                clients: Mutex::default(),
             }),
         })
     }
@@ -289,11 +425,20 @@ async fn handle(state: Arc<State>, mut s: TcpStream, peer: SocketAddr) -> std::i
         Ok(Err(e)) => return Err(e),
     };
     let room_tag = format!("{:02x}{:02x}{:02x}", room[0], room[1], room[2]);
+    // The busy answer, which every client understands, keeps one address
+    // from holding or sweeping through many rooms.
+    let ip = peer.ip().to_canonical();
+    if !state.allow_join(ip) {
+        tracing::info!(%peer, room = %room_tag, "too many joins from this address");
+        s.write_all(&[ST_ROOM_BUSY]).await?;
+        return Ok(());
+    }
 
     enum Next {
         Pair(oneshot::Sender<TcpStream>),
-        Wait(oneshot::Receiver<TcpStream>, u64),
+        Wait(oneshot::Receiver<TcpStream>, u64, WaitSlot),
         Busy,
+        TooMany,
     }
     loop {
         let next = {
@@ -304,12 +449,15 @@ async fn handle(state: Arc<State>, mut s: TcpStream, peer: SocketAddr) -> std::i
                     rooms.insert(room, w);
                     Next::Busy
                 }
-                _ => {
-                    let (tx, rx) = oneshot::channel();
-                    let token = state.next_token.fetch_add(1, Ordering::Relaxed);
-                    rooms.insert(room, Waiting { role, token, tx });
-                    Next::Wait(rx, token)
-                }
+                _ => match state.start_waiting(ip) {
+                    Some(slot) => {
+                        let (tx, rx) = oneshot::channel();
+                        let token = state.next_token.fetch_add(1, Ordering::Relaxed);
+                        rooms.insert(room, Waiter { role, token, tx });
+                        Next::Wait(rx, token, slot)
+                    }
+                    None => Next::TooMany,
+                },
             }
         };
         match next {
@@ -318,14 +466,19 @@ async fn handle(state: Arc<State>, mut s: TcpStream, peer: SocketAddr) -> std::i
                 s.write_all(&[ST_ROOM_BUSY]).await?;
                 return Ok(());
             }
+            Next::TooMany => {
+                tracing::info!(%peer, room = %room_tag, "too many waiting from this address");
+                s.write_all(&[ST_ROOM_BUSY]).await?;
+                return Ok(());
+            }
             Next::Pair(tx) => match tx.send(s) {
                 Ok(()) => return Ok(()),
                 // The waiting side vanished between the check and the hand-off; take its place.
                 Err(back) => s = back,
             },
-            Next::Wait(rx, token) => {
+            Next::Wait(rx, token, slot) => {
                 tracing::info!(%peer, room = %room_tag, "waiting for peer");
-                return wait_for_peer(&state, s, rx, room, token, &room_tag).await;
+                return wait_for_peer(&state, s, rx, room, token, slot, &room_tag).await;
             }
         }
     }
@@ -337,6 +490,7 @@ async fn wait_for_peer(
     mut rx: oneshot::Receiver<TcpStream>,
     room: RoomId,
     token: u64,
+    slot: WaitSlot,
     room_tag: &str,
 ) -> std::io::Result<()> {
     if let Err(e) = s.write_all(&[ST_WAITING]).await {
@@ -373,6 +527,7 @@ async fn wait_for_peer(
         }
     };
 
+    drop(slot);
     tracing::info!(room = %room_tag, "paired");
     s.write_all(&[ST_PAIRED]).await?;
     other.write_all(&[ST_PAIRED]).await?;

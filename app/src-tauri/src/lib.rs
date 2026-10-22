@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rusp_core::{
-    Code, Event, Incoming, Offer, ReceiveOptions, ReceiveSummary, SendRequest, Settings, Source,
-    Via,
+    Code, CodeStyle, Event, Incoming, Offer, ReceiveOptions, ReceiveSummary, SendRequest, Settings,
+    Source, Via,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -113,6 +113,7 @@ struct SettingsView {
     relay_password: String,
     lan: bool,
     download_dir: String,
+    code_style: CodeStyle,
 }
 
 #[derive(Serialize, Clone)]
@@ -168,6 +169,7 @@ fn snapshot(inner: &Inner) -> Snapshot {
             relay_password: s.relay_password.clone().unwrap_or_default(),
             lan: s.lan,
             download_dir: inner.download_dir.display().to_string(),
+            code_style: s.code_style,
         },
         mobile: MOBILE,
     }
@@ -261,6 +263,13 @@ fn update(app: &AppHandle, generation: u64, f: impl FnOnce(&mut Inner)) {
 fn apply_event(inner: &mut Inner, ev: Event) {
     let st = &mut inner.status;
     match ev {
+        Event::Code { code, changed, .. } => {
+            st.code = Some(code);
+            if changed {
+                st.warnings
+                    .push("Code changed (the previous one was in use)".into());
+            }
+        }
         Event::Waiting { relay, lan_port } => {
             st.message = match (relay, lan_port) {
                 (Some(_), Some(_)) => {
@@ -314,7 +323,7 @@ fn apply_event(inner: &mut Inner, ev: Event) {
         }
         Event::FileDone { .. } => st.files_done += 1,
         Event::Finished => {}
-        Event::Code { .. } | Event::Peer(_) | Event::Direct { .. } | Event::LinkChanged { .. } => {}
+        Event::Peer(_) | Event::Direct { .. } | Event::LinkChanged { .. } => {}
     }
 }
 
@@ -731,26 +740,22 @@ async fn start_send(app: AppHandle, text: Option<String>) -> Result<(), String> 
     #[cfg(target_os = "android")]
     android::acquire_multicast_lock(&app);
     let opts = inner.settings.options();
+    let style = inner.settings.code_style;
     inner.generation += 1;
     let generation = inner.generation;
     inner.samples.clear();
+    // The code comes with Event::Code, once its room is reserved.
     inner.status = Status {
         phase: Phase::Waiting,
         sending: true,
-        message: "Starting…".into(),
+        message: "Getting a code…".into(),
         ..Default::default()
     };
     let app2 = app.clone();
     inner.task = Some(tauri::async_runtime::spawn(async move {
         let sink_app = app2.clone();
         let sink = move |e: Event| update(&sink_app, generation, |inner| apply_event(inner, e));
-        // The code is picked as the send starts, and replaced if its relay room is taken.
-        let code_app = app2.clone();
-        let show_code = move |c: &Code| {
-            let c = c.to_string();
-            update(&code_app, generation, |inner| inner.status.code = Some(c));
-        };
-        let r = rusp_core::send_with_new_code(&opts, req, &sink, &show_code).await;
+        let r = rusp_core::send_with_new_code(&opts, style, req, &sink).await;
         finish(&app2, generation, r.map(|()| None));
     }));
     drop(inner);
@@ -865,6 +870,10 @@ fn save_settings(
             relay_password: opt(&settings.relay_password),
             lan: settings.lan,
             download_dir: inner.settings.download_dir.clone(),
+            code_style: match settings.code_style {
+                CodeStyle::Words(n) => CodeStyle::Words(n.clamp(2, 8)),
+                digits => digits,
+            },
         };
         if !MOBILE {
             new.download_dir = opt(&settings.download_dir).map(PathBuf::from);
@@ -1016,6 +1025,31 @@ mod tests {
             text: None,
         });
         assert_eq!(notice(&st).text, "2 files, 2.0 KiB — open Rusp to accept");
+    }
+
+    #[test]
+    fn code_events_show_and_replace_the_code() {
+        let mut inner = Inner::default();
+        apply_event(
+            &mut inner,
+            Event::Code {
+                code: "482-913".into(),
+                display: "482 913".into(),
+                changed: false,
+            },
+        );
+        assert_eq!(inner.status.code.as_deref(), Some("482-913"));
+        assert!(inner.status.warnings.is_empty());
+        apply_event(
+            &mut inner,
+            Event::Code {
+                code: "170-266".into(),
+                display: "170 266".into(),
+                changed: true,
+            },
+        );
+        assert_eq!(inner.status.code.as_deref(), Some("170-266"));
+        assert_eq!(inner.status.warnings.len(), 1);
     }
 
     #[test]

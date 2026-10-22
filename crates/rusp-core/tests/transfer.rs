@@ -2,8 +2,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
+use rusp_core::crypto::Role;
 use rusp_core::relay::{Relay, RelayConfig};
-use rusp_core::{Code, Error, Options, ReceiveOptions, SendRequest, Source, events::NoEvents};
+use rusp_core::{
+    Code, CodeStyle, Error, Event, Options, ReceiveOptions, SendRequest, Source, events::NoEvents,
+};
 
 async fn start_relay(password: Option<&str>) -> String {
     let relay = Relay::bind(
@@ -176,8 +179,8 @@ async fn wrong_code_fails_cleanly_on_both_sides() {
         dst.path(),
     )
     .await;
-    assert!(matches!(s, Err(Error::BadCode)), "{s:?}");
-    assert!(matches!(r, Err(Error::BadCode)), "{r:?}");
+    assert!(matches!(s, Err(Error::WrongCode(Role::Sender))), "{s:?}");
+    assert!(matches!(r, Err(Error::WrongCode(Role::Receiver))), "{r:?}");
     assert_eq!(std::fs::read_dir(dst.path()).unwrap().count(), 0);
 }
 
@@ -321,7 +324,7 @@ async fn second_sender_in_a_taken_room_is_told_so() {
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
     let r = rusp_core::send(&opts, &second, req(), &NoEvents).await;
-    assert!(matches!(r, Err(Error::RoomBusy)), "{r:?}");
+    assert!(matches!(r, Err(Error::CodeInUse)), "{r:?}");
     holder.abort();
 }
 
@@ -338,17 +341,16 @@ async fn receiver_uses_the_code_a_sender_was_given() {
         text: Some("picked for me".into()),
         ..Default::default()
     };
-    let (tx, rx) = tokio::sync::oneshot::channel::<Code>();
-    let tx = std::sync::Mutex::new(Some(tx));
-    let show = move |c: &Code| {
-        if let Some(tx) = tx.lock().unwrap().take() {
-            let _ = tx.send(c.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let events = move |e: Event| {
+        if let Event::Code { code, .. } = e {
+            let _ = tx.send(code);
         }
     };
     let (s, r) = tokio::join!(
-        rusp_core::send_with_new_code(&opts, req, &NoEvents, &show),
+        rusp_core::send_with_new_code(&opts, CodeStyle::Digits, req, &events),
         async {
-            let code = rx.await.unwrap();
+            let code = Code::parse(&rx.recv().await.unwrap()).unwrap();
             assert!(code.is_numeric());
             tokio::time::sleep(Duration::from_millis(200)).await;
             rusp_core::receive(&opts, &code, &ropts, &NoEvents, |_| async { true }).await

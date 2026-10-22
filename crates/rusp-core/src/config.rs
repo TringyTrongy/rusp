@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::code::CodeStyle;
 use crate::transport::Options;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +18,8 @@ pub struct Settings {
     pub lan: bool,
     /// Where received files go.
     pub download_dir: Option<PathBuf>,
+    /// The kind of code a send gets.
+    pub code_style: CodeStyle,
 }
 
 /// One-off overrides from flags or environment variables; never saved.
@@ -35,6 +38,7 @@ impl Default for Settings {
             relay_password: None,
             lan: true,
             download_dir: None,
+            code_style: CodeStyle::Digits,
         }
     }
 }

@@ -1,5 +1,7 @@
 use std::io;
 
+use crate::crypto::Role;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -14,8 +16,8 @@ pub enum Error {
     #[error("relay refused the connection: {0}")]
     Relay(String),
 
-    #[error("this code's room is already in use on the relay")]
-    RoomBusy,
+    #[error("the code is in use by another transfer; try again in a moment")]
+    CodeInUse,
 
     #[error("no peer showed up for this code")]
     NoPeer,
@@ -25,6 +27,20 @@ pub enum Error {
 
     #[error("key exchange failed: the code is wrong, or someone tampered with the connection")]
     BadCode,
+
+    /// The two sides' codes didn't match. A code allows one try, so it is
+    /// spent either way.
+    #[error("{}", match .0 {
+        Role::Sender => "someone entered a wrong code, so this code stopped working. Send again for a new code",
+        Role::Receiver => "that code didn't match. Ask for a new code",
+    })]
+    WrongCode(Role),
+
+    /// More than one sender nearby answered for the code's room.
+    #[error(
+        "two devices nearby are using codes that start with {0}. Ask the sender for a new code"
+    )]
+    Ambiguous(String),
 
     #[error("protocol error: {0}")]
     Protocol(String),

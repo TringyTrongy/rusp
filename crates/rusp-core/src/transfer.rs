@@ -11,13 +11,13 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
 
-use crate::code::Code;
+use crate::code::{Code, CodeStyle};
 use crate::crypto::{self, Role};
 use crate::error::{Error, Result};
 use crate::events::{Event, EventSink, PeerView, Via};
 use crate::protocol::{Features, FileMeta, Msg, Offer, PROTOCOL_VERSION, Resume};
 use crate::session::{FrameSink, FrameSource, Inbound, Link};
-use crate::transport::{self, Options};
+use crate::transport::{self, CodeChoice, Options};
 use crate::util::{part_path, sanitize_rel_path, unique_path};
 
 const CHUNK: usize = 128 << 10;
@@ -256,7 +256,12 @@ impl<'a> Progress<'a> {
 /// Run the key exchange for `code` over a fresh connection.
 async fn open_link(stream: TcpStream, code: &Code, role: Role, via: Via) -> Result<Link> {
     let (r, w) = stream.into_split();
-    let ch = crypto::handshake_pake(r, w, code.pake_params(), role).await?;
+    let ch = crypto::handshake_pake(r, w, code.pake_params(), role)
+        .await
+        .map_err(|e| match e {
+            Error::BadCode => Error::WrongCode(role),
+            e => e,
+        })?;
     Ok(Link::new(ch, via))
 }
 
@@ -264,50 +269,48 @@ async fn open_link(stream: TcpStream, code: &Code, role: Role, via: Via) -> Resu
 // Sending
 // ---------------------------------------------------------------------------
 
-/// Wait for the receiver, then send everything in `req`.
+/// Wait for the receiver of `code`, which the user chose, then send
+/// everything in `req`. The code is announced with [`Event::Code`] once its
+/// room is reserved; if another transfer holds the room, this fails with
+/// [`Error::CodeInUse`].
 pub async fn send(
     opts: &Options,
     code: &Code,
     req: SendRequest,
     events: &dyn EventSink,
 ) -> Result<()> {
-    if req.is_empty() {
-        return Err(Error::Input("nothing to send".into()));
-    }
-    let (stream, via) = transport::sender_connect(opts, code, events).await?;
-    events.emit(Event::Connected { via: via.clone() });
-    let link = open_link(stream, code, Role::Sender, via).await?;
-    send_session(link, req, events).await
+    send_with(opts, CodeChoice::Fixed(code), req, events).await
 }
 
-/// Like [`send`], with a freshly generated six-digit code that `show_code`
-/// displays before waiting. Six-digit codes share 100 rooms, so when another
-/// sender already holds the room on the relay, a new code is picked and shown.
+/// Like [`send`], with a code of the given style drawn for this send. The
+/// code is announced with [`Event::Code`] once its room is reserved. While
+/// nobody has connected, a code whose room turns out to be taken is replaced
+/// by one with a different room, announced again with `changed` set if the
+/// old one was already shown.
 pub async fn send_with_new_code(
     opts: &Options,
+    style: CodeStyle,
     req: SendRequest,
     events: &dyn EventSink,
-    show_code: &(dyn Fn(&Code) + Send + Sync),
 ) -> Result<()> {
-    const ATTEMPTS: usize = 8;
+    send_with(opts, CodeChoice::New(style), req, events).await
+}
+
+/// One handshake per code: a wrong guess spends the code, and the receiver
+/// has to be given a new one.
+async fn send_with(
+    opts: &Options,
+    choice: CodeChoice<'_>,
+    req: SendRequest,
+    events: &dyn EventSink,
+) -> Result<()> {
     if req.is_empty() {
         return Err(Error::Input("nothing to send".into()));
     }
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        let code = Code::generate();
-        show_code(&code);
-        match transport::sender_connect(opts, &code, events).await {
-            Ok((stream, via)) => {
-                events.emit(Event::Connected { via: via.clone() });
-                let link = open_link(stream, &code, Role::Sender, via).await?;
-                return send_session(link, req, events).await;
-            }
-            Err(Error::RoomBusy) if attempt < ATTEMPTS => continue,
-            Err(e) => return Err(e),
-        }
-    }
+    let (stream, via, code) = transport::sender_connect(opts, choice, events).await?;
+    events.emit(Event::Connected { via: via.clone() });
+    let link = open_link(stream, &code, Role::Sender, via).await?;
+    send_session(link, req, events).await
 }
 
 /// Offer `req` over an authenticated link and send it once accepted.
