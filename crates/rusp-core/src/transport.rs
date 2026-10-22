@@ -106,6 +106,8 @@ pub(crate) async fn sender_connect(
         tokio::select! {
             r = &mut relay_fut, if relay_alive => match r {
                 Ok(x) => return Ok(x),
+                // Another sender holds this room: the caller can pick a new code.
+                Err(Error::RoomBusy) => return Err(Error::RoomBusy),
                 Err(e) if beacon.is_some() => {
                     relay_alive = false;
                     events.emit(Event::Warning { message: format!("{e}; still waiting on the local network") });

@@ -10,16 +10,16 @@ A [croc](https://github.com/schollz/croc)-style tool written entirely in Rust, w
 ```text
 $ rusp send report.pdf photos/
 Sending 214 files (700.0 MiB)
-Code is: 4821-orbit-velvet-candle
+Code is: 482-913
 
 On the other device run:
-    rusp 4821-orbit-velvet-candle
+    rusp 482-913
 ```
 
 ## Features
 
-- **Short codes** like `4821-orbit-velvet-candle` (4 digits + 3 of the 2048 BIP-39 words). Spaces or dashes, any case.
-- **End-to-end encryption.** The code feeds a SPAKE2 key exchange, so a wrong guess fails immediately and gives an attacker exactly one online try. Every frame is sealed with ChaCha20-Poly1305 using per-direction keys.
+- **Six-digit codes** like `482 913`, quick to read out and type on a phone. Spaces or dashes, either way. For more strength, `rusp send --words 3` makes a word code like `4821-orbit-velvet-candle` (4 digits + 3 of the 2048 BIP-39 words).
+- **End-to-end encryption.** The code feeds a SPAKE2 key exchange, so a wrong guess fails immediately and gives an attacker exactly one online try: a 1-in-10,000 chance with a six-digit code, and the failed attempt cancels the transfer where both sides see it. Every frame is sealed with ChaCha20-Poly1305 using per-direction keys.
 - **Local network first.** The receiver broadcasts on the LAN and connects directly when the sender is nearby. Otherwise both meet at a relay, which only ever sees ciphertext.
 - **Folders, multiple files and text messages.** Empty directories are preserved.
 - **Resume.** Interrupted downloads stay as `name.rusp-part`. The next transfer of the same file continues where it stopped, after verifying the partial data matches (BLAKE3).
@@ -95,8 +95,9 @@ See [Tauri's signing guide](https://v2.tauri.app/distribute/sign/android/).
 rusp send file.zip folder/            # send files and folders
 rusp send --text "the wifi password"  # send text (use "-" to read stdin)
 rusp send --code 1234-my-own-phrase x # choose the code yourself
+rusp send --words 3 secret.pdf        # a longer, stronger word code
 rusp send --qr photo.jpg              # also show the code as a QR code
-rusp 4821-orbit-velvet-candle         # receive (same as `rusp receive …`)
+rusp 482-913                          # receive (same as `rusp receive …`)
 rusp receive -o ~/inbox -y            # choose the folder, skip the prompt
 rusp                                   # interactive terminal UI
 ```
@@ -152,7 +153,7 @@ Open TCP 9009 on the relay host. For LAN discovery, UDP 9009 must be reachable b
 
 ```text
 sender                         relay / LAN                        receiver
-  │ room = SHA-256(first two code segments)                          │
+  │ room = SHA-256(first two digits)                                 │
   ├──────────── join(room, sender) ──▶│◀── join(room, receiver) ─────┤  (or direct LAN connection)
   │◀═══════════════════════ SPAKE2(full code) ══════════════════════▶│
   │◀══════════════════ HMAC key confirmation ═══════════════════════▶│  wrong code → stops here
@@ -163,7 +164,7 @@ sender                         relay / LAN                        receiver
   │◀──────────────────────────────────────────────────── Finished ───┤
 ```
 
-- Only the hashed nameplate (`4821-orbit`) is ever visible to the relay or the LAN. The rest of the code never leaves either device; it is only used in SPAKE2.
+- Only the hashed room (the first two digits, `48`) is ever visible to the relay or the LAN. The rest of the code never leaves either device; it is only used in SPAKE2. Two senders whose codes share a room can't wait on one relay at the same time, so the second is given a new code automatically. (A word code's room is its first two segments, such as `4821-orbit`.)
 - After SPAKE2, HKDF-SHA256 derives a key for each direction and a confirmation key. Frames are `u32 length ‖ ChaCha20-Poly1305(kind ‖ payload)`, with the frame counter as the nonce.
 - The relay pairs one sender with one receiver per room, sends keepalives while they wait, then just copies bytes.
 - LAN discovery: the receiver broadcasts `RUSPQRY1 ‖ room` on UDP 9009. The sender replies with its TCP port and the receiver connects directly.

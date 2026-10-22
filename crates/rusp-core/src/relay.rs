@@ -130,11 +130,7 @@ pub async fn join(
                 }
                 ST_PAIRED => return Ok(()),
                 ST_AUTH_FAILED => return Err(Error::Relay("wrong relay password".into())),
-                ST_ROOM_BUSY => {
-                    return Err(Error::Relay(
-                        "this code is already in use on the relay".into(),
-                    ));
-                }
+                ST_ROOM_BUSY => return Err(Error::RoomBusy),
                 ST_TIMEOUT => return Err(Error::NoPeer),
                 ST_BAD_REQUEST => return Err(Error::Relay("bad request".into())),
                 other => return Err(Error::Relay(format!("unexpected status {other:#x}"))),

@@ -18,12 +18,16 @@ fn payload(code: &str) -> String {
     code.to_uppercase()
 }
 
-/// Whether scanned text is shaped like a code: digits, then at least two words.
+/// Whether scanned text is shaped like a code: six digits, or a word code
+/// (digits, then at least two words).
 pub fn looks_like_code(text: &str) -> bool {
     let parts: Vec<&str> = text
         .split(|c: char| c == '-' || c.is_whitespace())
         .filter(|p| !p.is_empty())
         .collect();
+    if parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
+        return parts.concat().len() == 6;
+    }
     parts.len() >= 3
         && parts[0].chars().all(|c| c.is_ascii_digit())
         && parts[1..]
@@ -279,6 +283,9 @@ mod tests {
 
     #[test]
     fn recognises_codes() {
+        assert!(looks_like_code("482-913"));
+        assert!(looks_like_code("482913"));
+        assert!(!looks_like_code("4821"));
         assert!(looks_like_code("1303-OPEN-VOID-LIFE"));
         assert!(looks_like_code("7745 ball umbrella cat"));
         assert!(!looks_like_code("https://example.com/a-b-c"));
@@ -288,7 +295,12 @@ mod tests {
 
     #[test]
     fn qr_round_trips_through_the_scanner_decoder() {
-        let code = "4821-abstract-zucchini-category";
+        for code in ["482-913", "4821-abstract-zucchini-category"] {
+            round_trip(code);
+        }
+    }
+
+    fn round_trip(code: &str) {
         let qr = QrCode::with_error_correction_level(payload(code), EcLevel::M).unwrap();
         assert!(qr.width() <= 25, "longest code should stay at version 2");
         // Render at 6px per module with a 4-module quiet zone, then decode.

@@ -24,7 +24,10 @@ pub use config::{Overrides, Settings};
 pub use error::{Error, Result};
 pub use events::{Event, EventSink, Via};
 pub use protocol::{FileMeta, Offer};
-pub use transfer::{ReceiveOptions, ReceiveSummary, SendItem, SendRequest, Source, receive, send};
+pub use transfer::{
+    ReceiveOptions, ReceiveSummary, SendItem, SendRequest, Source, receive, send,
+    send_with_new_code,
+};
 pub use transport::Options;
 pub use util::{format_bytes, sanitize_rel_path};
 

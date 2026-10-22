@@ -243,6 +243,35 @@ pub async fn send(
     send_over(stream, code, req, events).await
 }
 
+/// Like [`send`], with a freshly generated six-digit code that `show_code`
+/// displays before waiting. Six-digit codes share 100 rooms, so when another
+/// sender already holds the room on the relay, a new code is picked and shown.
+pub async fn send_with_new_code(
+    opts: &Options,
+    req: SendRequest,
+    events: &dyn EventSink,
+    show_code: &(dyn Fn(&Code) + Send + Sync),
+) -> Result<()> {
+    const ATTEMPTS: usize = 8;
+    if req.is_empty() {
+        return Err(Error::Input("nothing to send".into()));
+    }
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let code = Code::generate();
+        show_code(&code);
+        match transport::sender_connect(opts, &code, events).await {
+            Ok((stream, via)) => {
+                events.emit(Event::Connected { via });
+                return send_over(stream, &code, req, events).await;
+            }
+            Err(Error::RoomBusy) if attempt < ATTEMPTS => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 async fn send_over<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     code: &Code,

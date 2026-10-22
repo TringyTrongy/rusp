@@ -675,7 +675,7 @@ fn remove_picked(app: AppHandle, state: State<AppState>, index: usize) {
 }
 
 #[tauri::command]
-async fn start_send(app: AppHandle, text: Option<String>) -> Result<String, String> {
+async fn start_send(app: AppHandle, text: Option<String>) -> Result<(), String> {
     // Walking picked folders can take a while: do it off the main thread.
     let picked: Vec<(PickedView, PickedSource)> = {
         let state = app.state::<AppState>();
@@ -721,7 +721,6 @@ async fn start_send(app: AppHandle, text: Option<String>) -> Result<String, Stri
     }
     #[cfg(target_os = "android")]
     android::acquire_multicast_lock(&app);
-    let code = Code::generate(rusp_core::code::DEFAULT_WORDS);
     let opts = inner.settings.options();
     inner.generation += 1;
     let generation = inner.generation;
@@ -729,21 +728,25 @@ async fn start_send(app: AppHandle, text: Option<String>) -> Result<String, Stri
     inner.status = Status {
         phase: Phase::Waiting,
         sending: true,
-        code: Some(code.to_string()),
         message: "Starting…".into(),
         ..Default::default()
     };
-    let code_str = code.to_string();
     let app2 = app.clone();
     inner.task = Some(tauri::async_runtime::spawn(async move {
         let sink_app = app2.clone();
         let sink = move |e: Event| update(&sink_app, generation, |inner| apply_event(inner, e));
-        let r = rusp_core::send(&opts, &code, req, &sink).await;
+        // The code is picked as the send starts, and replaced if its relay room is taken.
+        let code_app = app2.clone();
+        let show_code = move |c: &Code| {
+            let c = c.to_string();
+            update(&code_app, generation, |inner| inner.status.code = Some(c));
+        };
+        let r = rusp_core::send_with_new_code(&opts, req, &sink, &show_code).await;
         finish(&app2, generation, r.map(|()| None));
     }));
     drop(inner);
     publish(&app);
-    Ok(code_str)
+    Ok(())
 }
 
 #[tauri::command]

@@ -1,5 +1,6 @@
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -55,9 +56,10 @@ enum Command {
         /// Use this code instead of a random one.
         #[arg(long)]
         code: Option<String>,
-        /// Number of words in a generated code.
-        #[arg(long, default_value_t = rusp_core::code::DEFAULT_WORDS as u8, value_parser = clap::value_parser!(u8).range(2..=8))]
-        words: u8,
+        /// Use a stronger word code with this many words (like 4821-orbit-velvet-candle)
+        /// instead of six digits.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(2..=8))]
+        words: Option<u8>,
         /// Also show the code as a QR code, to scan with the Rusp app.
         #[arg(long)]
         qr: bool,
@@ -113,7 +115,7 @@ const SUBCOMMANDS: &[&str] = &[
     "send", "s", "receive", "r", "relay", "config", "tui", "help",
 ];
 
-/// `rusp 1234-word-word-word` is shorthand for `rusp receive …`.
+/// `rusp 482-913` (or a word code) is shorthand for `rusp receive …`.
 fn rewrite_args() -> Vec<String> {
     let mut args: Vec<String> = std::env::args().collect();
     if let Some(first) = args.get(1)
@@ -169,7 +171,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             code,
             words,
             qr,
-        }) => send(&settings, &overrides, paths, text, code, words.into(), qr).await,
+        }) => {
+            send(
+                &settings,
+                &overrides,
+                paths,
+                text,
+                code,
+                words.map(usize::from),
+                qr,
+            )
+            .await
+        }
         Some(Command::Receive {
             code,
             out,
@@ -271,7 +284,7 @@ async fn send(
     paths: Vec<PathBuf>,
     text: Option<String>,
     code: Option<String>,
-    words: usize,
+    words: Option<usize>,
     qr: bool,
 ) -> anyhow::Result<()> {
     let opts = settings.options_with(overrides);
@@ -290,9 +303,12 @@ async fn send(
     if req.is_empty() {
         bail!("nothing to send: give some files or folders, or --text");
     }
-    let code = match code {
-        Some(c) => Code::parse(&c)?,
-        None => Code::generate(words),
+    // A code chosen up front (yours, or a word code); otherwise a six-digit
+    // code is picked while connecting, and replaced if its room is taken.
+    let fixed = match (code, words) {
+        (Some(c), _) => Some(Code::parse(&c)?),
+        (None, Some(n)) => Some(Code::generate_words(n)),
+        (None, None) => None,
     };
 
     let mut what = Vec::new();
@@ -308,19 +324,6 @@ async fn send(
         what.push("a text message".into());
     }
     eprintln!("Sending {}", what.join(" and "));
-    eprintln!("Code is: {code}");
-    eprintln!();
-    eprintln!("On the other device run:");
-    eprintln!("    rusp {code}");
-    eprintln!();
-    if qr {
-        eprintln!("Or scan this in the Rusp app (Receive, then Scan code):");
-        eprintln!();
-        for row in rusp_tui::qr::rows(code.as_str()) {
-            eprintln!("    {}", console::style(row).black().on_white());
-        }
-        eprintln!();
-    }
     if opts.relay.is_none() {
         eprintln!("(No relay configured: the receiver must be on the same network.");
         eprintln!(
@@ -328,10 +331,40 @@ async fn send(
         );
         eprintln!();
     }
+    let shown = AtomicBool::new(false);
+    let show_code = |code: &Code| {
+        if shown.swap(true, AtomicOrdering::Relaxed) {
+            eprintln!(
+                "Another transfer was using that code's room on the relay; use this code instead."
+            );
+        }
+        eprintln!("Code is: {code}");
+        eprintln!();
+        eprintln!("On the other device run:");
+        eprintln!("    rusp {code}");
+        eprintln!();
+        if qr {
+            eprintln!("Or scan this in the Rusp app (Receive, then Scan code):");
+            eprintln!();
+            for row in rusp_tui::qr::rows(code.as_str()) {
+                eprintln!("    {}", console::style(row).black().on_white());
+            }
+            eprintln!();
+        }
+    };
+    if let Some(code) = &fixed {
+        show_code(code);
+    }
 
     let events = CliEvents::new();
+    let sending = async {
+        match &fixed {
+            Some(code) => rusp_core::send(&opts, code, req, &events).await,
+            None => rusp_core::send_with_new_code(&opts, req, &events, &show_code).await,
+        }
+    };
     let result = tokio::select! {
-        r = rusp_core::send(&opts, &code, req, &events) => r,
+        r = sending => r,
         _ = tokio::signal::ctrl_c() => {
             events.bar.abandon();
             bail!("cancelled");

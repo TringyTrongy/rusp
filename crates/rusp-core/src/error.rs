@@ -14,6 +14,9 @@ pub enum Error {
     #[error("relay refused the connection: {0}")]
     Relay(String),
 
+    #[error("this code's room is already in use on the relay")]
+    RoomBusy,
+
     #[error("no peer showed up for this code")]
     NoPeer,
 

@@ -410,10 +410,11 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
     }
 }
 
-/// The code as a row of split-flap cells: nameplate digits in yellow, words in
-/// white. Cells narrow when the full-size row would not fit in `width` columns.
+/// The code as a row of split-flap cells: digits in yellow, words in white.
+/// Cells narrow when the full-size row would not fit in `width` columns.
 fn flap_line(code: &str, width: u16) -> Line<'static> {
     let words: Vec<&str> = code.split('-').collect();
+    let numeric = code.chars().all(|c| c.is_ascii_digit() || c == '-');
     let chars: usize = words.iter().map(|w| w.chars().count()).sum();
     let wide = chars * 4 + words.len().saturating_sub(1) * 2 <= width as usize;
     let mut spans = Vec::new();
@@ -422,7 +423,8 @@ fn flap_line(code: &str, width: u16) -> Line<'static> {
             spans.push(Span::raw(if wide { "  " } else { " " }));
         }
         for ch in word.chars() {
-            let fg = if i == 0 && ch.is_ascii_digit() {
+            // Nameplate digits, or every digit of a six-digit code, in yellow.
+            let fg = if ch.is_ascii_digit() && (i == 0 || numeric) {
                 ACCENT
             } else {
                 GLYPH
@@ -555,7 +557,7 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
     // While the sender waits, the code as a QR code for the app's scanner,
     // beside the log (or above it in a narrow terminal), when it fits.
     let mut rest = rest;
-    if t.sending && t.started.is_none() && t.outcome.is_none() {
+    if t.sending && !t.code.is_empty() && t.started.is_none() && t.outcome.is_none() {
         let qr = crate::qr::rows(&t.code);
         let (w, h) = (
             qr.first().map_or(0, |r| r.chars().count()) as u16,

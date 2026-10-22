@@ -231,6 +231,24 @@ fn badge(name: &str, is_dir: bool) -> String {
     }
 }
 
+/// Typed digits grouped as "482 913", and whether all six are there. `None`
+/// when the input isn't digits (a word code), so it's left as typed.
+fn format_digits(typed: &str) -> Option<(String, bool)> {
+    if !typed
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
+    {
+        return None;
+    }
+    let digits: String = typed.chars().filter(char::is_ascii_digit).take(6).collect();
+    let shown = if digits.len() > 3 {
+        format!("{} {}", &digits[..3], &digits[3..])
+    } else {
+        digits.clone()
+    };
+    Some((shown, digits.len() == 6))
+}
+
 /// Errors from the core are lowercase fragments ("relay refused the
 /// connection: …"); shown on their own, they read better capitalised.
 fn sentence(s: &str) -> String {
@@ -443,12 +461,19 @@ fn Band(busy: Memo<bool>) -> impl IntoView {
     }
 }
 
-/// The code on split-flap tiles: the nameplate digits on the first row, each
-/// word on its own row. Tiles riffle through letters and settle left to right.
+/// The code on split-flap tiles. A six-digit code is one row of large digit
+/// flaps ("482 913"); a word code has the nameplate digits on the first row
+/// and each word on its own row. Tiles riffle and settle left to right.
 #[component]
 fn FlapBoard(code: String, compact: Signal<bool>) -> impl IntoView {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     const TICK_MS: f64 = 46.0;
+    let numeric = code.chars().all(|c| c.is_ascii_digit() || c == '-');
+    // A digit-only board has digit drums, like the platform numbers on a real one.
+    let alphabet: &'static [u8] = if numeric {
+        b"0123456789"
+    } else {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    };
     let rows: Vec<Vec<char>> = code
         .split('-')
         .map(|w| w.to_uppercase().chars().collect())
@@ -458,7 +483,13 @@ fn FlapBoard(code: String, compact: Signal<bool>) -> impl IntoView {
     for (r, row) in rows.iter().enumerate() {
         for (c, ch) in row.iter().enumerate() {
             finals.push(*ch);
-            settle_at.push(4 + c as u32 * 2 + r as u32 * 3);
+            // One row when numeric: settle across both groups in turn.
+            let step = if numeric {
+                finals.len() as u32 * 2
+            } else {
+                c as u32 * 2 + r as u32 * 3
+            };
+            settle_at.push(4 + step);
         }
     }
     let reduce = prefers_reduced_motion();
@@ -481,8 +512,8 @@ fn FlapBoard(code: String, compact: Signal<bool>) -> impl IntoView {
                 tiles.update(|v| {
                     for (i, tile) in v.iter_mut().enumerate() {
                         if elapsed < f64::from(settle_at[i]) * TICK_MS {
-                            let pick = (js_sys::Math::random() * ALPHABET.len() as f64) as usize;
-                            *tile = (ALPHABET[pick.min(ALPHABET.len() - 1)] as char, !tile.1);
+                            let pick = (js_sys::Math::random() * alphabet.len() as f64) as usize;
+                            *tile = (alphabet[pick.min(alphabet.len() - 1)] as char, !tile.1);
                             settled = false;
                         } else if tile.0 != finals[i] {
                             *tile = (finals[i], !tile.1);
@@ -522,27 +553,46 @@ fn FlapBoard(code: String, compact: Signal<bool>) -> impl IntoView {
         .collect();
     let pair_cells: usize = column_width.iter().sum();
     let mut index = 0;
+    let mut cell = move |digit: bool| {
+        let i = index;
+        index += 1;
+        view! {
+            <span
+                class="flap"
+                class:digit=digit
+                class:a=move || tiles.with(|v| v[i].1)
+                class:b=move || tiles.with(|v| !v[i].1)
+            >
+                <span class="glyph">{move || tiles.with(|v| v[i].0.to_string())}</span>
+            </span>
+        }
+    };
+    if numeric {
+        let groups = rows
+            .iter()
+            .enumerate()
+            .map(|(g, row)| {
+                let gap = (g > 0).then(|| view! { <span class="flap gap"></span> });
+                let digits = row.iter().map(|_| cell(true)).collect_view();
+                view! { {gap}{digits} }
+            })
+            .collect_view();
+        return view! {
+            <div class="board numeric" class:compact=move || compact.get() role="img" aria-label=label>
+                <div class="board-rows" aria-hidden="true">
+                    <div class="board-row">{groups}</div>
+                </div>
+            </div>
+        }
+        .into_any();
+    }
     let row_views = rows
         .iter()
         .enumerate()
         .map(|(r, row)| {
             let cells = row
                 .iter()
-                .map(|ch| {
-                    let i = index;
-                    index += 1;
-                    let digit = ch.is_ascii_digit() && r == 0;
-                    view! {
-                        <span
-                            class="flap"
-                            class:digit=digit
-                            class:a=move || tiles.with(|v| v[i].1)
-                            class:b=move || tiles.with(|v| !v[i].1)
-                        >
-                            <span class="glyph">{move || tiles.with(|v| v[i].0.to_string())}</span>
-                        </span>
-                    }
-                })
+                .map(|ch| cell(ch.is_ascii_digit() && r == 0))
                 .collect_view();
             let pad = (row.len()..width)
                 .map(|p| {
@@ -565,6 +615,7 @@ fn FlapBoard(code: String, compact: Signal<bool>) -> impl IntoView {
             <div class="board-rows" aria-hidden="true">{row_views}</div>
         </div>
     }
+    .into_any()
 }
 
 // ---------------------------------------------------------------------------
@@ -587,7 +638,7 @@ fn SendView() -> impl IntoView {
             }
             // The message stays until the send succeeds (see the Done button),
             // like the picked files, so a failed send can be retried as it was.
-            if let Err(e) = call::<String>("start_send", &Args { text: Some(t) }).await {
+            if let Err(e) = run("start_send", &Args { text: Some(t) }).await {
                 ctx.notify(e);
             }
         });
@@ -735,13 +786,26 @@ fn ReceiveView() -> impl IntoView {
             <input
                 id="code"
                 class="code-field"
-                placeholder="1234-word-word-word"
+                placeholder="482 913"
+                inputmode="numeric"
                 autocomplete="off"
                 autocapitalize="off"
                 spellcheck="false"
                 enterkeyhint="go"
                 prop:value=move || code.get()
-                on:input=move |ev| code.set(event_target_value(&ev))
+                on:input=move |ev| {
+                    let typed = event_target_value(&ev);
+                    match format_digits(&typed) {
+                        // Six digits are a whole code: start right away.
+                        Some((shown, true)) => {
+                            code.set(shown);
+                            receive();
+                        }
+                        Some((shown, false)) => code.set(shown),
+                        // A word code (from `rusp send --words`): leave it as typed.
+                        None => code.set(typed),
+                    }
+                }
                 on:keydown=move |ev| {
                     if ev.key() == "Enter" {
                         receive();
@@ -751,9 +815,9 @@ fn ReceiveView() -> impl IntoView {
             <p class="hint">
                 {move || {
                     if mobile.get() {
-                        "Scan the QR code on the sending device, or type its code. Spaces work as well as dashes."
+                        "Scan the QR code on the sending device, or type its 6 digits."
                     } else {
-                        "Type the code from the sending device. Spaces work as well as dashes."
+                        "Type the 6 digits shown on the sending device."
                     }
                 }}
             </p>

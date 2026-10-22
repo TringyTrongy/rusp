@@ -67,6 +67,8 @@ fn spawn_input_thread(tx: mpsc::UnboundedSender<Msg>) {
 pub(crate) enum Msg {
     Term(TermEvent),
     Core(Event),
+    /// The code a send is waiting under (replaced if its relay room was taken).
+    Code(String),
     Offer(Offer, oneshot::Sender<bool>),
     Finished(Result<Outcome, String>),
 }
@@ -322,6 +324,11 @@ impl App {
             Msg::Core(ev) => {
                 if let Screen::Transfer(t) = &mut self.screen {
                     t.on_event(ev);
+                }
+            }
+            Msg::Code(code) => {
+                if let Screen::Transfer(t) = &mut self.screen {
+                    t.code = code;
                 }
             }
             Msg::Offer(offer, decision) => {
@@ -583,8 +590,7 @@ impl App {
     }
 
     fn start_send(&mut self, req: SendRequest) -> Screen {
-        let code = Code::generate(rusp_core::code::DEFAULT_WORDS);
-        let mut t = Transfer::new(true, code.to_string(), PathBuf::new());
+        let mut t = Transfer::new(true, String::new(), PathBuf::new());
         t.status = "Starting…".into();
         let opts = self.options();
         let tx = self.tx.clone();
@@ -593,7 +599,11 @@ impl App {
             let sink = move |e: Event| {
                 let _ = sink_tx.send(Msg::Core(e));
             };
-            let r = rusp_core::send(&opts, &code, req, &sink).await;
+            let code_tx = tx.clone();
+            let show_code = move |c: &Code| {
+                let _ = code_tx.send(Msg::Code(c.to_string()));
+            };
+            let r = rusp_core::send_with_new_code(&opts, req, &sink, &show_code).await;
             let _ = tx.send(Msg::Finished(
                 r.map(|_| Outcome::Sent).map_err(|e| e.to_string()),
             ));

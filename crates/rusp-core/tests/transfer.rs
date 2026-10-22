@@ -112,7 +112,7 @@ async fn sends_tree_and_text_through_relay() {
     req.add_path(&src.path().join("note.txt")).unwrap();
 
     let relay = start_relay(None).await;
-    let code = Code::generate(3);
+    let code = Code::generate();
     let (s, r) = transfer(
         relay_opts(&relay, None),
         relay_opts(&relay, None),
@@ -146,7 +146,7 @@ async fn sends_directly_on_lan() {
     req.add_path(&src.path().join("note.txt")).unwrap();
 
     let opts = lan_opts();
-    let code = Code::generate(3);
+    let code = Code::generate();
     let (s, r) = transfer(opts.clone(), opts, code.clone(), code, req, dst.path()).await;
     s.unwrap();
     let summary = r.unwrap();
@@ -198,7 +198,7 @@ async fn resumes_matching_partial_and_restarts_mismatched() {
     req.add_path(&src.path().join("good.bin")).unwrap();
     req.add_path(&src.path().join("bad.bin")).unwrap();
     let relay = start_relay(None).await;
-    let code = Code::generate(3);
+    let code = Code::generate();
     let (s, r) = transfer(
         relay_opts(&relay, None),
         relay_opts(&relay, None),
@@ -224,7 +224,7 @@ async fn keeps_existing_files() {
     let mut req = SendRequest::default();
     req.add_path(&src.path().join("doc.txt")).unwrap();
     let relay = start_relay(None).await;
-    let code = Code::generate(3);
+    let code = Code::generate();
     let (s, r) = transfer(
         relay_opts(&relay, None),
         relay_opts(&relay, None),
@@ -247,7 +247,7 @@ async fn keeps_existing_files() {
 async fn relay_password_is_enforced() {
     let relay = start_relay(Some("s3cret")).await;
     let dst = tempfile::tempdir().unwrap();
-    let code = Code::generate(3);
+    let code = Code::generate();
     let ropts = ReceiveOptions {
         out_dir: dst.path().into(),
         overwrite: false,
@@ -286,7 +286,7 @@ async fn relay_password_is_enforced() {
 async fn declined_offer_reaches_sender() {
     let relay = start_relay(None).await;
     let dst = tempfile::tempdir().unwrap();
-    let code = Code::generate(3);
+    let code = Code::generate();
     let ropts = ReceiveOptions {
         out_dir: dst.path().into(),
         overwrite: false,
@@ -302,4 +302,58 @@ async fn declined_offer_reaches_sender() {
     });
     assert!(matches!(s, Err(Error::Declined(_))), "{s:?}");
     assert!(matches!(r, Err(Error::Declined(_))), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_sender_in_a_taken_room_is_told_so() {
+    let relay = start_relay(None).await;
+    let opts = relay_opts(&relay, None);
+    let req = || SendRequest {
+        text: Some("hi".into()),
+        ..Default::default()
+    };
+    // Both codes start with "12", so they share a room.
+    let first = Code::parse("123-456").unwrap();
+    let second = Code::parse("129-999").unwrap();
+    let holder = tokio::spawn({
+        let opts = opts.clone();
+        async move { rusp_core::send(&opts, &first, req(), &NoEvents).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let r = rusp_core::send(&opts, &second, req(), &NoEvents).await;
+    assert!(matches!(r, Err(Error::RoomBusy)), "{r:?}");
+    holder.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receiver_uses_the_code_a_sender_was_given() {
+    let relay = start_relay(None).await;
+    let opts = relay_opts(&relay, None);
+    let dst = tempfile::tempdir().unwrap();
+    let ropts = ReceiveOptions {
+        out_dir: dst.path().into(),
+        overwrite: false,
+    };
+    let req = SendRequest {
+        text: Some("picked for me".into()),
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<Code>();
+    let tx = std::sync::Mutex::new(Some(tx));
+    let show = move |c: &Code| {
+        if let Some(tx) = tx.lock().unwrap().take() {
+            let _ = tx.send(c.clone());
+        }
+    };
+    let (s, r) = tokio::join!(
+        rusp_core::send_with_new_code(&opts, req, &NoEvents, &show),
+        async {
+            let code = rx.await.unwrap();
+            assert!(code.is_numeric());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            rusp_core::receive(&opts, &code, &ropts, &NoEvents, |_| async { true }).await
+        }
+    );
+    s.unwrap();
+    assert_eq!(r.unwrap().text.as_deref(), Some("picked for me"));
 }
