@@ -5,18 +5,30 @@
 //!
 //! ```text
 //! sender                          receiver
-//!   Offer ───────────────────────────▶
-//!   ◀─────────────── Accept{resume} | Decline
+//!   Offer{features} ─────────────────▶
+//!   ◀────── Accept{resume, features} | Decline
 //!   FileStart, data…, FileEnd{hash} ─▶   (per file)
 //!   Done ────────────────────────────▶
 //!   ◀──────────────────────── Finished
 //! ```
+//!
+//! Everything added since v0.1 is optional on the wire. The sender lists the
+//! [`Features`] it implements in its offer, the receiver echoes the ones it
+//! will use, and messages that belong to a feature are only ever sent once
+//! both sides agreed on it. A v0.1 peer advertises nothing, so it never sees
+//! a message it doesn't know.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::ops::BitAnd;
 
 use serde::{Deserialize, Serialize};
 
+use crate::direct::{DirectCaps, DirectPlan, LinkCredentials, Stage};
 use crate::error::{Error, Result};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Informational only: behaviour depends on the agreed [`Features`].
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const KIND_MSG: u8 = 0;
 pub const KIND_DATA: u8 = 1;
 
@@ -25,6 +37,29 @@ pub struct FileMeta {
     /// Relative path with `/` separators, e.g. `photos/2024/beach.jpg`.
     pub path: String,
     pub size: u64,
+}
+
+/// What kind of device a peer is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Android,
+    Windows,
+    Linux,
+    MacOs,
+    /// The command line or terminal UI.
+    Cli,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// How a device describes itself. Self-declared, so only good as a label.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerInfo {
+    pub name: String,
+    pub platform: Platform,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -38,6 +73,13 @@ pub struct Offer {
     pub dirs: Vec<String>,
     #[serde(default)]
     pub text: Option<String>,
+    /// The [`Features`] the sender implements, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<PeerInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<DirectCaps>,
 }
 
 impl Offer {
@@ -54,15 +96,78 @@ pub struct Resume {
     pub hash: String,
 }
 
+/// Optional parts of the protocol, a set of names on the wire.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Features(u8);
+
+impl Features {
+    /// [`Msg::Cancel`] and [`Msg::Ping`].
+    pub const CANCEL: Features = Features(1);
+    /// Moving a running transfer to another link.
+    pub const MIGRATE: Features = Features(1 << 1);
+    /// Setting up a direct Wi-Fi link.
+    pub const DIRECT: Features = Features(1 << 2);
+    /// Everything this build implements.
+    pub const SUPPORTED: Features = Features::CANCEL;
+
+    const NAMES: [(Features, &'static str); 3] = [
+        (Features::CANCEL, "cancel"),
+        (Features::MIGRATE, "migrate"),
+        (Features::DIRECT, "direct"),
+    ];
+
+    /// Names this build doesn't know are ignored.
+    pub fn from_names(names: &[String]) -> Features {
+        Features::NAMES
+            .iter()
+            .filter(|(_, n)| names.iter().any(|m| m == n))
+            .fold(Features::default(), |acc, (f, _)| Features(acc.0 | f.0))
+    }
+
+    pub fn names(self) -> Vec<String> {
+        Features::NAMES
+            .iter()
+            .filter(|(f, _)| self.contains(*f))
+            .map(|(_, n)| n.to_string())
+            .collect()
+    }
+
+    pub fn contains(self, other: Features) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitAnd for Features {
+    type Output = Features;
+
+    fn bitand(self, rhs: Features) -> Features {
+        Features(self.0 & rhs.0)
+    }
+}
+
+impl fmt::Debug for Features {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.names()).finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Msg {
     Offer(Offer),
     Accept {
         resume: Vec<Option<Resume>>,
+        /// The offered features the receiver will use.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct: Option<DirectCaps>,
     },
     Decline {
         reason: String,
+        /// Declined because the receiver is in another transfer, not by a person.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        busy: bool,
     },
     FileStart {
         index: u32,
@@ -78,6 +183,85 @@ pub enum Msg {
     Error {
         message: String,
     },
+
+    // Comparing check numbers between devices, before the offer. Hex strings.
+    SasCommit {
+        c: String,
+    },
+    SasNonce {
+        n: String,
+    },
+    SasReveal {
+        n: String,
+    },
+
+    // Feature "cancel".
+    /// The sender gives up while the receiver decides, or either side gives
+    /// up while a link is being set up.
+    Cancel {
+        reason: String,
+    },
+    /// Keeps a link known to be alive; ignored wherever it may be sent.
+    Ping,
+
+    // Feature "direct".
+    /// The sender's user asked to speed the transfer up.
+    DirectAsk,
+    /// The receiver's choice of who hosts a direct link and how.
+    DirectPlan(DirectPlan),
+    /// From the host: its network is up and this is how to join it.
+    DirectHostUp {
+        #[serde(rename = "gen")]
+        generation: u32,
+        creds: LinkCredentials,
+    },
+    /// From the joiner: it is on the network, listening on `port`.
+    DirectJoined {
+        #[serde(rename = "gen")]
+        generation: u32,
+        addrs: Vec<IpAddr>,
+        port: u16,
+    },
+    DirectFailed {
+        #[serde(rename = "gen")]
+        generation: u32,
+        stage: Stage,
+        reason: String,
+    },
+    /// From the receiver, as the first frame on the new link it picked.
+    LinkChosen {
+        #[serde(rename = "gen")]
+        generation: u32,
+    },
+
+    // Feature "migrate".
+    /// From the sender, as the last data-path frame on the current link.
+    /// Link 0 is the one the transfer started on.
+    Migrate {
+        to: u32,
+    },
+    /// From the sender, as the first data-path frame on the link now active.
+    Continue {
+        index: u32,
+        offset: u64,
+    },
+    /// From the sender, on the standby link: the active link broke.
+    LinkLost {
+        #[serde(rename = "gen")]
+        generation: u32,
+    },
+    /// From the receiver, on the standby link: carry on from here on it.
+    ResumeAt {
+        #[serde(rename = "gen")]
+        generation: u32,
+        index: u32,
+        offset: u64,
+    },
+    Pause,
+    Paused {
+        index: u32,
+        offset: u64,
+    },
 }
 
 impl Msg {
@@ -85,8 +269,8 @@ impl Msg {
         serde_json::from_slice(bytes).map_err(|e| Error::protocol(format!("bad message: {e}")))
     }
 
-    pub(crate) fn unexpected(&self) -> Error {
-        let name = match self {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
             Msg::Offer(_) => "offer",
             Msg::Accept { .. } => "accept",
             Msg::Decline { .. } => "decline",
@@ -95,7 +279,218 @@ impl Msg {
             Msg::Done => "done",
             Msg::Finished => "finished",
             Msg::Error { .. } => "error",
+            Msg::SasCommit { .. } => "sas_commit",
+            Msg::SasNonce { .. } => "sas_nonce",
+            Msg::SasReveal { .. } => "sas_reveal",
+            Msg::Cancel { .. } => "cancel",
+            Msg::Ping => "ping",
+            Msg::DirectAsk => "direct_ask",
+            Msg::DirectPlan(_) => "direct_plan",
+            Msg::DirectHostUp { .. } => "direct_host_up",
+            Msg::DirectJoined { .. } => "direct_joined",
+            Msg::DirectFailed { .. } => "direct_failed",
+            Msg::LinkChosen { .. } => "link_chosen",
+            Msg::Migrate { .. } => "migrate",
+            Msg::Continue { .. } => "continue",
+            Msg::LinkLost { .. } => "link_lost",
+            Msg::ResumeAt { .. } => "resume_at",
+            Msg::Pause => "pause",
+            Msg::Paused { .. } => "paused",
+        }
+    }
+
+    pub(crate) fn unexpected(&self) -> Error {
+        Error::protocol(format!("unexpected message: {}", self.name()))
+    }
+
+    /// The feature both sides must have agreed on before this may be sent.
+    /// The check-number messages need none: they only run between devices
+    /// that found each other with the v2 device protocol.
+    pub(crate) fn feature(&self) -> Option<Features> {
+        match self {
+            Msg::Offer(_)
+            | Msg::Accept { .. }
+            | Msg::Decline { .. }
+            | Msg::FileStart { .. }
+            | Msg::FileEnd { .. }
+            | Msg::Done
+            | Msg::Finished
+            | Msg::Error { .. }
+            | Msg::SasCommit { .. }
+            | Msg::SasNonce { .. }
+            | Msg::SasReveal { .. } => None,
+            Msg::Cancel { .. } | Msg::Ping => Some(Features::CANCEL),
+            Msg::DirectAsk
+            | Msg::DirectPlan(_)
+            | Msg::DirectHostUp { .. }
+            | Msg::DirectJoined { .. }
+            | Msg::DirectFailed { .. }
+            | Msg::LinkChosen { .. } => Some(Features::DIRECT),
+            Msg::Migrate { .. }
+            | Msg::Continue { .. }
+            | Msg::LinkLost { .. }
+            | Msg::ResumeAt { .. }
+            | Msg::Pause
+            | Msg::Paused { .. } => Some(Features::MIGRATE),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::direct::{Band, HostKind, JoinKind, Secret, Side};
+
+    #[test]
+    fn v1_messages_still_decode() {
+        let offer = Msg::decode(
+            br#"{"type":"offer","version":1,"files":[{"path":"a.txt","size":3}],"dirs":[],"text":null}"#,
+        )
+        .unwrap();
+        let Msg::Offer(o) = offer else {
+            panic!("{offer:?}")
         };
-        Error::protocol(format!("unexpected message: {name}"))
+        assert_eq!(o.files.len(), 1);
+        assert!(o.features.is_empty() && o.from.is_none() && o.direct.is_none());
+
+        let accept =
+            Msg::decode(br#"{"type":"accept","resume":[null,{"offset":5,"hash":"ab"}]}"#).unwrap();
+        let Msg::Accept {
+            resume,
+            features,
+            direct,
+        } = accept
+        else {
+            panic!("{accept:?}")
+        };
+        assert_eq!(resume.len(), 2);
+        assert!(features.is_empty() && direct.is_none());
+
+        let decline = Msg::decode(br#"{"type":"decline","reason":"no"}"#).unwrap();
+        assert!(matches!(decline, Msg::Decline { reason, busy: false } if reason == "no"));
+    }
+
+    #[test]
+    fn new_fields_stay_off_the_wire_when_unused() {
+        let accept = Msg::Accept {
+            resume: vec![None],
+            features: vec![],
+            direct: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&accept).unwrap(),
+            r#"{"type":"accept","resume":[null]}"#
+        );
+        let decline = Msg::Decline {
+            reason: String::new(),
+            busy: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&decline).unwrap(),
+            r#"{"type":"decline","reason":""}"#
+        );
+        let json = serde_json::to_string(&Msg::Offer(Offer::default())).unwrap();
+        assert!(
+            !json.contains("features") && !json.contains("direct"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn every_message_round_trips() {
+        let creds = LinkCredentials {
+            ssid: "DIRECT-ab12345678".into(),
+            passphrase: Secret::new("hunter2hunter2hunter2xyz".into()),
+            band: Band::FiveGhz,
+            freq_mhz: Some(5180),
+            addrs: vec!["192.168.49.1".parse().unwrap()],
+            port: 40_000,
+        };
+        let msgs = [
+            Msg::Offer(Offer {
+                features: Features::SUPPORTED.names(),
+                from: Some(PeerInfo {
+                    name: "Viswe's PC".into(),
+                    platform: Platform::Windows,
+                }),
+                direct: Some(DirectCaps::default()),
+                ..Offer::default()
+            }),
+            Msg::SasCommit { c: "00".into() },
+            Msg::Cancel {
+                reason: "gave up".into(),
+            },
+            Msg::Ping,
+            Msg::DirectAsk,
+            Msg::DirectPlan(DirectPlan {
+                generation: 1,
+                host: Side::Receiver,
+                host_kind: HostKind::LegacyAp,
+                join_kind: JoinKind::P2pJoin,
+                band: Band::Auto,
+                freq_mhz: None,
+            }),
+            Msg::DirectHostUp {
+                generation: 1,
+                creds,
+            },
+            Msg::DirectFailed {
+                generation: 1,
+                stage: Stage::Join,
+                reason: "timed out".into(),
+            },
+            Msg::Migrate { to: 1 },
+            Msg::ResumeAt {
+                generation: 1,
+                index: 0,
+                offset: 1 << 24,
+            },
+            Msg::Paused {
+                index: 2,
+                offset: 9,
+            },
+        ];
+        for m in msgs {
+            let json = serde_json::to_vec(&m).unwrap();
+            let back = Msg::decode(&json).unwrap();
+            assert_eq!(back.name(), m.name());
+            assert_eq!(serde_json::to_vec(&back).unwrap(), json);
+        }
+        let chosen = serde_json::to_string(&Msg::LinkChosen { generation: 3 }).unwrap();
+        assert_eq!(chosen, r#"{"type":"link_chosen","gen":3}"#);
+    }
+
+    #[test]
+    fn unknown_values_from_newer_peers_decode() {
+        let offer = br#"{"type":"offer","files":[],"features":["cancel","teleport"],
+            "from":{"name":"x","platform":"toaster"},
+            "direct":{"v":9,"host":["wfd_group","laser"],"join":["p2p_join"],"perm":"maybe"}}"#;
+        let Msg::Offer(o) = Msg::decode(offer).unwrap() else {
+            panic!()
+        };
+        assert_eq!(Features::from_names(&o.features), Features::CANCEL);
+        assert_eq!(o.from.unwrap().platform, Platform::Unknown);
+        let caps = o.direct.unwrap();
+        assert_eq!(caps.host, [HostKind::WfdGroup, HostKind::Unknown]);
+        assert_eq!(caps.join, [JoinKind::P2pJoin]);
+    }
+
+    #[test]
+    fn features_by_name() {
+        let all = Features::from_names(&["direct".into(), "cancel".into(), "migrate".into()]);
+        assert!(all.contains(Features::CANCEL) && all.contains(Features::DIRECT));
+        assert_eq!(all.names(), ["cancel", "migrate", "direct"]);
+        assert_eq!((all & Features::SUPPORTED).names(), ["cancel"]);
+        assert_eq!(Features::from_names(&[]).names(), Vec::<String>::new());
+        assert!(Features::default().contains(Features::default()));
+        assert!(!Features::default().contains(Features::CANCEL));
+    }
+
+    #[test]
+    fn only_post_v1_messages_need_a_feature() {
+        assert_eq!(Msg::Done.feature(), None);
+        assert_eq!(Msg::Ping.feature(), Some(Features::CANCEL));
+        assert_eq!(Msg::Migrate { to: 0 }.feature(), Some(Features::MIGRATE));
+        assert_eq!(Msg::DirectAsk.feature(), Some(Features::DIRECT));
     }
 }

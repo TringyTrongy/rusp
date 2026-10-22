@@ -1,25 +1,31 @@
 //! The send and receive state machines.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
-use std::io;
+use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
+use tokio::net::TcpStream;
 
 use crate::code::Code;
-use crate::crypto::{Role, SecureChannel};
+use crate::crypto::{self, Role};
 use crate::error::{Error, Result};
-use crate::events::{Event, EventSink, Via};
-use crate::protocol::{FileMeta, KIND_DATA, KIND_MSG, Msg, Offer, PROTOCOL_VERSION, Resume};
+use crate::events::{Event, EventSink, PeerView, Via};
+use crate::protocol::{Features, FileMeta, Msg, Offer, PROTOCOL_VERSION, Resume};
+use crate::session::{FrameSink, FrameSource, Inbound, Link};
 use crate::transport::{self, Options};
 use crate::util::{part_path, sanitize_rel_path, unique_path};
 
 const CHUNK: usize = 128 << 10;
 const PROGRESS_EVERY: Duration = Duration::from_millis(80);
+/// How often, in file offset, the sender keeps a copy of its hasher.
+const CHECKPOINT_EVERY: u64 = 16 << 20;
+/// How many of those copies it keeps.
+const CHECKPOINTS: usize = 4;
 
 type Opener = Arc<dyn Fn() -> io::Result<std::fs::File> + Send + Sync>;
 
@@ -154,12 +160,16 @@ impl SendRequest {
                 .collect(),
             dirs: self.dirs.clone(),
             text: self.text.clone().filter(|t| !t.is_empty()),
+            features: Features::SUPPORTED.names(),
+            ..Offer::default()
         }
     }
 }
 
 struct Progress<'a> {
     events: &'a dyn EventSink,
+    /// Where each file starts in the running total, and its size.
+    files: Vec<(u64, u64)>,
     total: u64,
     done: u64,
     index: usize,
@@ -169,10 +179,22 @@ struct Progress<'a> {
 }
 
 impl<'a> Progress<'a> {
-    fn new(events: &'a dyn EventSink, files: usize, total: u64) -> Self {
-        events.emit(Event::Started { files, total });
+    fn new(events: &'a dyn EventSink, sizes: impl IntoIterator<Item = u64>) -> Self {
+        let mut total = 0;
+        let files: Vec<_> = sizes
+            .into_iter()
+            .map(|size| {
+                total += size;
+                (total - size, size)
+            })
+            .collect();
+        events.emit(Event::Started {
+            files: files.len(),
+            total,
+        });
         Self {
             events,
+            files,
             total,
             done: 0,
             index: 0,
@@ -182,17 +204,24 @@ impl<'a> Progress<'a> {
         }
     }
 
-    fn file_start(&mut self, index: usize, path: &str, size: u64, offset: u64) {
-        self.index = index;
-        self.file_size = size;
-        self.file_done = offset;
-        self.done += offset;
+    fn file_start(&mut self, index: usize, path: &str, offset: u64) {
         self.events.emit(Event::FileStarted {
             index,
             path: path.into(),
-            size,
+            size: self.files.get(index).map_or(0, |f| f.1),
             offset,
         });
+        self.reposition(index, offset);
+    }
+
+    /// Carry on with file `index` from `offset`. Whatever came before is
+    /// counted once, however often the transfer goes back over it.
+    fn reposition(&mut self, index: usize, offset: u64) {
+        let (start, size) = self.files.get(index).copied().unwrap_or_default();
+        self.index = index;
+        self.file_size = size;
+        self.file_done = offset;
+        self.done = start + offset;
         self.emit();
     }
 
@@ -224,6 +253,13 @@ impl<'a> Progress<'a> {
     }
 }
 
+/// Run the key exchange for `code` over a fresh connection.
+async fn open_link(stream: TcpStream, code: &Code, role: Role, via: Via) -> Result<Link> {
+    let (r, w) = stream.into_split();
+    let ch = crypto::handshake_pake(r, w, code.pake_params(), role).await?;
+    Ok(Link::new(ch, via))
+}
+
 // ---------------------------------------------------------------------------
 // Sending
 // ---------------------------------------------------------------------------
@@ -239,8 +275,9 @@ pub async fn send(
         return Err(Error::Input("nothing to send".into()));
     }
     let (stream, via) = transport::sender_connect(opts, code, events).await?;
-    events.emit(Event::Connected { via });
-    send_over(stream, code, req, events).await
+    events.emit(Event::Connected { via: via.clone() });
+    let link = open_link(stream, code, Role::Sender, via).await?;
+    send_session(link, req, events).await
 }
 
 /// Like [`send`], with a freshly generated six-digit code that `show_code`
@@ -263,8 +300,9 @@ pub async fn send_with_new_code(
         show_code(&code);
         match transport::sender_connect(opts, &code, events).await {
             Ok((stream, via)) => {
-                events.emit(Event::Connected { via });
-                return send_over(stream, &code, req, events).await;
+                events.emit(Event::Connected { via: via.clone() });
+                let link = open_link(stream, &code, Role::Sender, via).await?;
+                return send_session(link, req, events).await;
             }
             Err(Error::RoomBusy) if attempt < ATTEMPTS => continue,
             Err(e) => return Err(e),
@@ -272,18 +310,22 @@ pub async fn send_with_new_code(
     }
 }
 
-async fn send_over<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
-    code: &Code,
-    req: SendRequest,
-    events: &dyn EventSink,
-) -> Result<()> {
-    let mut ch = SecureChannel::handshake(stream, code, Role::Sender).await?;
-    ch.send_msg(&Msg::Offer(req.offer())).await?;
-    ch.flush().await?;
-    let resume = match ch.recv_msg().await? {
-        Msg::Accept { resume } => resume,
-        Msg::Decline { reason } => return Err(Error::Declined(reason)),
+/// Offer `req` over an authenticated link and send it once accepted.
+pub async fn send_session(link: Link, req: SendRequest, events: &dyn EventSink) -> Result<()> {
+    if req.is_empty() {
+        return Err(Error::Input("nothing to send".into()));
+    }
+    let (mut rx, mut tx) = link.into_session();
+    tx.send_msg(&Msg::Offer(req.offer())).await?;
+    tx.flush().await?;
+    let resume = match rx.next_msg().await? {
+        Msg::Accept {
+            resume, features, ..
+        } => {
+            tx.agree(Features::from_names(&features) & Features::SUPPORTED);
+            resume
+        }
+        Msg::Decline { reason, .. } => return Err(Error::Declined(reason)),
         Msg::Error { message } => return Err(Error::Remote(message)),
         other => return Err(other.unexpected()),
     };
@@ -291,22 +333,22 @@ async fn send_over<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(Error::protocol("accept does not match the offer"));
     }
 
-    let mut progress = Progress::new(events, req.files.len(), req.total_size());
+    let mut progress = Progress::new(events, req.files.iter().map(|f| f.size));
     for (index, (item, resume)) in req.files.iter().zip(resume).enumerate() {
-        if let Err(e) = send_file(&mut ch, index, item, resume, &mut progress).await {
+        if let Err(e) = send_file(&mut tx, index, item, resume, &mut progress).await {
             // Best effort: tell the receiver why we stopped.
-            let _ = ch
+            let _ = tx
                 .send_msg(&Msg::Error {
                     message: e.to_string(),
                 })
                 .await;
-            let _ = ch.flush().await;
+            let _ = tx.flush().await;
             return Err(e);
         }
     }
-    ch.send_msg(&Msg::Done).await?;
-    ch.flush().await?;
-    match ch.recv_msg().await? {
+    tx.send_msg(&Msg::Done).await?;
+    tx.flush().await?;
+    match rx.next_msg().await? {
         Msg::Finished => {}
         Msg::Error { message } => return Err(Error::Remote(message)),
         other => return Err(other.unexpected()),
@@ -315,48 +357,42 @@ async fn send_over<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn send_file<S: AsyncRead + AsyncWrite + Unpin>(
-    ch: &mut SecureChannel<S>,
+async fn send_file(
+    tx: &mut FrameSink,
     index: usize,
     item: &SendItem,
     resume: Option<Resume>,
     progress: &mut Progress<'_>,
 ) -> Result<()> {
     let cannot_read = |e: io::Error| Error::Input(format!("cannot read {}: {e}", item.path));
-    let mut file = item.source.open().await.map_err(cannot_read)?;
-    let mut buf = vec![0u8; CHUNK];
-    let mut hasher = blake3::Hasher::new();
-    let mut offset = 0;
+    let mut checkpoints = Checkpoints::default();
 
     // Resume only if the receiver's partial file matches our first bytes.
-    if let Some(r) = resume.filter(|r| r.offset > 0 && r.offset <= item.size) {
-        let mut left = r.offset;
-        while left > 0 {
-            let want = left.min(CHUNK as u64) as usize;
-            let n = file.read(&mut buf[..want]).await.map_err(cannot_read)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            left -= n as u64;
+    let resumed = match resume.filter(|r| r.offset > 0 && r.offset <= item.size) {
+        Some(r) => rewind(item, r.offset, &checkpoints)
+            .await
+            .map_err(cannot_read)?
+            .filter(|(_, hasher)| hasher.finalize().to_hex().as_str() == r.hash)
+            .map(|(file, hasher)| (file, hasher, r.offset)),
+        None => None,
+    };
+    let (mut file, mut hasher, mut offset) = match resumed {
+        Some(at) => at,
+        None => {
+            let file = item.source.open().await.map_err(cannot_read)?;
+            (file, blake3::Hasher::new(), 0)
         }
-        if left == 0 && hasher.finalize().to_hex().as_str() == r.hash {
-            offset = r.offset;
-        } else {
-            file = item.source.open().await.map_err(cannot_read)?;
-            hasher = blake3::Hasher::new();
-        }
-    }
+    };
 
-    ch.send_msg(&Msg::FileStart {
+    tx.send_msg(&Msg::FileStart {
         index: index as u32,
         offset,
     })
     .await?;
-    progress.file_start(index, &item.path, item.size, offset);
-    let mut remaining = item.size - offset;
-    while remaining > 0 {
-        let want = remaining.min(CHUNK as u64) as usize;
+    progress.file_start(index, &item.path, offset);
+    let mut buf = vec![0u8; CHUNK];
+    while offset < item.size {
+        let want = (item.size - offset).min(CHUNK as u64) as usize;
         let n = file.read(&mut buf[..want]).await.map_err(cannot_read)?;
         if n == 0 {
             return Err(Error::Input(format!(
@@ -365,17 +401,82 @@ async fn send_file<S: AsyncRead + AsyncWrite + Unpin>(
             )));
         }
         hasher.update(&buf[..n]);
-        ch.send_frame(KIND_DATA, &buf[..n]).await?;
-        remaining -= n as u64;
+        tx.send_data(&buf[..n]).await?;
+        let before = offset;
+        offset += n as u64;
+        if offset / CHECKPOINT_EVERY != before / CHECKPOINT_EVERY {
+            checkpoints.record(offset, &hasher);
+        }
         progress.advance(n as u64);
     }
-    ch.send_msg(&Msg::FileEnd {
+    tx.send_msg(&Msg::FileEnd {
         index: index as u32,
         hash: hasher.finalize().to_hex().to_string(),
     })
     .await?;
     progress.file_done(index, &item.path);
     Ok(())
+}
+
+/// Hasher states at recent offsets of the file being sent, so going back to
+/// an earlier offset re-reads at most [`CHECKPOINT_EVERY`] bytes.
+#[derive(Default)]
+struct Checkpoints(VecDeque<(u64, blake3::Hasher)>);
+
+impl Checkpoints {
+    fn record(&mut self, offset: u64, hasher: &blake3::Hasher) {
+        if self.0.len() == CHECKPOINTS {
+            self.0.pop_front();
+        }
+        self.0.push_back((offset, hasher.clone()));
+    }
+
+    /// The latest checkpoint at or before `offset`, else the start of the file.
+    fn before(&self, offset: u64) -> (u64, blake3::Hasher) {
+        self.0
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= offset)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// Open `item` positioned at `offset`, with the hash of everything before
+/// it. `None` if the file is now shorter than `offset`.
+async fn rewind(
+    item: &SendItem,
+    offset: u64,
+    checkpoints: &Checkpoints,
+) -> io::Result<Option<(File, blake3::Hasher)>> {
+    let (mut at, mut hasher) = checkpoints.before(offset);
+    let mut file = item.source.open().await?;
+    let mut buf = vec![0u8; CHUNK];
+    if at > 0 && file.seek(SeekFrom::Start(at)).await.is_err() {
+        // Not every source can seek (some Android providers hand out pipes),
+        // so read up to the checkpoint instead.
+        file = item.source.open().await?;
+        let mut left = at;
+        while left > 0 {
+            let n = file
+                .read(&mut buf[..left.min(CHUNK as u64) as usize])
+                .await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            left -= n as u64;
+        }
+    }
+    while at < offset {
+        let want = (offset - at).min(CHUNK as u64) as usize;
+        let n = file.read(&mut buf[..want]).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+        at += n as u64;
+    }
+    Ok(Some((file, hasher)))
 }
 
 // ---------------------------------------------------------------------------
@@ -405,6 +506,34 @@ struct Target {
     done: bool,
 }
 
+/// A transfer the receiver is asked about.
+#[derive(Debug, Clone)]
+pub struct Incoming {
+    pub offer: Offer,
+    /// The sending device, when the link authenticated a device rather than
+    /// a code.
+    pub peer: Option<PeerView>,
+}
+
+/// The receiver's answer. A plain `bool` converts to accepting or declining.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Decision {
+    pub accept: bool,
+    /// Remember the sending device once the transfer finishes.
+    pub remember: bool,
+    /// Decline, and don't let the sending device ask again.
+    pub block: bool,
+}
+
+impl From<bool> for Decision {
+    fn from(accept: bool) -> Self {
+        Decision {
+            accept,
+            ..Decision::default()
+        }
+    }
+}
+
 /// Find the sender for `code`, show the offer to `decide`, and save the files.
 pub async fn receive<F, Fut>(
     opts: &Options,
@@ -414,29 +543,33 @@ pub async fn receive<F, Fut>(
     decide: F,
 ) -> Result<ReceiveSummary>
 where
-    F: FnOnce(Offer) -> Fut,
-    Fut: Future<Output = bool>,
+    F: FnOnce(Incoming) -> Fut,
+    Fut: Future,
+    Fut::Output: Into<Decision>,
 {
     let (stream, via) = transport::receiver_connect(opts, code, events).await?;
     events.emit(Event::Connected { via: via.clone() });
-    receive_over(stream, via, code, ropts, events, decide).await
+    let link = open_link(stream, code, Role::Receiver, via).await?;
+    receive_session(link, ropts, events, decide).await
 }
 
-async fn receive_over<S, F, Fut>(
-    stream: S,
-    via: Via,
-    code: &Code,
+/// Read the offer from an authenticated link, ask `decide` about it, and save
+/// the files. If the sender cancels or goes away before `decide` answers, the
+/// question is dropped and [`Event::Cancelled`] emitted.
+pub async fn receive_session<F, Fut>(
+    link: Link,
     ropts: &ReceiveOptions,
     events: &dyn EventSink,
     decide: F,
 ) -> Result<ReceiveSummary>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
-    F: FnOnce(Offer) -> Fut,
-    Fut: Future<Output = bool>,
+    F: FnOnce(Incoming) -> Fut,
+    Fut: Future,
+    Fut::Output: Into<Decision>,
 {
-    let mut ch = SecureChannel::handshake(stream, code, Role::Receiver).await?;
-    let offer = match ch.recv_msg().await? {
+    let via = link.via().clone();
+    let (mut rx, mut tx) = link.into_session();
+    let offer = match rx.next_msg().await? {
         Msg::Offer(o) => o,
         other => return Err(other.unexpected()),
     };
@@ -445,41 +578,55 @@ where
     let rel = match plan_paths(&offer) {
         Ok(r) => r,
         Err(e) => {
-            let _ = ch
+            let _ = tx
                 .send_msg(&Msg::Decline {
                     reason: e.to_string(),
+                    busy: false,
                 })
                 .await;
-            let _ = ch.flush().await;
+            let _ = tx.flush().await;
             return Err(e);
         }
     };
 
-    if !decide(offer.clone()).await {
-        ch.send_msg(&Msg::Decline {
+    let incoming = Incoming {
+        offer: offer.clone(),
+        peer: None,
+    };
+    let decision = decide_unless_cancelled(&mut rx, decide(incoming), events).await?;
+    if !decision.accept || decision.block {
+        tx.send_msg(&Msg::Decline {
             reason: String::new(),
+            busy: false,
         })
         .await?;
-        ch.flush().await?;
+        tx.flush().await?;
         return Err(Error::Declined("you declined it".into()));
     }
 
+    let agreed = Features::from_names(&offer.features) & Features::SUPPORTED;
     let (mut targets, resume) = prepare_targets(&offer, &rel.0, ropts).await?;
-    ch.send_msg(&Msg::Accept { resume }).await?;
-    ch.flush().await?;
+    tx.send_msg(&Msg::Accept {
+        resume,
+        features: agreed.names(),
+        direct: None,
+    })
+    .await?;
+    tx.flush().await?;
+    tx.agree(agreed);
     for d in &rel.1 {
         tokio::fs::create_dir_all(ropts.out_dir.join(d)).await?;
     }
 
-    let mut progress = Progress::new(events, offer.files.len(), offer.total_size());
+    let mut progress = Progress::new(events, offer.files.iter().map(|f| f.size));
     loop {
-        match ch.recv_msg().await? {
+        match rx.next_msg().await? {
             Msg::FileStart { index, offset } => {
                 let i = index as usize;
                 let (Some(meta), Some(target)) = (offer.files.get(i), targets.get_mut(i)) else {
                     return Err(Error::protocol("file index out of range"));
                 };
-                receive_file(&mut ch, i, meta, target, offset, &mut progress).await?;
+                receive_file(&mut rx, i, meta, target, offset, &mut progress).await?;
             }
             Msg::Done => break,
             Msg::Error { message } => return Err(Error::Remote(message)),
@@ -489,8 +636,8 @@ where
     if targets.iter().any(|t| !t.done) {
         return Err(Error::protocol("sender finished before sending every file"));
     }
-    ch.send_msg(&Msg::Finished).await?;
-    ch.flush().await?;
+    tx.send_msg(&Msg::Finished).await?;
+    tx.flush().await?;
     events.emit(Event::Finished);
     Ok(ReceiveSummary {
         via,
@@ -498,6 +645,45 @@ where
         files: targets.into_iter().map(|t| t.dest).collect(),
         text: offer.text,
     })
+}
+
+/// Wait for the receiver's decision while still listening to the sender, so
+/// a sender that cancels or disappears withdraws the question.
+async fn decide_unless_cancelled<Fut>(
+    rx: &mut FrameSource,
+    decision: Fut,
+    events: &dyn EventSink,
+) -> Result<Decision>
+where
+    Fut: Future,
+    Fut::Output: Into<Decision>,
+{
+    tokio::pin!(decision);
+    let err = tokio::select! {
+        biased;
+        d = &mut decision => return Ok(d.into()),
+        r = rx.next_msg() => match r {
+            Ok(Msg::Cancel { reason }) => Error::Cancelled(reason),
+            Ok(Msg::Error { message }) => Error::Remote(message),
+            Ok(other) => other.unexpected(),
+            Err(Error::Io(e)) if peer_gone(&e) => Error::Cancelled(String::new()),
+            Err(e) => e,
+        },
+    };
+    events.emit(Event::Cancelled);
+    Err(err)
+}
+
+/// Whether the peer closed the connection, cleanly or not. A process that
+/// exits on Windows resets its sockets instead of closing them.
+fn peer_gone(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
 /// Sanitised relative paths for the files and empty directories of an offer.
@@ -570,8 +756,8 @@ async fn hash_file(path: &Path) -> io::Result<blake3::Hasher> {
     .map_err(io::Error::other)?
 }
 
-async fn receive_file<S: AsyncRead + AsyncWrite + Unpin>(
-    ch: &mut SecureChannel<S>,
+async fn receive_file(
+    rx: &mut FrameSource,
     index: usize,
     meta: &FileMeta,
     t: &mut Target,
@@ -593,46 +779,147 @@ async fn receive_file<S: AsyncRead + AsyncWrite + Unpin>(
         (File::create(&t.part).await?, blake3::Hasher::new())
     };
     let mut out = BufWriter::with_capacity(1 << 20, file);
-    progress.file_start(index, &meta.path, meta.size, offset);
+    progress.file_start(index, &meta.path, offset);
 
+    let hash = match write_data(rx, index, meta, &mut out, &mut hasher, offset, progress).await {
+        Ok(hash) => hash,
+        Err(e) => {
+            // Keep everything that arrived, so sending again resumes after it.
+            let _ = out.flush().await;
+            return Err(e);
+        }
+    };
+    out.flush().await?;
+    let file = out.into_inner();
+    file.sync_all().await?;
+    drop(file);
+    if hasher.finalize().to_hex().as_str() != hash {
+        let _ = tokio::fs::remove_file(&t.part).await;
+        return Err(Error::HashMismatch(meta.path.clone()));
+    }
+    tokio::fs::rename(&t.part, &t.dest).await?;
+    t.done = true;
+    progress.file_done(index, &meta.path);
+    Ok(())
+}
+
+/// Write file `index`'s data from `offset` on, up to its `FileEnd`, and
+/// return the hash the sender announced there.
+async fn write_data(
+    rx: &mut FrameSource,
+    index: usize,
+    meta: &FileMeta,
+    out: &mut BufWriter<File>,
+    hasher: &mut blake3::Hasher,
+    offset: u64,
+    progress: &mut Progress<'_>,
+) -> Result<String> {
     let mut got = offset;
     loop {
-        let (kind, payload) = ch.recv_frame().await?;
-        match kind {
-            KIND_DATA => {
-                got += payload.len() as u64;
+        match rx.next().await? {
+            Inbound::Data(frame) => {
+                let data = frame.payload();
+                got += data.len() as u64;
                 if got > meta.size {
                     return Err(Error::protocol(format!(
                         "{} is larger than announced",
                         meta.path
                     )));
                 }
-                hasher.update(payload);
-                out.write_all(payload).await?;
-                progress.advance(payload.len() as u64);
+                hasher.update(data);
+                out.write_all(data).await?;
+                progress.advance(data.len() as u64);
             }
-            KIND_MSG => match Msg::decode(payload)? {
-                Msg::FileEnd { index: i, hash } if i as usize == index => {
-                    if got != meta.size {
-                        return Err(Error::protocol(format!("{} ended early", meta.path)));
-                    }
-                    out.flush().await?;
-                    let file = out.into_inner();
-                    file.sync_all().await?;
-                    drop(file);
-                    if hasher.finalize().to_hex().as_str() != hash {
-                        let _ = tokio::fs::remove_file(&t.part).await;
-                        return Err(Error::HashMismatch(meta.path.clone()));
-                    }
-                    tokio::fs::rename(&t.part, &t.dest).await?;
-                    t.done = true;
-                    progress.file_done(index, &meta.path);
-                    return Ok(());
+            Inbound::Msg(Msg::FileEnd { index: i, hash }) if i as usize == index => {
+                if got != meta.size {
+                    return Err(Error::protocol(format!("{} ended early", meta.path)));
                 }
-                Msg::Error { message } => return Err(Error::Remote(message)),
-                other => return Err(other.unexpected()),
-            },
-            _ => return Err(Error::protocol("unknown frame kind")),
+                return Ok(hash);
+            }
+            Inbound::Msg(Msg::Error { message }) => return Err(Error::Remote(message)),
+            Inbound::Msg(other) => return Err(other.unexpected()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[test]
+    fn reposition_never_double_counts() {
+        let progress_events = Mutex::new(Vec::new());
+        let sink = |e: Event| {
+            if let Event::Progress { done, .. } = e {
+                progress_events.lock().unwrap().push(done);
+            }
+        };
+        let mut p = Progress::new(&sink, [100, 50]);
+        assert_eq!(p.total, 150);
+
+        p.file_start(0, "a", 0);
+        p.advance(60);
+        assert_eq!(p.done, 60);
+        p.reposition(0, 20);
+        assert_eq!((p.done, p.file_done), (20, 20));
+        p.advance(80);
+        p.file_done(0, "a");
+        assert_eq!(p.done, 100);
+
+        p.file_start(1, "b", 10);
+        assert_eq!((p.done, p.file_done, p.file_size), (110, 10, 50));
+        p.advance(20);
+        // Back into the previous file.
+        p.reposition(0, 90);
+        assert_eq!(
+            (p.index, p.done, p.file_done, p.file_size),
+            (0, 90, 90, 100)
+        );
+        p.advance(10);
+        p.file_done(0, "a");
+        p.file_start(1, "b", 0);
+        p.advance(50);
+        p.file_done(1, "b");
+        assert_eq!(p.done, p.total);
+
+        let seen = progress_events.into_inner().unwrap();
+        assert!(seen.iter().all(|&d| d <= 150), "{seen:?}");
+        assert_eq!(seen.last(), Some(&150));
+    }
+
+    #[tokio::test]
+    async fn rewinds_from_the_nearest_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        let data: Vec<u8> = (0..700_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let item = SendItem {
+            path: "f.bin".into(),
+            size: data.len() as u64,
+            source: Source::Path(path.clone()),
+        };
+        let hash_of = |n: usize| blake3::hash(&data[..n]);
+
+        let mut cps = Checkpoints::default();
+        for at in [100_000, 200_000, 300_000, 400_000, 500_000] {
+            let mut h = blake3::Hasher::new();
+            h.update(&data[..at]);
+            cps.record(at as u64, &h);
+        }
+        // Only the last four are kept.
+        assert_eq!(cps.before(150_000).0, 0);
+        assert_eq!(cps.before(250_000).0, 200_000);
+        assert_eq!(cps.before(500_000).0, 500_000);
+
+        for at in [0, 1, 150_000, 333_333, 500_000, 700_000] {
+            let (mut file, hasher) = rewind(&item, at as u64, &cps).await.unwrap().unwrap();
+            assert_eq!(hasher.finalize(), hash_of(at), "at {at}");
+            let mut rest = Vec::new();
+            file.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, data[at..], "at {at}");
+        }
+        assert!(rewind(&item, 700_001, &cps).await.unwrap().is_none());
     }
 }

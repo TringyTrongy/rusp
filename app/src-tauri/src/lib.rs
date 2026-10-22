@@ -10,7 +10,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rusp_core::{
-    Code, Event, Offer, ReceiveOptions, ReceiveSummary, SendRequest, Settings, Source, Via,
+    Code, Event, Incoming, Offer, ReceiveOptions, ReceiveSummary, SendRequest, Settings, Source,
+    Via,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -276,7 +277,14 @@ fn apply_event(inner: &mut Inner, ev: Event) {
             st.via = Some(match via {
                 Via::Lan(addr) => format!("Direct over the local network · {addr}"),
                 Via::Relay(relay) => format!("Through relay {relay}"),
+                Via::Direct(link) => format!("Direct Wi-Fi link · {link}"),
             });
+        }
+        Event::Cancelled => {
+            inner.decision = None;
+            st.phase = Phase::Waiting;
+            st.offer = None;
+            st.message = "The sender cancelled".into();
         }
         Event::Started { files, total } => {
             st.phase = Phase::Transferring;
@@ -306,6 +314,7 @@ fn apply_event(inner: &mut Inner, ev: Event) {
         }
         Event::FileDone { .. } => st.files_done += 1,
         Event::Finished => {}
+        Event::Code { .. } | Event::Peer(_) | Event::Direct { .. } | Event::LinkChanged { .. } => {}
     }
 }
 
@@ -776,12 +785,12 @@ fn start_receive(app: AppHandle, state: State<AppState>, code: String) -> Result
         let sink_app = app2.clone();
         let sink = move |e: Event| update(&sink_app, generation, |inner| apply_event(inner, e));
         let offer_app = app2.clone();
-        let decide = move |offer: Offer| async move {
+        let decide = move |incoming: Incoming| async move {
             let (tx, rx) = oneshot::channel();
             update(&offer_app, generation, |inner| {
                 inner.decision = Some(tx);
                 inner.status.phase = Phase::Offer;
-                inner.status.offer = Some(OfferView::from(&offer));
+                inner.status.offer = Some(OfferView::from(&incoming.offer));
                 inner.status.message = "Incoming transfer".into();
             });
             rx.await.unwrap_or(false)
@@ -1007,5 +1016,24 @@ mod tests {
             text: None,
         });
         assert_eq!(notice(&st).text, "2 files, 2.0 KiB — open Rusp to accept");
+    }
+
+    #[test]
+    fn cancelled_offer_clears_the_prompt() {
+        let mut inner = Inner {
+            decision: Some(oneshot::channel().0),
+            ..Default::default()
+        };
+        inner.status.phase = Phase::Offer;
+        inner.status.offer = Some(OfferView {
+            count: 0,
+            total: 0,
+            files: vec![],
+            more: 0,
+            text: Some("hi".into()),
+        });
+        apply_event(&mut inner, Event::Cancelled);
+        assert!(inner.decision.is_none());
+        assert!(inner.status.phase != Phase::Offer && inner.status.offer.is_none());
     }
 }

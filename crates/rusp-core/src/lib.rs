@@ -3,18 +3,23 @@
 //! The pieces:
 //! - [`code`]: human-friendly code phrases (`1234-word-word-word`) and the room id derived from them.
 //! - [`crypto`]: SPAKE2 key exchange and the ChaCha20-Poly1305 framed channel built on it.
+//! - [`session`]: links (authenticated channels read by their own task) and the
+//!   two directions of a transfer over them.
 //! - [`relay`]: the relay server and its client handshake. The relay only pipes ciphertext.
 //! - [`lan`]: direct connections on the local network, found with a UDP broadcast.
 //! - [`transfer`]: the send/receive state machines that frontends (CLI, TUI, app) drive.
+//! - [`direct`]: the messages that set up a direct Wi-Fi link between the devices.
 
 pub mod code;
 pub mod config;
 pub mod crypto;
+pub mod direct;
 pub mod error;
 pub mod events;
 pub mod lan;
 pub mod protocol;
 pub mod relay;
+pub mod session;
 pub mod transfer;
 pub mod transport;
 mod util;
@@ -22,11 +27,12 @@ mod util;
 pub use code::Code;
 pub use config::{Overrides, Settings};
 pub use error::{Error, Result};
-pub use events::{Event, EventSink, Via};
+pub use events::{Event, EventSink, PeerView, Via};
 pub use protocol::{FileMeta, Offer};
+pub use session::Link;
 pub use transfer::{
-    ReceiveOptions, ReceiveSummary, SendItem, SendRequest, Source, receive, send,
-    send_with_new_code,
+    Decision, Incoming, ReceiveOptions, ReceiveSummary, SendItem, SendRequest, Source, receive,
+    receive_session, send, send_session, send_with_new_code,
 };
 pub use transport::Options;
 pub use util::{format_bytes, sanitize_rel_path};

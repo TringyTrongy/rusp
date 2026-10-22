@@ -32,6 +32,9 @@ pub enum Error {
     #[error("the transfer was declined{}", if .0.is_empty() { String::new() } else { format!(": {}", .0) })]
     Declined(String),
 
+    #[error("the other side cancelled the transfer{}", if .0.is_empty() { String::new() } else { format!(": {}", .0) })]
+    Cancelled(String),
+
     #[error("the other side reported an error: {0}")]
     Remote(String),
 

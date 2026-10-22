@@ -16,7 +16,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use rusp_core::{
-    Code, Event, Offer, Overrides, ReceiveOptions, ReceiveSummary, SendRequest, Settings,
+    Code, Event, Incoming, Offer, Overrides, ReceiveOptions, ReceiveSummary, SendRequest, Settings,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -213,6 +213,13 @@ impl Transfer {
                 self.status = format!("Connected via {via}");
                 self.log.push((false, format!("Connected via {via}")));
             }
+            Event::Cancelled => {
+                self.offer = None;
+                self.decision = None;
+                self.status = "The sender cancelled".into();
+                self.log
+                    .push((true, "The sender cancelled before you answered".into()));
+            }
             Event::Started { files, total } => {
                 self.files = files;
                 self.total = total;
@@ -253,6 +260,10 @@ impl Transfer {
             }
             Event::FileDone { .. } => self.files_done += 1,
             Event::Finished => {}
+            Event::Code { .. }
+            | Event::Peer(_)
+            | Event::Direct { .. }
+            | Event::LinkChanged { .. } => {}
         }
     }
 }
@@ -623,9 +634,9 @@ impl App {
                 let _ = sink_tx.send(Msg::Core(e));
             };
             let offer_tx = tx.clone();
-            let decide = move |offer: Offer| async move {
+            let decide = move |incoming: Incoming| async move {
                 let (otx, orx) = oneshot::channel();
-                let _ = offer_tx.send(Msg::Offer(offer, otx));
+                let _ = offer_tx.send(Msg::Offer(incoming.offer, otx));
                 orx.await.unwrap_or(false)
             };
             let ropts = ReceiveOptions {
@@ -747,6 +758,7 @@ mod snapshots {
             ],
             dirs: vec![],
             text: Some("Here are the files from yesterday".into()),
+            ..Offer::default()
         });
         t.decision = Some(oneshot::channel().0);
         a.screen = Screen::Transfer(Box::new(t));
@@ -756,5 +768,15 @@ mod snapshots {
         for s in [home, browse, code, settings, sending, offer] {
             println!("{s}");
         }
+    }
+
+    #[test]
+    fn cancelled_offer_clears_the_prompt() {
+        let mut t = Transfer::new(false, "482-913".into(), PathBuf::new());
+        t.offer = Some(Offer::default());
+        t.decision = Some(oneshot::channel().0);
+        t.on_event(Event::Cancelled);
+        assert!(t.offer.is_none() && t.decision.is_none());
+        assert_eq!(t.status, "The sender cancelled");
     }
 }

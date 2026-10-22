@@ -16,6 +16,7 @@ use std::fmt;
 use rand::{Rng, rngs::OsRng, seq::SliceRandom};
 use sha2::{Digest, Sha256};
 
+use crate::crypto::PakeParams;
 use crate::error::{Error, Result};
 
 /// Digits in a numeric code.
@@ -108,8 +109,14 @@ impl Code {
             .into()
     }
 
-    pub(crate) fn password(&self) -> &[u8] {
-        self.0.as_bytes()
+    /// What the key exchange runs on. Word codes keep v0.1's parameters, so
+    /// either version can receive from the other.
+    pub(crate) fn pake_params(&self) -> PakeParams<'_> {
+        PakeParams {
+            password: self.0.as_bytes(),
+            identity: b"rusp/v1",
+            salt: b"rusp/v1",
+        }
     }
 }
 
@@ -156,7 +163,7 @@ mod tests {
         let c = Code::parse("492 913").unwrap();
         assert_eq!(a.room(), b.room());
         assert_ne!(a.room(), c.room());
-        assert_ne!(a.password(), b.password());
+        assert_ne!(a.pake_params().password, b.pake_params().password);
     }
 
     #[test]

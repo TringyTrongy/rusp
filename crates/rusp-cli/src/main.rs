@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rusp_core::relay::{Relay, RelayConfig};
 use rusp_core::{
-    Code, Event, EventSink, Offer, Overrides, ReceiveOptions, SendRequest, Settings, format_bytes,
+    Code, Event, EventSink, Incoming, Offer, Overrides, ReceiveOptions, SendRequest, Settings,
+    format_bytes,
 };
 
 /// Send files, folders and text between computers, end-to-end encrypted.
@@ -234,6 +235,9 @@ impl EventSink for CliEvents {
                 (None, _) => "Waiting for the receiver on the local network…".into(),
             }),
             Event::Searching => bar.set_message("Looking for the sender…"),
+            // Ends the line of the unanswered Accept? prompt; the error that
+            // follows says the sender cancelled.
+            Event::Cancelled => say(bar, String::new()),
             Event::Warning { message } => say(bar, format!("warning: {message}")),
             Event::Connected { via } => {
                 say(bar, format!("Connected via {via}"));
@@ -274,6 +278,10 @@ impl EventSink for CliEvents {
             Event::Progress { done, .. } => bar.set_position(done),
             Event::FileDone { .. } => {}
             Event::Finished => bar.finish_and_clear(),
+            Event::Code { .. }
+            | Event::Peer(_)
+            | Event::Direct { .. }
+            | Event::LinkChanged { .. } => {}
         }
     }
 }
@@ -398,25 +406,35 @@ async fn receive(
 
     let events = CliEvents::new();
     let bar = events.bar.clone();
-    let decide = move |offer: Offer| async move {
+    let decide = move |incoming: Incoming| async move {
+        let offer = incoming.offer;
         if yes {
             describe_offer(&offer);
             return true;
         }
-        let bar2 = bar.clone();
-        tokio::task::spawn_blocking(move || {
-            bar2.suspend(|| {
-                describe_offer(&offer);
-                matches!(
-                    prompt("Accept? [Y/n] ")
-                        .map(|a| a.trim().to_lowercase())
-                        .as_deref(),
-                    Ok("" | "y" | "yes")
-                )
-            })
+        // Take the spinner down while asking rather than suspending it: a
+        // suspended bar stays locked until the answer, and a sender who
+        // cancels meanwhile still has to be reported.
+        let shown = !bar.is_hidden();
+        bar.set_draw_target(ProgressDrawTarget::hidden());
+        if shown {
+            let _ = console::Term::stderr().clear_line();
+        }
+        let accepted = tokio::task::spawn_blocking(move || {
+            describe_offer(&offer);
+            matches!(
+                prompt("Accept? [Y/n] ")
+                    .map(|a| a.trim().to_lowercase())
+                    .as_deref(),
+                Ok("" | "y" | "yes")
+            )
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(false);
+        if shown {
+            bar.set_draw_target(ProgressDrawTarget::stderr());
+        }
+        accepted
     };
 
     let result = tokio::select! {
