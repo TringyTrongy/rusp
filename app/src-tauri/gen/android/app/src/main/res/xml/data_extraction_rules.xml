@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12 and later. The device's key and the devices it remembered stay
+     on this phone: a phone restored from a backup or moved to with a cable
+     makes a key of its own, rather than passing itself off as this one. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="identity.key" />
+        <exclude domain="root" path="known_devices.json" />
+        <exclude domain="root" path="direct-marker.json" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="identity.key" />
+        <exclude domain="root" path="known_devices.json" />
+        <exclude domain="root" path="direct-marker.json" />
+    </device-transfer>
+</data-extraction-rules>

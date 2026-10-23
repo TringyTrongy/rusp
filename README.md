@@ -16,6 +16,7 @@ On the other device: rusp 482913
 
 ## Features
 
+- **Nearby devices, no code needed.** Open Send and the phones and computers on your network that have Rusp open are listed; tap one and its owner is asked to accept. The first time two devices meet, both screens show the same six-digit check number. Tick Remember and next time the device has a ✓ and no number. Settings has who can send to you: everyone (asking every time), only devices you remembered, or no one. From a terminal: `rusp nearby`, `rusp send --to NAME` and `rusp listen`.
 - **Six-digit codes** like `482 913`, quick to read out and type on a phone. Spaces or dashes, either way. For more strength, `rusp send --words 3` makes a word code like `4821-orbit-velvet-candle` (4 digits + 3 of the 2048 BIP-39 words); `rusp config --code words` makes that the default, as does the Codes setting in the app and the terminal UI.
 - **End-to-end encryption.** The code feeds a SPAKE2 key exchange, so a wrong guess fails immediately and gives an attacker exactly one online try: a 1-in-10,000 chance with a six-digit code. A code allows one try. After a wrong one it stops working on both sides ("Someone entered a wrong code, so this code stopped working"), and the sender sends again for a new code. Every frame is sealed with ChaCha20-Poly1305 using per-direction keys.
 - **Codes are checked before they are shown.** The sender first takes its place on the relay and asks the local network whether anyone else is using the code's room, and only shows a code that is free. On the receiving side, the app starts on Enter rather than at the sixth digit, so a typo doesn't use up the sender's code.
@@ -99,8 +100,15 @@ rusp send --qr photo.jpg              # also show the code as a QR code
 rusp 482 913                          # receive (same as `rusp receive …`)
 rusp config --code words:4            # make 4-word codes the default
 rusp receive -o ~/inbox -y            # choose the folder, skip the prompt
+rusp nearby                           # list the devices nearby with Rusp open
+rusp send --to "Viswe's Phone" a.pdf  # send to one of them, without a code
+rusp listen                           # be visible nearby, take one transfer
+rusp devices                          # remembered devices (also forget, block, unblock)
+rusp config --name "Den PC" --nearby known   # your name, and who may send
 rusp                                   # interactive terminal UI
 ```
+
+A device nearby is found by name, by the start of its name, or by the start of a remembered device's fingerprint (`rusp devices` lists them); a name that fits more than one is an error. `rusp listen -y` accepts from remembered devices without asking, and still asks about the rest.
 
 Received text goes to stdout, so `rusp <code> > note.txt` works. Ctrl+C during a receive keeps the partial files, so you can resume later.
 Codes in a command line are visible to other users of the same machine. On shared machines, run `rusp receive` without a code to be prompted, or set `RUSP_CODE`.
@@ -149,7 +157,7 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-Open TCP 9009 on the relay host. For LAN discovery, UDP 9009 must be reachable between devices on the local network. The CLI, the TUI and the desktop app share one config file: `rusp config` prints its path.
+Open TCP 9009 on the relay host. For LAN discovery, UDP 9009 must be reachable between devices on the local network. Nearby devices use UDP 9010 and a TCP port picked at start; on Windows, allow Rusp through the firewall when it asks, and keep the network set to Private, since Windows closes Public networks to devices nearby (the app says so when that is the case). The CLI, the TUI and the desktop app share one config file, and with it this computer's key and remembered devices: `rusp config` prints its path.
 
 ## How it works
 
@@ -171,6 +179,8 @@ sender                         relay / LAN                        receiver
 - After SPAKE2, HKDF-SHA256 derives a key for each direction and a confirmation key. Frames are `u32 length ‖ ChaCha20-Poly1305(kind ‖ payload)`, with the frame counter as the nonce.
 - The relay pairs one sender with one receiver per room, sends keepalives while they wait, then just copies bytes.
 - LAN discovery: the receiver broadcasts `RUSPQRY1 ‖ room` on UDP 9009. The sender replies with its TCP port and a random id, and the receiver connects directly. If two senders nearby answer for the same room, the receiver connects to neither ("Two devices nearby are using codes that start with 48") rather than spend someone's code, and asks for a new one.
+- Nearby devices: a visible device answers `RUSPNB1?` probes on UDP 9010, sent by broadcast, to the multicast group `239.255.90.10` and straight to remembered devices' last addresses, with its name, an 8-byte key id and its TCP port. Only private and link-local addresses get an answer. The sender connects to the address the answer came from and runs Noise XX between the two devices' long-term X25519 keys (`identity.key`, next to the config file; Android leaves it out of backups); the channel's keys come from that handshake. Inside the channel the receiver commits to a random number before the sender sends its own, then reveals it, and both screens show a check number derived from the two and the channel, so a device in the middle matches it one time in a million per try. A device is remembered only when you tick Remember and the transfer finishes, and one that comes back with another key under a remembered name gets a red warning.
+- Being visible: the desktop app while it runs, the Android app while it is on screen, the TUI on its Receive screen and the CLI during `rusp listen`. One request is asked about at a time (others are told the device is busy), connections are rate-limited per address, an offer of more than 4 MiB from a device you haven't remembered is refused before anyone is asked, an unanswered request is declined after a minute, and blocked devices are told the device is busy.
 - Six-digit codes need rusp 0.2 or newer on both sides. Word codes, and codes chosen with `--code`, work between 0.1 and 0.2 in both directions, except a chosen code of exactly six digits, which 0.2 reads as a six-digit code.
 
 ## Project layout

@@ -1,0 +1,893 @@
+//! Presence on UDP 9010: who is around, and how to reach their listener.
+//!
+//! A visible device's responder answers probes, and announces itself with a
+//! hello when it appears or its network changes and a bye when it goes. A
+//! scan probes from a socket of its own, by broadcast, multicast and directly
+//! at remembered devices' last addresses, and lists whoever replies until it
+//! hasn't heard from them for a while.
+//!
+//! ```text
+//! PROBE (42 B)  "RUSPNB1?" ver=1 flags=0 nonce[16] scanner_instance[16]
+//! ANNOUNCE      "RUSPNB1!" ver=1 kind (1 reply, 2 hello, 3 bye)
+//!               nonce[16]     the probe's, for a reply; zeroes otherwise
+//!               instance[16]  random per service start
+//!               tcp_port:u16  platform:u8  flags:u8  key_id[8]
+//!               name_len:u8 (≤ 48)  name
+//! ```
+//!
+//! Integers are big-endian. Parsing is strict and does no I/O: a packet of
+//! the wrong length, version or kind, or with a name that isn't UTF-8, is no
+//! packet at all. Presence is only a hint of who is around; a device proves
+//! its key, and with it its name, in the handshake.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use tokio::net::UdpSocket;
+use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::time::{Instant, interval, sleep, sleep_until};
+
+use super::{Device, NearbyMode, Shared};
+use crate::identity::{KeyId, NAME_BYTES, sanitize_name};
+use crate::protocol::Platform;
+use crate::util::to_hex;
+
+const PROBE_MAGIC: &[u8; 8] = b"RUSPNB1?";
+const ANNOUNCE_MAGIC: &[u8; 8] = b"RUSPNB1!";
+const VERSION: u8 = 1;
+const PROBE_LEN: usize = 42;
+const ANNOUNCE_LEN: usize = 55;
+/// No packet is longer.
+pub const MAX_PACKET: usize = 512;
+
+/// Random per probe, or per service start.
+pub type Nonce = [u8; 16];
+pub type Instance = [u8; 16];
+
+/// A scanner asking who is around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probe {
+    pub nonce: Nonce,
+    pub instance: Instance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The answer to a probe.
+    Reply,
+    /// A device became visible, or its network changed.
+    Hello,
+    /// A device stops being visible.
+    Bye,
+}
+
+/// What a visible device says about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Announce {
+    pub kind: Kind,
+    pub nonce: Nonce,
+    pub instance: Instance,
+    /// Where its Nearby listener is, at the address the packet came from.
+    pub tcp_port: u16,
+    pub platform: Platform,
+    pub flags: Flags,
+    pub key_id: KeyId,
+    /// Empty in known-only mode.
+    pub name: String,
+}
+
+/// A device's state, in an announcement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flags {
+    /// In another transfer.
+    pub busy: bool,
+    /// Only takes transfers from devices it remembered.
+    pub known_only: bool,
+    /// Can set up a direct Wi-Fi link.
+    pub direct: bool,
+}
+
+impl Flags {
+    fn to_byte(self) -> u8 {
+        u8::from(self.busy) | u8::from(self.known_only) << 1 | u8::from(self.direct) << 2
+    }
+
+    /// Bits this build doesn't know are ignored.
+    fn from_byte(b: u8) -> Flags {
+        Flags {
+            busy: b & 1 != 0,
+            known_only: b & 2 != 0,
+            direct: b & 4 != 0,
+        }
+    }
+}
+
+fn platform_byte(p: Platform) -> u8 {
+    match p {
+        Platform::Android => 1,
+        Platform::Windows => 2,
+        Platform::Linux => 3,
+        Platform::MacOs => 4,
+        Platform::Cli => 5,
+        Platform::Unknown => 0,
+    }
+}
+
+fn platform_of(b: u8) -> Platform {
+    match b {
+        1 => Platform::Android,
+        2 => Platform::Windows,
+        3 => Platform::Linux,
+        4 => Platform::MacOs,
+        5 => Platform::Cli,
+        _ => Platform::Unknown,
+    }
+}
+
+impl Probe {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PROBE_LEN);
+        out.extend_from_slice(PROBE_MAGIC);
+        out.push(VERSION);
+        out.push(0);
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.instance);
+        out
+    }
+
+    pub fn parse(p: &[u8]) -> Option<Probe> {
+        if p.len() != PROBE_LEN || &p[..8] != PROBE_MAGIC || p[8] != VERSION {
+            return None;
+        }
+        Some(Probe {
+            nonce: p[10..26].try_into().ok()?,
+            instance: p[26..42].try_into().ok()?,
+        })
+    }
+}
+
+impl Announce {
+    /// The packet, with the name cut to [`NAME_BYTES`] at a character boundary.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut name = self.name.as_str();
+        while name.len() > NAME_BYTES {
+            let mut end = NAME_BYTES.min(name.len() - 1);
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            name = &name[..end];
+        }
+        let mut out = Vec::with_capacity(ANNOUNCE_LEN + name.len());
+        out.extend_from_slice(ANNOUNCE_MAGIC);
+        out.push(VERSION);
+        out.push(match self.kind {
+            Kind::Reply => 1,
+            Kind::Hello => 2,
+            Kind::Bye => 3,
+        });
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.instance);
+        out.extend_from_slice(&self.tcp_port.to_be_bytes());
+        out.push(platform_byte(self.platform));
+        out.push(self.flags.to_byte());
+        out.extend_from_slice(&self.key_id);
+        out.push(name.len() as u8);
+        out.extend_from_slice(name.as_bytes());
+        out
+    }
+
+    pub fn parse(p: &[u8]) -> Option<Announce> {
+        if p.len() < ANNOUNCE_LEN || p.len() > MAX_PACKET {
+            return None;
+        }
+        if &p[..8] != ANNOUNCE_MAGIC || p[8] != VERSION {
+            return None;
+        }
+        let kind = match p[9] {
+            1 => Kind::Reply,
+            2 => Kind::Hello,
+            3 => Kind::Bye,
+            _ => return None,
+        };
+        let name_len = p[54] as usize;
+        if name_len > NAME_BYTES || p.len() != ANNOUNCE_LEN + name_len {
+            return None;
+        }
+        let name = std::str::from_utf8(&p[ANNOUNCE_LEN..]).ok()?;
+        Some(Announce {
+            kind,
+            nonce: p[10..26].try_into().ok()?,
+            instance: p[26..42].try_into().ok()?,
+            tcp_port: u16::from_be_bytes([p[42], p[43]]),
+            platform: platform_of(p[44]),
+            flags: Flags::from_byte(p[45]),
+            key_id: p[46..54].try_into().ok()?,
+            name: name.to_string(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sockets
+// ---------------------------------------------------------------------------
+
+/// The multicast group presence packets also go to.
+const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 90, 10);
+/// When a scan probes, in milliseconds from its start; then every [`PROBE_EVERY`].
+const PROBE_AT: [u64; 4] = [0, 300, 1000, 2000];
+const PROBE_EVERY: Duration = Duration::from_secs(3);
+/// When a device that appears says hello, in milliseconds.
+const HELLO_AT: [u64; 3] = [0, 500, 1500];
+const POLL_INTERFACES: Duration = Duration::from_secs(5);
+const REPLY_JITTER_MS: u64 = 40;
+/// Replies a second, to one address and in all, so probes can't be used to
+/// flood anyone.
+const REPLIES_PER_SOURCE: u32 = 5;
+const REPLIES: u32 = 20;
+/// Probes a scan, or a responder, keeps in mind.
+const RECENT: usize = 16;
+/// Addresses kept per device.
+const ADDRS: usize = 4;
+/// Devices a scan keeps track of. Presence isn't authenticated, so anyone
+/// on the network could announce any number of them.
+const MAX_SEEN: usize = 64;
+/// How often a scan forgets devices and shows its list, however many
+/// packets arrive in between.
+const SHOW_EVERY: Duration = Duration::from_millis(250);
+
+/// An interface presence runs on: private or link-local IPv4, and not
+/// mobile data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Iface {
+    ip: Ipv4Addr,
+    broadcast: Ipv4Addr,
+}
+
+pub(crate) fn interfaces(loopback: bool) -> Vec<Iface> {
+    let mut out: Vec<Iface> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.name.starts_with("rmnet") && !i.name.starts_with("ccmni"))
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4) => Some(v4),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+        .filter(|v4| {
+            v4.ip.is_private() || v4.ip.is_link_local() || (loopback && v4.ip.is_loopback())
+        })
+        .map(|v4| Iface {
+            ip: v4.ip,
+            broadcast: v4
+                .broadcast
+                .unwrap_or_else(|| Ipv4Addr::from(u32::from(v4.ip) | !u32::from(v4.netmask))),
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Where probes and announcements go: the limited broadcast, each
+/// interface's own broadcast address and the multicast group out of it, and
+/// remembered devices' last addresses, for networks that drop broadcasts.
+fn targets(shared: &Shared, ifaces: &[Iface]) -> Vec<(SocketAddr, Option<Ipv4Addr>)> {
+    let port = shared.presence_port;
+    let mut out = vec![(SocketAddr::from((Ipv4Addr::BROADCAST, port)), None)];
+    for i in ifaces {
+        if i.ip.is_loopback() {
+            out.push(((Ipv4Addr::LOCALHOST, port).into(), None));
+        } else {
+            out.push(((i.broadcast, port).into(), None));
+            out.push(((GROUP, port).into(), Some(i.ip)));
+        }
+    }
+    let known = shared.known();
+    for d in known.list().iter().filter(|d| d.remembered && !d.blocked) {
+        out.extend(
+            d.last_addrs
+                .iter()
+                .map(|ip| (SocketAddr::new(*ip, port), None)),
+        );
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+async fn send_all(sock: &UdpSocket, packet: &[u8], targets: &[(SocketAddr, Option<Ipv4Addr>)]) {
+    for (to, via) in targets {
+        if let Some(ip) = via {
+            let _ = SockRef::from(sock).set_multicast_if_v4(ip);
+        }
+        let _ = sock.send_to(packet, to).await;
+    }
+}
+
+/// The responder's socket on the presence port, which other Rusp processes
+/// on this device may share.
+pub(crate) fn responder_socket(port: u16) -> std::io::Result<UdpSocket> {
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    s.set_reuse_address(true)?;
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    s.set_reuse_port(true)?;
+    s.set_broadcast(true)?;
+    s.set_multicast_ttl_v4(1)?;
+    s.set_nonblocking(true)?;
+    s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+    UdpSocket::from_std(s.into())
+}
+
+fn scanner_socket() -> std::io::Result<UdpSocket> {
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    s.set_broadcast(true)?;
+    s.set_multicast_ttl_v4(1)?;
+    s.set_nonblocking(true)?;
+    s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())?;
+    UdpSocket::from_std(s.into())
+}
+
+/// What this device says about itself right now.
+fn announce(shared: &Shared, kind: Kind, nonce: Nonce, tcp_port: u16) -> Announce {
+    let (name, mode) = {
+        let st = shared.state.lock().unwrap();
+        (st.name.clone(), st.mode)
+    };
+    let known_only = mode == NearbyMode::Known;
+    Announce {
+        kind,
+        nonce,
+        instance: shared.instance,
+        tcp_port,
+        platform: shared.platform,
+        flags: Flags {
+            // A bye needs no answer, and may be said while the frontend
+            // holds the lock its slot takes.
+            busy: kind != Kind::Bye && shared.slot.busy(),
+            known_only,
+            direct: false,
+        },
+        key_id: shared.identity.key_id(),
+        name: if known_only { String::new() } else { name },
+    }
+}
+
+/// Counts replies per second.
+struct ReplyLimit {
+    window: Instant,
+    total: u32,
+    per_source: HashMap<IpAddr, u32>,
+}
+
+impl ReplyLimit {
+    fn new() -> ReplyLimit {
+        ReplyLimit {
+            window: Instant::now(),
+            total: 0,
+            per_source: HashMap::new(),
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if now.duration_since(self.window) >= Duration::from_secs(1) {
+            self.window = now;
+            self.total = 0;
+            self.per_source.clear();
+        }
+        let n = self.per_source.entry(ip).or_default();
+        if *n >= REPLIES_PER_SOURCE || self.total >= REPLIES {
+            return false;
+        }
+        *n += 1;
+        self.total += 1;
+        true
+    }
+}
+
+fn schedule(at_ms: &[u64]) -> VecDeque<Instant> {
+    let now = Instant::now();
+    at_ms
+        .iter()
+        .map(|ms| now + Duration::from_millis(*ms))
+        .collect()
+}
+
+/// A visible device's side: answer probes, pass on what other devices
+/// announce, and say hello on appearing, when the network changes and when
+/// woken through `hello`.
+pub(crate) async fn respond(
+    shared: Arc<Shared>,
+    sock: UdpSocket,
+    tcp_port: u16,
+    hello: Arc<Notify>,
+) {
+    let sock = Arc::new(sock);
+    let mut ifaces: Vec<Iface> = Vec::new();
+    let mut poll = interval(POLL_INTERFACES);
+    let mut hellos = schedule(&HELLO_AT);
+    let mut limit = ReplyLimit::new();
+    let mut answered: VecDeque<Nonce> = VecDeque::new();
+    let mut buf = vec![0u8; MAX_PACKET + 1];
+    loop {
+        let next_hello = hellos.front().copied();
+        tokio::select! {
+            r = sock.recv_from(&mut buf) => match r {
+                Ok((n, from)) => {
+                    let Some(nonce) = on_packet(&shared, &buf[..n], from, &mut limit, &mut answered)
+                    else {
+                        continue;
+                    };
+                    let packet = announce(&shared, Kind::Reply, nonce, tcp_port).encode();
+                    let sock = Arc::clone(&sock);
+                    let jitter = rand::random::<u64>() % (REPLY_JITTER_MS + 1);
+                    tokio::spawn(async move {
+                        sleep(Duration::from_millis(jitter)).await;
+                        let _ = sock.send_to(&packet, from).await;
+                    });
+                }
+                // Windows reports ICMP "port unreachable" from earlier sends as errors here.
+                Err(_) => sleep(Duration::from_millis(50)).await,
+            },
+            _ = poll.tick() => {
+                let now = interfaces(shared.loopback);
+                if now != ifaces {
+                    for i in now.iter().filter(|i| !ifaces.contains(i) && !i.ip.is_loopback()) {
+                        if let Err(e) = sock.join_multicast_v4(GROUP, i.ip) {
+                            tracing::debug!("can't join the presence group on {}: {e}", i.ip);
+                        }
+                    }
+                    if !ifaces.is_empty() {
+                        hellos = schedule(&HELLO_AT);
+                    }
+                    ifaces = now;
+                }
+            }
+            () = hello.notified() => hellos = schedule(&HELLO_AT),
+            () = sleep_until(next_hello.unwrap_or_else(Instant::now)), if next_hello.is_some() => {
+                hellos.pop_front();
+                let packet = announce(&shared, Kind::Hello, [0; 16], tcp_port).encode();
+                send_all(&sock, &packet, &targets(&shared, &ifaces)).await;
+            }
+        }
+    }
+}
+
+/// The nonce to answer, for a probe that gets an answer. Other devices'
+/// hellos and byes go on to the scans running here.
+fn on_packet(
+    shared: &Shared,
+    p: &[u8],
+    from: SocketAddr,
+    limit: &mut ReplyLimit,
+    answered: &mut VecDeque<Nonce>,
+) -> Option<Nonce> {
+    if !shared.admits(from.ip()) {
+        return None;
+    }
+    if let Some(probe) = Probe::parse(p) {
+        // One answer per probe, however many ways it arrived.
+        if probe.instance == shared.instance
+            || answered.contains(&probe.nonce)
+            || !limit.allow(from.ip(), Instant::now())
+        {
+            return None;
+        }
+        if answered.len() == RECENT {
+            answered.pop_front();
+        }
+        answered.push_back(probe.nonce);
+        return Some(probe.nonce);
+    }
+    if let Some(a) = Announce::parse(p)
+        && a.kind != Kind::Reply
+        && a.instance != shared.instance
+    {
+        let _ = shared.announces.send((a, from.ip()));
+    }
+    None
+}
+
+/// Tell whoever listens that this device is gone, twice in case one is
+/// lost. Needs no runtime, so it works while shutting down.
+pub(crate) fn say_bye(shared: &Shared, tcp_port: u16) {
+    let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+        return;
+    };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_multicast_ttl_v4(1);
+    let packet = announce(shared, Kind::Bye, [0; 16], tcp_port).encode();
+    let targets = targets(shared, &interfaces(shared.loopback));
+    for _ in 0..2 {
+        for (to, via) in &targets {
+            if let Some(ip) = via {
+                let _ = SockRef::from(&sock).set_multicast_if_v4(ip);
+            }
+            let _ = sock.send_to(&packet, to);
+        }
+    }
+}
+
+/// A device a scan heard from.
+struct Seen {
+    announce: Announce,
+    /// Addresses it answered from, latest first.
+    addrs: Vec<IpAddr>,
+    last: Instant,
+}
+
+fn probe_at(round: usize) -> Duration {
+    match PROBE_AT.get(round) {
+        Some(ms) => Duration::from_millis(*ms),
+        None => {
+            Duration::from_millis(PROBE_AT[PROBE_AT.len() - 1])
+                + PROBE_EVERY * (round - PROBE_AT.len() + 1) as u32
+        }
+    }
+}
+
+/// Probe until aborted, keeping `tx` up to date with who answers. The list
+/// is worked out a few times a second rather than on every packet.
+pub(crate) async fn scan(
+    shared: Arc<Shared>,
+    tx: watch::Sender<Vec<Device>>,
+    mut probes: mpsc::UnboundedReceiver<SocketAddr>,
+) {
+    let sock = match scanner_socket() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("can't look for nearby devices: {e}");
+            return;
+        }
+    };
+    let mut announces = shared.announces.subscribe();
+    let mut seen: HashMap<Instance, Seen> = HashMap::new();
+    // As of the last list: the ones a stranger's announcements never push out.
+    let mut remembered: HashSet<Instance> = HashSet::new();
+    let mut sent: VecDeque<Nonce> = VecDeque::new();
+    let instance = shared.instance;
+    let probe = move |sent: &mut VecDeque<Nonce>| {
+        let nonce: Nonce = rand::random();
+        if sent.len() == RECENT {
+            sent.pop_front();
+        }
+        sent.push_back(nonce);
+        Probe { nonce, instance }.encode()
+    };
+    let started = Instant::now();
+    let mut round = 0;
+    let mut sweep = interval(SHOW_EVERY);
+    let mut buf = vec![0u8; MAX_PACKET + 1];
+    loop {
+        tokio::select! {
+            () = sleep_until(started + probe_at(round)) => {
+                round += 1;
+                let packet = probe(&mut sent);
+                send_all(&sock, &packet, &targets(&shared, &interfaces(shared.loopback))).await;
+            }
+            Some(to) = probes.recv() => {
+                let packet = probe(&mut sent);
+                let _ = sock.send_to(&packet, to).await;
+            }
+            r = sock.recv_from(&mut buf) => match r {
+                Ok((n, from)) => {
+                    if shared.admits(from.ip())
+                        && let Some(a) = Announce::parse(&buf[..n])
+                        && a.kind == Kind::Reply
+                        && sent.contains(&a.nonce)
+                    {
+                        note(&mut seen, &remembered, a, from.ip());
+                    }
+                }
+                Err(_) => sleep(Duration::from_millis(50)).await,
+            },
+            r = announces.recv() => match r {
+                Ok((a, _)) if a.kind == Kind::Bye => {
+                    seen.remove(&a.instance);
+                }
+                Ok((a, ip)) => note(&mut seen, &remembered, a, ip),
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            _ = sweep.tick() => {
+                let now = Instant::now();
+                seen.retain(|_, s| now.duration_since(s.last) < shared.limits.expire);
+                let list = devices(&shared, &seen);
+                remembered = list.iter().filter(|d| d.remembered).map(|d| d.instance).collect();
+                tx.send_if_modified(|cur| {
+                    let changed = *cur != list;
+                    if changed {
+                        *cur = list;
+                    }
+                    changed
+                });
+            }
+        }
+    }
+}
+
+/// Note an announcement. A full list makes room by dropping the device heard
+/// from least recently that isn't remembered, or else ignores the newcomer.
+fn note(
+    seen: &mut HashMap<Instance, Seen>,
+    remembered: &HashSet<Instance>,
+    a: Announce,
+    ip: IpAddr,
+) {
+    let now = Instant::now();
+    if !seen.contains_key(&a.instance) && seen.len() >= MAX_SEEN {
+        let stalest = seen
+            .iter()
+            .filter(|(i, _)| !remembered.contains(*i))
+            .min_by_key(|(_, s)| s.last)
+            .map(|(i, _)| *i);
+        match stalest {
+            Some(i) => {
+                seen.remove(&i);
+            }
+            None => return,
+        }
+    }
+    let s = seen.entry(a.instance).or_insert_with(|| Seen {
+        announce: a.clone(),
+        addrs: Vec::new(),
+        last: now,
+    });
+    s.announce = a;
+    s.last = now;
+    s.addrs.retain(|x| *x != ip);
+    s.addrs.insert(0, ip);
+    s.addrs.truncate(ADDRS);
+}
+
+/// The list a scan shows: everyone heard from but this device, by name. A
+/// device that only takes transfers from devices it remembered keeps its
+/// name to itself, and is listed only by those who remembered it.
+fn devices(shared: &Shared, seen: &HashMap<Instance, Seen>) -> Vec<Device> {
+    let own = shared.identity.key_id();
+    let known = shared.known();
+    let mut list: Vec<Device> = seen
+        .values()
+        .filter(|s| s.announce.instance != shared.instance && s.announce.key_id != own)
+        .filter_map(|s| {
+            let a = &s.announce;
+            let remembered = known.by_key_id(&a.key_id);
+            if a.flags.known_only && remembered.is_none() {
+                return None;
+            }
+            let declared = sanitize_name(&a.name);
+            let name = match remembered {
+                Some(d) => d.display_name().to_string(),
+                None if declared.is_empty() => "Unnamed device".into(),
+                None => declared,
+            };
+            Some(Device {
+                id: to_hex(&a.instance),
+                name,
+                platform: a.platform,
+                key_id: a.key_id,
+                remembered: remembered.is_some(),
+                busy: a.flags.busy,
+                instance: a.instance,
+                addrs: s
+                    .addrs
+                    .iter()
+                    .map(|ip| SocketAddr::new(*ip, a.tcp_port))
+                    .collect(),
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn announce() -> Announce {
+        Announce {
+            kind: Kind::Reply,
+            nonce: [1; 16],
+            instance: [2; 16],
+            tcp_port: 40_123,
+            platform: Platform::Windows,
+            flags: Flags {
+                busy: true,
+                known_only: false,
+                direct: true,
+            },
+            key_id: [3; 8],
+            name: "Viswe's PC".into(),
+        }
+    }
+
+    #[test]
+    fn packets_have_the_documented_layout() {
+        let probe = Probe {
+            nonce: [9; 16],
+            instance: [8; 16],
+        };
+        let bytes = probe.encode();
+        assert_eq!(bytes.len(), 42);
+        assert_eq!(&bytes[..10], b"RUSPNB1?\x01\x00");
+        assert_eq!(Probe::parse(&bytes), Some(probe));
+
+        let a = announce();
+        let bytes = a.encode();
+        assert_eq!(bytes.len(), 55 + 10);
+        assert_eq!(&bytes[..10], b"RUSPNB1!\x01\x01");
+        assert_eq!(&bytes[42..46], &[0x9c, 0xbb, 2, 0b101]);
+        assert_eq!(bytes[54], 10);
+        assert_eq!(Announce::parse(&bytes), Some(a));
+    }
+
+    #[test]
+    fn anything_off_is_dropped() {
+        let good = announce().encode();
+        for bad in [
+            &good[..good.len() - 1],
+            &good[..54],
+            &[good.as_slice(), b"x"].concat(),
+        ] {
+            assert_eq!(Announce::parse(bad), None);
+        }
+        let mut wrong = good.clone();
+        wrong[8] = 2;
+        assert_eq!(Announce::parse(&wrong), None);
+        let mut wrong = good.clone();
+        wrong[9] = 4;
+        assert_eq!(Announce::parse(&wrong), None);
+        let mut wrong = good.clone();
+        wrong[55] = 0xff;
+        assert_eq!(Announce::parse(&wrong), None);
+        // A probe is not an announcement, nor the other way round.
+        assert_eq!(Probe::parse(&good[..42]), None);
+        assert_eq!(
+            Announce::parse(
+                &Probe {
+                    nonce: [0; 16],
+                    instance: [0; 16]
+                }
+                .encode()
+            ),
+            None
+        );
+        // A name over 48 bytes is cut, not sent whole.
+        let long = Announce {
+            name: "é".repeat(30),
+            ..announce()
+        };
+        let back = Announce::parse(&long.encode()).unwrap();
+        assert_eq!(back.name, "é".repeat(24));
+    }
+
+    #[test]
+    fn probes_come_quickly_then_settle() {
+        let at: Vec<u128> = (0..7).map(|r| probe_at(r).as_millis()).collect();
+        assert_eq!(at, [0, 300, 1000, 2000, 5000, 8000, 11000]);
+    }
+
+    #[test]
+    fn replies_are_capped_per_source_and_overall() {
+        let mut limit = ReplyLimit::new();
+        let now = Instant::now();
+        let a: IpAddr = "192.168.1.2".parse().unwrap();
+        let allowed = (0..10).filter(|_| limit.allow(a, now)).count();
+        assert_eq!(allowed, REPLIES_PER_SOURCE as usize);
+        let others = (0..40u8)
+            .filter(|i| limit.allow(IpAddr::from([10, 0, 0, *i]), now))
+            .count();
+        assert_eq!(others, (REPLIES - REPLIES_PER_SOURCE) as usize);
+        // A second later, counting starts again.
+        assert!(limit.allow(a, now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_flood_of_announcements_keeps_the_list_bounded() {
+        let mut seen = HashMap::new();
+        let ip: IpAddr = "192.168.1.2".parse().unwrap();
+        let with = |i: u32| Announce {
+            instance: u128::from(i).to_be_bytes(),
+            ..announce()
+        };
+        note(&mut seen, &HashSet::new(), with(0), ip);
+        let remembered: HashSet<Instance> = [with(0).instance].into();
+        for i in 1..1000 {
+            note(&mut seen, &remembered, with(i), ip);
+        }
+        assert_eq!(seen.len(), MAX_SEEN);
+        // The remembered one stays; the newest strangers are there.
+        assert!(seen.contains_key(&with(0).instance));
+        assert!(seen.contains_key(&with(999).instance));
+        // Heard from again, a device already listed is only updated.
+        note(&mut seen, &remembered, with(999), ip);
+        assert_eq!(seen.len(), MAX_SEEN);
+
+        // Full of remembered devices, newcomers are ignored.
+        let all: HashSet<Instance> = seen.keys().copied().collect();
+        note(&mut seen, &all, with(5000), ip);
+        assert!(!seen.contains_key(&with(5000).instance));
+    }
+
+    #[test]
+    fn unknown_values_from_newer_devices_are_read_leniently() {
+        let mut bytes = announce().encode();
+        bytes[44] = 77;
+        bytes[45] = 0xf8;
+        let a = Announce::parse(&bytes).unwrap();
+        assert_eq!(a.platform, Platform::Unknown);
+        assert_eq!(a.flags, Flags::default());
+    }
+
+    fn any_announce() -> impl Strategy<Value = Announce> {
+        (
+            0..3u8,
+            any::<[u8; 16]>(),
+            any::<[u8; 16]>(),
+            any::<u16>(),
+            0..6u8,
+            0..8u8,
+            any::<[u8; 8]>(),
+            "\\PC{0,12}",
+        )
+            .prop_map(
+                |(kind, nonce, instance, tcp_port, platform, flags, key_id, name)| Announce {
+                    kind: [Kind::Reply, Kind::Hello, Kind::Bye][kind as usize],
+                    nonce,
+                    instance,
+                    tcp_port,
+                    platform: platform_of(platform),
+                    flags: Flags::from_byte(flags),
+                    key_id,
+                    name,
+                },
+            )
+    }
+
+    proptest! {
+        #[test]
+        fn parsers_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..600)) {
+            let _ = Probe::parse(&bytes);
+            let _ = Announce::parse(&bytes);
+        }
+
+        #[test]
+        fn parsers_never_panic_near_valid_packets(
+            mut bytes in any_announce().prop_map(|a| a.encode()),
+            at in any::<prop::sample::Index>(),
+            value in any::<u8>(),
+        ) {
+            let i = at.index(bytes.len());
+            bytes[i] = value;
+            let _ = Announce::parse(&bytes);
+            let _ = Probe::parse(&bytes[..bytes.len().min(42)]);
+        }
+
+        #[test]
+        fn announcements_round_trip(a in any_announce()) {
+            let bytes = a.encode();
+            prop_assert!(bytes.len() <= MAX_PACKET);
+            let back = Announce::parse(&bytes).unwrap();
+            if a.name.len() <= NAME_BYTES {
+                prop_assert_eq!(back, a);
+            } else {
+                prop_assert!(a.name.starts_with(&back.name));
+            }
+        }
+
+        #[test]
+        fn probes_round_trip(nonce in any::<[u8; 16]>(), instance in any::<[u8; 16]>()) {
+            let p = Probe { nonce, instance };
+            prop_assert_eq!(Probe::parse(&p.encode()), Some(p));
+        }
+    }
+}

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Clear, LineGauge, List, ListItem, Paragraph, Wrap};
-use rusp_core::{Code, format_bytes};
+use rusp_core::{Code, NearbyMode, PeerView, Trust, format_bytes};
 
 use crate::input::TextField;
 use crate::{App, HOME_ITEMS, Screen, SettingsForm, Transfer, plural};
@@ -28,6 +28,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     ])
     .areas(f.area());
     draw_header(f, header, app);
+    let note = app.nearby_note();
     let hints = match &mut app.screen {
         Screen::Home { sel } => {
             draw_home(f, body, *sel);
@@ -42,7 +43,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
         Screen::Text(field) => {
-            draw_prompt(f, body, " Send text ", "Message to send:", field, None);
+            draw_prompt(
+                f,
+                body,
+                " Send text ",
+                "Message to send:",
+                field,
+                None,
+                None,
+            );
             "Enter send · Esc back"
         }
         Screen::Code { field, error } => {
@@ -53,6 +62,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 "Enter the code from the sender:",
                 field,
                 error.as_deref(),
+                note.as_deref(),
             );
             "Enter receive · Esc back · Ctrl+U clear"
         }
@@ -60,7 +70,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_settings(f, body, form);
             if form.editing {
                 "Enter done · Esc done"
-            } else if form.sel == SettingsForm::CODES_ROW {
+            } else if form.sel == SettingsForm::CODES_ROW || form.sel == SettingsForm::NEARBY_ROW {
                 "↑↓ move · ←→ change · s save · Esc back"
             } else {
                 "↑↓ move · Enter edit/toggle · s save · Esc back"
@@ -68,7 +78,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         Screen::Transfer(t) => {
             draw_transfer(f, body, t, app.tick);
-            if t.decision.is_some() {
+            if t.decision.is_some() && t.peer.is_some() {
+                "y accept · n decline · r remember · b block"
+            } else if t.decision.is_some() {
                 "y accept · n decline"
             } else if t.running() {
                 "Esc cancel"
@@ -311,17 +323,19 @@ fn draw_prompt(
     label: &str,
     field: &TextField,
     error: Option<&str>,
+    note: Option<&str>,
 ) {
-    let box_area = centered(area, 70, 8);
+    let box_area = centered(area, 70, if note.is_some() { 10 } else { 8 });
     f.render_widget(Clear, box_area);
     let block = panel(title);
     let inner = block.inner(box_area).inner(Margin::new(1, 1));
     f.render_widget(block, box_area);
-    let [l, input, _, err] = Layout::vertical([
+    let [l, input, _, err, note_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
+        Constraint::Min(0),
     ])
     .areas(inner);
     f.render_widget(Line::from(label), l);
@@ -331,10 +345,16 @@ fn draw_prompt(
     if let Some(e) = error {
         f.render_widget(Line::from(e).fg(BAD), err);
     }
+    if let Some(n) = note {
+        f.render_widget(
+            Paragraph::new(n).fg(MUTED).wrap(Wrap { trim: true }),
+            note_area,
+        );
+    }
 }
 
 fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
-    let box_area = centered(area, 78, 16);
+    let box_area = centered(area, 78, (SettingsForm::ROWS as u16 + 1) * 2 + 4);
     let block = panel(" Settings ");
     let inner = block.inner(box_area).inner(Margin::new(1, 1));
     f.render_widget(block, box_area);
@@ -366,6 +386,12 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
             None,
             "what a send shows; words are longer and stronger",
         ),
+        (
+            "Device name",
+            Some((&form.name, false)),
+            "what devices nearby see; empty = the host name",
+        ),
+        ("Nearby", None, "who can send to this device without a code"),
     ];
     for (i, (label, field, help)) in entries.iter().enumerate() {
         let selected = form.sel == i;
@@ -391,6 +417,15 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
             None if i == SettingsForm::LAN_ROW => {
                 ((if form.lan { "on" } else { "off" }).to_string(), None)
             }
+            None if i == SettingsForm::NEARBY_ROW => (
+                match form.nearby {
+                    NearbyMode::Everyone => "everyone (asks every time)",
+                    NearbyMode::Known => "only devices I remembered",
+                    NearbyMode::Off => "no one",
+                }
+                .to_string(),
+                None,
+            ),
             None => (form.codes.to_string(), None),
         };
         f.render_widget(
@@ -480,8 +515,14 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
     ])
     .areas(inner);
 
-    // Code
-    let mut code_lines = vec![flap_line(&t.code, code_area.width)];
+    // Code, or the device on the other end
+    let mut code_lines = match (&t.peer, t.code.is_empty()) {
+        (Some(p), true) => vec![Line::from(vec![
+            if t.sending { "To " } else { "From " }.fg(MUTED),
+            p.name.clone().bold().fg(ACCENT),
+        ])],
+        _ => vec![flap_line(&t.code, code_area.width)],
+    };
     if t.sending && !t.code.is_empty() {
         let typed = Code::parse(&t.code).map_or_else(|_| t.code.clone(), |c| c.compact().into());
         code_lines.push(Line::from(""));
@@ -612,16 +653,67 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rest);
 
     if let (Some(offer), true) = (&t.offer, t.decision.is_some()) {
-        draw_offer(f, area, offer);
+        draw_offer(f, area, offer, t.peer.as_ref(), t.remember);
     }
 }
 
-fn draw_offer(f: &mut Frame, area: Rect, offer: &rusp_core::Offer) {
+/// Who a Nearby offer is from, how far to trust it, and the check number.
+fn peer_lines(p: &PeerView, remember: bool) -> Vec<Line<'static>> {
+    let mut lines = vec![match p.trust {
+        Trust::Remembered => Line::from(vec![
+            "✓ ".bold().fg(OK),
+            p.name.clone().bold(),
+            match &p.calls_itself {
+                Some(now) => format!(" (remembered; now calls itself {now})"),
+                None => " (remembered)".into(),
+            }
+            .fg(MUTED),
+        ]),
+        Trust::New => Line::from(vec![p.name.clone().bold(), " (a new device)".fg(MUTED)]),
+        Trust::Mismatch => Line::from(format!(
+            "This isn't the {} you remembered. Its identity is different.",
+            p.name
+        ))
+        .bold()
+        .fg(BAD),
+    }];
+    if let Some(check) = &p.check {
+        lines.push(Line::from(vec![
+            "Check number ".fg(MUTED),
+            check.clone().bold(),
+            format!(": make sure {} shows the same", p.name).fg(MUTED),
+        ]));
+    }
+    if p.trust == Trust::New {
+        lines.push(Line::from(vec![
+            " r "
+                .bold()
+                .fg(Color::Black)
+                .bg(if remember { OK } else { MUTED }),
+            format!(
+                " remember {}: {}",
+                p.name,
+                if remember { "yes" } else { "no" }
+            )
+            .into(),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines
+}
+
+fn draw_offer(
+    f: &mut Frame,
+    area: Rect,
+    offer: &rusp_core::Offer,
+    peer: Option<&PeerView>,
+    remember: bool,
+) {
     let shown = offer.files.len().min(12);
     let width = 72.min(area.width);
     // Border plus one column of padding on each side.
     let w = width.saturating_sub(4) as usize;
-    let mut lines = Vec::new();
+    let mut lines = peer.map(|p| peer_lines(p, remember)).unwrap_or_default();
     if offer.files.is_empty() {
         lines.push(Line::from("The sender wants to share a text message.").bold());
     } else {
@@ -652,12 +744,18 @@ fn draw_offer(f: &mut Frame, area: Rect, offer: &rusp_core::Offer) {
         lines.extend(text.lines().take(6).map(|l| Line::from(fit(l, w))));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
+    let mut keys = vec![
         " y ".bold().fg(Color::Black).bg(OK),
         " accept   ".into(),
         " n ".bold().fg(Color::Black).bg(BAD),
         " decline".into(),
-    ]));
+    ];
+    if peer.is_some() {
+        keys.push("   ".into());
+        keys.push(" b ".bold().fg(Color::Black).bg(MUTED));
+        keys.push(" block".into());
+    }
+    lines.push(Line::from(keys));
 
     let popup = centered(area, width, lines.len() as u16 + 4);
     f.render_widget(Clear, popup);

@@ -1,15 +1,19 @@
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rusp_core::code::DEFAULT_WORDS;
+use rusp_core::identity::{KeyId, KnownDevice, KnownDevices};
+use rusp_core::nearby::{Device, NearbyConfig, Requests, SimpleSlot};
 use rusp_core::relay::{Relay, RelayConfig};
+use rusp_core::transfer::Decision;
 use rusp_core::{
-    Code, CodeStyle, Event, EventSink, Incoming, Offer, Overrides, ReceiveOptions, SendRequest,
-    Settings, format_bytes,
+    Code, CodeStyle, Event, EventSink, Incoming, NearbyMode, NearbyService, Offer, Overrides,
+    PeerView, Platform, ReceiveOptions, SendRequest, Settings, Trust, format_bytes,
 };
 
 /// Send files, folders and text between computers, end-to-end encrypted.
@@ -64,16 +68,24 @@ enum Command {
         /// Also show the code as a QR code, to scan with the Rusp app.
         #[arg(long)]
         qr: bool,
+        /// Send to a device nearby instead, without a code: its name, or the
+        /// start of a remembered device's fingerprint (see `rusp nearby`).
+        #[arg(long, value_name = "DEVICE", conflicts_with_all = ["code", "words", "qr"])]
+        to: Option<String>,
     },
     /// Receive with a code (also: `rusp <code>`, or `rusp 482 913`).
     #[command(visible_alias = "r")]
     Receive {
         /// The code from the sender. Prompted for (or read from $RUSP_CODE) if omitted.
         code: Option<String>,
+        /// Be visible to devices nearby and take one transfer from them,
+        /// without a code (also: `rusp listen`).
+        #[arg(long, conflicts_with = "code")]
+        nearby: bool,
         /// Folder to save into (default: from config, else your Downloads folder).
         #[arg(short, long, value_name = "DIR")]
         out: Option<PathBuf>,
-        /// Accept without asking.
+        /// Accept without asking. With --nearby, only from remembered devices.
         #[arg(short, long)]
         yes: bool,
         /// Replace existing files instead of saving as "name (1).ext".
@@ -96,6 +108,17 @@ enum Command {
         #[arg(long, value_name = "N", default_value_t = RelayConfig::default().joins_per_minute)]
         joins_per_minute: usize,
     },
+    /// List the devices nearby that have Rusp open.
+    Nearby {
+        /// How long to look, in seconds.
+        #[arg(long, value_name = "SECONDS", default_value_t = 3)]
+        wait: u64,
+    },
+    /// List, forget or block the devices you remembered.
+    Devices {
+        #[command(subcommand)]
+        action: Option<DevicesAction>,
+    },
     /// Show or change saved settings.
     ///
     /// `rusp config --relay host:port` saves a relay; `--relay ""` removes it.
@@ -110,9 +133,39 @@ enum Command {
         /// Default folder for received files.
         #[arg(long, value_name = "DIR")]
         download_dir: Option<PathBuf>,
+        /// What devices nearby see this one as (`""` for the host name).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Who can send to this device without a code.
+        #[arg(long, value_name = "everyone|known|off", value_parser = parse_nearby)]
+        nearby: Option<NearbyMode>,
     },
     /// Open the interactive terminal UI.
     Tui,
+}
+
+#[derive(Subcommand)]
+enum DevicesAction {
+    /// List remembered and blocked devices (the default).
+    List,
+    /// Forget a device: it is a new device again next time.
+    Forget {
+        /// Its name, or the start of its fingerprint.
+        device: String,
+    },
+    /// Never be asked about this device again.
+    Block { device: String },
+    /// Let a blocked device ask again.
+    Unblock { device: String },
+}
+
+fn parse_nearby(s: &str) -> Result<NearbyMode, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "everyone" | "on" => Ok(NearbyMode::Everyone),
+        "known" | "remembered" => Ok(NearbyMode::Known),
+        "off" | "none" => Ok(NearbyMode::Off),
+        _ => Err("expected everyone, known or off".into()),
+    }
 }
 
 fn parse_on_off(s: &str) -> Result<bool, String> {
@@ -141,12 +194,17 @@ fn parse_code_style(s: &str) -> Result<CodeStyle, String> {
 }
 
 const SUBCOMMANDS: &[&str] = &[
-    "send", "s", "receive", "r", "relay", "config", "tui", "help",
+    "send", "s", "receive", "r", "listen", "nearby", "devices", "relay", "config", "tui", "help",
 ];
 
 /// `rusp 482-913` (or a word code) is shorthand for `rusp receive …`, and a
-/// six-digit code may be typed as two groups: `rusp 482 913`.
+/// six-digit code may be typed as two groups: `rusp 482 913`. `rusp listen`
+/// is `rusp receive --nearby`.
 fn rewrite_args(mut args: Vec<String>) -> Vec<String> {
+    if args.get(1).map(String::as_str) == Some("listen") {
+        args.splice(1..2, ["receive".to_string(), "--nearby".to_string()]);
+        return args;
+    }
     let half = |s: &str| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit());
     let at = match args.get(1).map(String::as_str) {
         Some("receive" | "r") => 2,
@@ -204,18 +262,35 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             rusp_tui::run(settings, settings_path, overrides).await
         }
         Some(Command::Send {
+            to: Some(to),
+            paths,
+            text,
+            ..
+        }) => send_to(&settings, &to, paths, text).await,
+        Some(Command::Send {
             paths,
             text,
             code,
             words,
             qr,
+            to: None,
         }) => send(&settings, &overrides, paths, text, code, words, qr).await,
+        Some(Command::Receive {
+            nearby: true,
+            out,
+            yes,
+            overwrite,
+            ..
+        }) => receive_nearby(&settings, out, yes, overwrite).await,
         Some(Command::Receive {
             code,
             out,
             yes,
             overwrite,
+            nearby: false,
         }) => receive(&settings, &overrides, code, out, yes, overwrite).await,
+        Some(Command::Nearby { wait }) => list_nearby(&settings, wait).await,
+        Some(Command::Devices { action }) => devices(&settings, action),
         Some(Command::Relay {
             listen,
             password,
@@ -234,7 +309,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             lan,
             code,
             download_dir,
-        }) => config(settings, settings_path, cli.net, lan, code, download_dir),
+            name,
+            nearby,
+        }) => config(
+            settings,
+            settings_path,
+            cli.net,
+            ConfigChanges {
+                lan,
+                code,
+                download_dir,
+                name,
+                nearby,
+            },
+        ),
     }
 }
 
@@ -351,7 +439,12 @@ impl EventSink for CliEvents {
                 display,
                 changed,
             } => self.show_code(&code, &display, changed),
-            Event::Peer(_) | Event::Direct { .. } | Event::LinkChanged { .. } => {}
+            Event::Peer(p) => {
+                for line in describe_peer(&p) {
+                    say(bar, line);
+                }
+            }
+            Event::Direct { .. } | Event::LinkChanged { .. } => {}
         }
     }
 }
@@ -370,14 +463,7 @@ async fn send(
     for p in &paths {
         req.add_path(p)?;
     }
-    req.text = match text.as_deref() {
-        Some("-") => {
-            let mut s = String::new();
-            std::io::stdin().read_to_string(&mut s)?;
-            Some(s)
-        }
-        other => other.map(Into::into),
-    };
+    req.text = read_text(text)?;
     if req.is_empty() {
         bail!("nothing to send: give some files or folders, or --text");
     }
@@ -515,6 +601,431 @@ async fn receive(
     Ok(())
 }
 
+fn platform_name(p: Platform) -> &'static str {
+    match p {
+        Platform::Android => "Android",
+        Platform::Windows => "Windows",
+        Platform::Linux => "Linux",
+        Platform::MacOs => "macOS",
+        Platform::Cli => "terminal",
+        Platform::Unknown => "device",
+    }
+}
+
+/// Who is on the other end, and the check number to compare.
+fn describe_peer(p: &PeerView) -> Vec<String> {
+    let platform = platform_name(p.platform);
+    let mut lines = vec![match p.trust {
+        Trust::Remembered => match &p.calls_itself {
+            Some(now) => format!(
+                "✓ {} ({platform}, remembered; now calls itself {now})",
+                p.name
+            ),
+            None => format!("✓ {} ({platform}, remembered)", p.name),
+        },
+        Trust::New => format!("{} ({platform}, a new device)", p.name),
+        Trust::Mismatch => format!(
+            "warning: this isn't the {} you remembered. Its identity is different.",
+            p.name
+        ),
+    }];
+    if let Some(check) = &p.check {
+        lines.push(format!(
+            "Check number: {check} (make sure {} shows the same)",
+            p.name
+        ));
+    }
+    lines
+}
+
+/// This device's Nearby service, hidden until asked to be visible.
+fn nearby_service(settings: &Settings) -> anyhow::Result<(NearbyService, Requests)> {
+    let dir = Settings::default_dir().context("no config directory on this platform")?;
+    let mut cfg = NearbyConfig::new(dir, &settings.device_name(), Platform::Cli);
+    cfg.mode = settings.nearby;
+    NearbyService::start(cfg, Arc::new(SimpleSlot::default())).context("starting Nearby devices")
+}
+
+/// Look for devices nearby for `wait`.
+async fn look(service: &NearbyService, wait: Duration) -> Vec<Device> {
+    let scan = service.scan();
+    tokio::time::sleep(wait).await;
+    scan.devices()
+}
+
+async fn list_nearby(settings: &Settings, wait: u64) -> anyhow::Result<()> {
+    let (service, _) = nearby_service(settings)?;
+    eprintln!("Looking for devices nearby…");
+    let devices = look(&service, Duration::from_secs(wait)).await;
+    if devices.is_empty() {
+        eprintln!(
+            "Nobody nearby has Rusp open. Devices on this network show up while Rusp is open on them."
+        );
+        return Ok(());
+    }
+    for d in devices {
+        println!(
+            "{} {:<32} {}{}",
+            if d.remembered { "✓" } else { " " },
+            d.name,
+            platform_name(d.platform),
+            if d.busy { " · busy" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+/// Which of the devices nearby, by name and key id, `query` names: its
+/// name, the start of its name, or the start of a remembered device's
+/// fingerprint. Exactly one, or an error that says why not.
+///
+/// A remembered device is only ever found by its key id. Any device can
+/// call itself by a remembered device's name, so naming one finds that
+/// device or nothing, and a device that isn't remembered but uses a
+/// remembered name isn't picked.
+fn pick_device(
+    known: &[KnownDevice],
+    devices: &[(&str, KeyId)],
+    query: &str,
+) -> anyhow::Result<usize> {
+    let q = query.trim().to_lowercase();
+    let names = |found: &[usize]| {
+        found
+            .iter()
+            .map(|&i| devices[i].0)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let remembered: Vec<&KnownDevice> = known.iter().filter(|k| k.remembered).collect();
+    let ids: Vec<KeyId> = remembered.iter().filter_map(|k| k.key_id()).collect();
+    let named: Vec<KeyId> = remembered
+        .iter()
+        .filter(|k| {
+            k.goes_by(query) || rusp_core::identity::fingerprint_matches(&k.fingerprint(), query)
+        })
+        .filter_map(|k| k.key_id())
+        .collect();
+    let impostor = |i: usize| {
+        !ids.contains(&devices[i].1) && remembered.iter().any(|k| k.goes_by(devices[i].0))
+    };
+    let found: Vec<usize> = if named.is_empty() {
+        let candidates = || (0..devices.len()).filter(|&i| !impostor(i));
+        let exact: Vec<usize> = candidates()
+            .filter(|&i| devices[i].0.to_lowercase() == q)
+            .collect();
+        if exact.is_empty() {
+            candidates()
+                .filter(|&i| devices[i].0.to_lowercase().starts_with(&q))
+                .collect()
+        } else {
+            exact
+        }
+    } else {
+        (0..devices.len())
+            .filter(|&i| named.contains(&devices[i].1))
+            .collect()
+    };
+    if found.is_empty()
+        && named.is_empty()
+        && let Some(i) =
+            (0..devices.len()).find(|&i| impostor(i) && devices[i].0.to_lowercase().starts_with(&q))
+    {
+        bail!(
+            "the {} nearby isn't the one you remembered: its identity is different",
+            devices[i].0
+        );
+    }
+    match found.as_slice() {
+        [one] => Ok(*one),
+        [] if !named.is_empty() => bail!("{query:?} isn't nearby; is Rusp open on it?"),
+        [] if devices.is_empty() => bail!("nobody nearby has Rusp open"),
+        [] => bail!(
+            "no device nearby is called {query:?}; nearby: {}",
+            names(&(0..devices.len()).collect::<Vec<_>>())
+        ),
+        many => bail!(
+            "{query:?} could be any of {}; be more specific",
+            names(many)
+        ),
+    }
+}
+
+fn read_text(text: Option<String>) -> anyhow::Result<Option<String>> {
+    Ok(match text.as_deref() {
+        Some("-") => {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            Some(s)
+        }
+        other => other.map(Into::into),
+    })
+}
+
+/// Ask a yes/no question; the answer is no unless the user says yes.
+fn confirm(question: &str) -> bool {
+    matches!(
+        prompt(question).map(|a| a.trim().to_lowercase()).as_deref(),
+        Ok("y" | "yes")
+    )
+}
+
+async fn send_to(
+    settings: &Settings,
+    to: &str,
+    paths: Vec<PathBuf>,
+    text: Option<String>,
+) -> anyhow::Result<()> {
+    let mut req = SendRequest::default();
+    for p in &paths {
+        req.add_path(p)?;
+    }
+    req.text = read_text(text)?;
+    if req.is_empty() {
+        bail!("nothing to send: give some files or folders, or --text");
+    }
+    let (service, _) = nearby_service(settings)?;
+    eprintln!("Looking for {to}…");
+    let devices = look(&service, Duration::from_millis(2500)).await;
+    let named: Vec<(&str, KeyId)> = devices
+        .iter()
+        .map(|d| (d.name.as_str(), d.key_id))
+        .collect();
+    let device = &devices[pick_device(&service.known(), &named, to)?];
+    if device.busy {
+        eprintln!("{} looks busy; asking anyway.", device.name);
+    }
+    let events = CliEvents::new(false);
+    events
+        .bar
+        .set_message(format!("Waiting for {} to accept…", device.name));
+    let result = tokio::select! {
+        r = service.send_to(device, req, &events) => r,
+        _ = tokio::signal::ctrl_c() => {
+            events.bar.abandon();
+            bail!("cancelled");
+        }
+    };
+    events.bar.finish_and_clear();
+    let met = result?;
+    eprintln!("Done.");
+    if met.peer.trust == Trust::New
+        && std::io::stdin().is_terminal()
+        && confirm(&format!(
+            "Remember {}? Only if the check numbers matched. [y/N] ",
+            met.peer.name
+        ))
+    {
+        if service.remember(&met)? {
+            eprintln!("Remembered {}.", met.peer.name);
+        } else {
+            eprintln!("Another remembered device has that name; forget it first (`rusp devices`).");
+        }
+    }
+    Ok(())
+}
+
+async fn receive_nearby(
+    settings: &Settings,
+    out: Option<PathBuf>,
+    yes: bool,
+    overwrite: bool,
+) -> anyhow::Result<()> {
+    if settings.nearby == NearbyMode::Off {
+        bail!(
+            "receiving from devices nearby is off; turn it on with `rusp config --nearby everyone`"
+        );
+    }
+    let out_dir = out.unwrap_or_else(|| settings.download_dir());
+    let ropts = ReceiveOptions {
+        out_dir: out_dir.clone(),
+        overwrite,
+    };
+    let (service, mut requests) = nearby_service(settings)?;
+    service
+        .set_visible(true)
+        .context("becoming visible nearby")?;
+    eprintln!(
+        "Visible to devices nearby as {} ({}). Waiting for one to send (Ctrl+C to stop)…",
+        service.name(),
+        service.fingerprint()
+    );
+    if settings.nearby == NearbyMode::Known {
+        eprintln!(
+            "Only devices you remembered can send (`rusp config --nearby everyone` lets anyone ask)."
+        );
+    }
+    loop {
+        let request = tokio::select! {
+            r = requests.next() => r.context("Nearby devices stopped")?,
+            _ = tokio::signal::ctrl_c() => bail!("stopped"),
+        };
+        let events = CliEvents::new(false);
+        let bar = events.bar.clone();
+        // Set once the question was answered here, rather than given up on.
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answered2 = Arc::clone(&answered);
+        let decide = move |incoming: Incoming| async move {
+            let trust = incoming.peer.as_ref().map(|p| p.trust);
+            let name = incoming.peer.map(|p| p.name).unwrap_or_default();
+            if yes && trust == Some(Trust::Remembered) {
+                describe_offer(&incoming.offer);
+                return Decision::from(true);
+            }
+            let shown = !bar.is_hidden();
+            bar.set_draw_target(ProgressDrawTarget::hidden());
+            if shown {
+                let _ = console::Term::stderr().clear_line();
+            }
+            let offer = incoming.offer;
+            let decision = tokio::task::spawn_blocking(move || {
+                describe_offer(&offer);
+                let accept = confirm("Accept? [y/N] ");
+                answered2.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !accept {
+                    return Decision::default();
+                }
+                let remember = trust == Some(Trust::New)
+                    && confirm(&format!(
+                        "Remember {name} once it's done? Only if the check numbers match. [y/N] "
+                    ));
+                Decision {
+                    accept: true,
+                    remember,
+                    block: false,
+                }
+            })
+            .await
+            .unwrap_or_default();
+            if shown {
+                bar.set_draw_target(ProgressDrawTarget::stderr());
+            }
+            decision
+        };
+        let result = tokio::select! {
+            r = request.receive(&ropts, &events, decide) => r,
+            _ = tokio::signal::ctrl_c() => {
+                events.bar.abandon();
+                bail!("cancelled (partial files are kept and will resume next time)");
+            }
+        };
+        events.bar.finish_and_clear();
+        let summary = match result {
+            // A clear no: keep waiting for someone else. A question left
+            // unanswered still waits for a line on stdin, so that ends here.
+            Err(rusp_core::Error::Declined(_))
+                if answered.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                eprintln!("Declined. Still waiting…");
+                continue;
+            }
+            r => r?,
+        };
+        if !summary.files.is_empty() {
+            eprintln!(
+                "Received {} file{} ({}) into {}",
+                summary.files.len(),
+                if summary.files.len() == 1 { "" } else { "s" },
+                format_bytes(summary.bytes),
+                out_dir.display()
+            );
+        }
+        if let Some(text) = summary.text {
+            println!("{text}");
+        }
+        return Ok(());
+    }
+}
+
+/// Remembered devices whose name or fingerprint `query` gives, exactly one.
+fn pick_known<'a>(known: &'a KnownDevices, query: &str) -> anyhow::Result<&'a KnownDevice> {
+    match known.search(query).as_slice() {
+        [one] => Ok(one),
+        [] => bail!("no remembered device is called {query:?} (see `rusp devices`)"),
+        many => bail!(
+            "{query:?} could be any of {}; give more of the fingerprint",
+            many.iter()
+                .map(|d| d.display_name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn devices(settings: &Settings, action: Option<DevicesAction>) -> anyhow::Result<()> {
+    let dir = Settings::default_dir().context("no config directory on this platform")?;
+    let mut known = KnownDevices::load(&dir).context("reading the remembered devices")?;
+    let change =
+        |known: &mut KnownDevices, query: &str, f: &dyn Fn(&mut KnownDevices, &[u8; 32])| {
+            let d = pick_known(known, query)?;
+            let (key, name) = (
+                d.public_key().context("a damaged entry")?,
+                d.display_name().to_string(),
+            );
+            f(known, &key);
+            known.save()?;
+            anyhow::Ok(name)
+        };
+    match action.unwrap_or(DevicesAction::List) {
+        DevicesAction::List => {
+            let me = rusp_core::identity::Identity::load_or_create(&dir)?;
+            println!(
+                "This device: {} ({})",
+                settings.device_name(),
+                me.fingerprint()
+            );
+            if known.list().is_empty() {
+                println!("No remembered devices yet. Say yes to \"Remember?\" after a transfer.");
+            }
+            for d in known.list() {
+                let mut notes = Vec::new();
+                if d.blocked {
+                    notes.push("blocked".to_string());
+                }
+                if d.auto_accept {
+                    notes.push("accepts automatically".into());
+                }
+                if d.display_name() != d.name {
+                    notes.push(format!("calls itself {}", d.name));
+                }
+                println!(
+                    "{} {:<32} {}{}",
+                    if d.remembered && !d.blocked {
+                        "✓"
+                    } else {
+                        " "
+                    },
+                    d.display_name(),
+                    d.fingerprint(),
+                    if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  ({})", notes.join(", "))
+                    }
+                );
+            }
+        }
+        DevicesAction::Forget { device } => {
+            let name = change(&mut known, &device, &|k, key| {
+                k.forget(key);
+            })?;
+            eprintln!("Forgot {name}.");
+        }
+        DevicesAction::Block { device } => {
+            let name = change(&mut known, &device, &|k, key| {
+                k.block(key, "", Platform::Unknown)
+            })?;
+            eprintln!("Blocked {name}: it is told this device is busy.");
+        }
+        DevicesAction::Unblock { device } => {
+            let name = change(&mut known, &device, &|k, key| {
+                k.unblock(key);
+            })?;
+            eprintln!("Unblocked {name}.");
+        }
+    }
+    Ok(())
+}
+
 fn describe_offer(offer: &Offer) {
     if !offer.files.is_empty() {
         eprintln!(
@@ -578,20 +1089,36 @@ async fn relay(listen: Vec<String>, cfg: RelayConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What `rusp config` was asked to change.
+struct ConfigChanges {
+    lan: Option<bool>,
+    code: Option<CodeStyle>,
+    download_dir: Option<PathBuf>,
+    name: Option<String>,
+    nearby: Option<NearbyMode>,
+}
+
 fn config(
     mut settings: Settings,
     path: Option<PathBuf>,
     net: NetArgs,
-    lan: Option<bool>,
-    code: Option<CodeStyle>,
-    download_dir: Option<PathBuf>,
+    c: ConfigChanges,
 ) -> anyhow::Result<()> {
+    let ConfigChanges {
+        lan,
+        code,
+        download_dir,
+        name,
+        nearby,
+    } = c;
     let path = path.context("no config directory on this platform")?;
     let changed = net.relay.is_some()
         || net.relay_pass.is_some()
         || lan.is_some()
         || code.is_some()
-        || download_dir.is_some();
+        || download_dir.is_some()
+        || name.is_some()
+        || nearby.is_some();
     if let Some(r) = net.relay {
         settings.relay = Some(r).filter(|r| !r.trim().is_empty());
     }
@@ -606,6 +1133,13 @@ fn config(
     }
     if let Some(d) = download_dir {
         settings.download_dir = Some(std::path::absolute(&d).unwrap_or(d));
+    }
+    if let Some(n) = name {
+        settings.device_name =
+            Some(rusp_core::identity::sanitize_name(&n)).filter(|n| !n.is_empty());
+    }
+    if let Some(n) = nearby {
+        settings.nearby = n;
     }
     if changed {
         settings.save(&path)?;
@@ -629,6 +1163,15 @@ fn config(
     println!("lan discovery  {}", if settings.lan { "on" } else { "off" });
     println!("codes          {}", settings.code_style);
     println!("download dir   {}", settings.download_dir().display());
+    println!("device name    {}", settings.device_name());
+    println!(
+        "nearby         {}",
+        match settings.nearby {
+            NearbyMode::Everyone => "everyone (asks every time)",
+            NearbyMode::Known => "known (only remembered devices)",
+            NearbyMode::Off => "off",
+        }
+    );
     println!("config file    {}", path.display());
     Ok(())
 }
@@ -677,9 +1220,100 @@ mod tests {
             "rusp 4821 913",
             "rusp config --lan off",
             "rusp tui",
+            "rusp nearby",
+            "rusp devices forget phone",
         ] {
             assert_eq!(rewrite_args(args(line)), args(line), "{line}");
         }
+    }
+
+    #[test]
+    fn listen_is_receive_nearby() {
+        assert_eq!(
+            rewrite_args(args("rusp listen -y")),
+            args("rusp receive --nearby -y")
+        );
+        let cli = Cli::try_parse_from(rewrite_args(args("rusp listen"))).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Receive { nearby: true, .. })
+        ));
+        assert!(Cli::try_parse_from(args("rusp receive --nearby 482913")).is_err());
+        assert!(Cli::try_parse_from(args("rusp send --to phone --words 3 a")).is_err());
+    }
+
+    #[test]
+    fn devices_are_picked_by_name_or_fingerprint() {
+        let mut known = KnownDevices::in_memory();
+        known.remember(&[7; 32], "Phone", Platform::Android, None);
+        let fingerprint = known.list()[0].fingerprint();
+        let phone_id = known.list()[0].key_id().unwrap();
+        let devices = [
+            ("Viswe's Phone", phone_id),
+            ("Viswe's PC", [2; 8]),
+            ("thinkpad", [3; 8]),
+        ];
+        let pick = |q: &str| pick_device(known.list(), &devices, q).map(|i| devices[i].0);
+        assert_eq!(pick("thinkpad").unwrap(), "thinkpad");
+        assert_eq!(pick("THINK").unwrap(), "thinkpad");
+        // An exact name wins over names it starts.
+        assert_eq!(pick("viswe's pc").unwrap(), "Viswe's PC");
+        assert_eq!(pick(&fingerprint[..7]).unwrap(), "Viswe's Phone");
+        let err = pick("viswe").unwrap_err().to_string();
+        assert!(
+            err.contains("Viswe's Phone") && err.contains("Viswe's PC"),
+            "{err}"
+        );
+        assert!(pick("laptop").unwrap_err().to_string().contains("thinkpad"));
+        assert!(pick_device(&[], &[], "x").is_err());
+    }
+
+    #[test]
+    fn a_remembered_name_finds_only_the_remembered_device() {
+        let mut known = KnownDevices::in_memory();
+        known.remember(&[8; 32], "Bob's Phone", Platform::Android, None);
+        let bob = known.list()[0].key_id().unwrap();
+        // Bob's phone is away, and another device has taken its name.
+        let impostor = [("Bob's Phone", [9; 8]), ("thinkpad", [3; 8])];
+        let err = pick_device(known.list(), &impostor, "bob's phone").unwrap_err();
+        assert!(err.to_string().contains("isn't nearby"), "{err}");
+        let err = pick_device(known.list(), &impostor, "bob").unwrap_err();
+        assert!(err.to_string().contains("identity is different"), "{err}");
+        // With the real one back, it is the one picked.
+        let both = [("Bob's Phone", [9; 8]), ("Bob's Phone", bob)];
+        assert_eq!(pick_device(known.list(), &both, "Bob's Phone").unwrap(), 1);
+        assert_eq!(pick_device(known.list(), &both, "bob").unwrap(), 1);
+    }
+
+    #[test]
+    fn nearby_modes_parse() {
+        assert_eq!(parse_nearby("Everyone"), Ok(NearbyMode::Everyone));
+        assert_eq!(parse_nearby("known"), Ok(NearbyMode::Known));
+        assert_eq!(parse_nearby("off"), Ok(NearbyMode::Off));
+        assert!(parse_nearby("friends").is_err());
+    }
+
+    #[test]
+    fn peers_are_described_with_their_check_number() {
+        let mut p = PeerView {
+            name: "Bob's Phone".into(),
+            platform: Platform::Android,
+            trust: Trust::New,
+            check: Some("418 207".into()),
+            calls_itself: None,
+        };
+        assert_eq!(
+            describe_peer(&p),
+            [
+                "Bob's Phone (Android, a new device)",
+                "Check number: 418 207 (make sure Bob's Phone shows the same)"
+            ]
+        );
+        p.trust = Trust::Mismatch;
+        assert!(describe_peer(&p)[0].starts_with("warning: this isn't the Bob's Phone"));
+        p.trust = Trust::Remembered;
+        p.check = None;
+        assert_eq!(describe_peer(&p), ["✓ Bob's Phone (Android, remembered)"]);
     }
 
     #[test]

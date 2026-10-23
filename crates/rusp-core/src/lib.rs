@@ -9,6 +9,9 @@
 //! - [`lan`]: direct connections on the local network, found with a UDP broadcast.
 //! - [`transfer`]: the send/receive state machines that frontends (CLI, TUI, app) drive.
 //! - [`direct`]: the messages that set up a direct Wi-Fi link between the devices.
+//! - [`identity`]: this device's long-term key and name, and the devices it remembers.
+//! - [`nearby`]: finding devices on the local network that have Rusp open, and
+//!   sending to them without a code.
 
 pub mod code;
 pub mod config;
@@ -16,7 +19,9 @@ pub mod crypto;
 pub mod direct;
 pub mod error;
 pub mod events;
+pub mod identity;
 pub mod lan;
+pub mod nearby;
 pub mod protocol;
 pub mod relay;
 pub mod session;
@@ -27,8 +32,9 @@ mod util;
 pub use code::{Code, CodeStyle};
 pub use config::{Overrides, Settings};
 pub use error::{Error, Result};
-pub use events::{Event, EventSink, PeerView, Via};
-pub use protocol::{FileMeta, Offer};
+pub use events::{Event, EventSink, PeerView, Trust, Via};
+pub use nearby::{NearbyMode, NearbyService};
+pub use protocol::{FileMeta, Offer, Platform};
 pub use session::Link;
 pub use transfer::{
     Decision, Incoming, ReceiveOptions, ReceiveSummary, SendItem, SendRequest, Source, receive,

@@ -3,15 +3,18 @@
 
 #[cfg(target_os = "android")]
 mod android;
+mod nearby;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use rusp_core::nearby::{Device, NearbyMode, NearbyService, Prober};
+use rusp_core::transfer::Decision;
 use rusp_core::{
-    Code, CodeStyle, Event, Incoming, Offer, ReceiveOptions, ReceiveSummary, SendRequest, Settings,
-    Source, Via,
+    Code, CodeStyle, Event, Incoming, Offer, Platform, ReceiveOptions, ReceiveSummary, SendRequest,
+    Settings, Source, Trust, Via,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -74,12 +77,43 @@ impl From<&Offer> for OfferView {
     }
 }
 
+/// The device on the other end of a Nearby transfer.
+#[derive(Serialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct PeerView {
+    name: String,
+    platform: Platform,
+    trust: Trust,
+    /// Shown on both screens until the device is remembered.
+    check: Option<String>,
+    /// What a remembered device calls itself now, if that changed.
+    calls_itself: Option<String>,
+}
+
+impl From<&rusp_core::PeerView> for PeerView {
+    fn from(p: &rusp_core::PeerView) -> Self {
+        PeerView {
+            name: p.name.clone(),
+            platform: p.platform,
+            trust: p.trust,
+            check: p.check.clone(),
+            calls_itself: p.calls_itself.clone(),
+        }
+    }
+}
+
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 struct Status {
     phase: Phase,
     sending: bool,
     code: Option<String>,
+    /// Who is on the other end, for a Nearby transfer.
+    peer: Option<PeerView>,
+    /// Sending to a nearby device: its id in the list.
+    to: Option<String>,
+    /// Sending: remember the device once the transfer finishes.
+    remember: bool,
     message: String,
     /// How the two sides are connected, once they are.
     via: Option<String>,
@@ -114,6 +148,64 @@ struct SettingsView {
     lan: bool,
     download_dir: String,
     code_style: CodeStyle,
+    /// Empty: the default name.
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    nearby: NearbyMode,
+}
+
+/// A device in the Nearby list.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct DeviceView {
+    id: String,
+    name: String,
+    platform: Platform,
+    remembered: bool,
+    busy: bool,
+}
+
+impl From<&Device> for DeviceView {
+    fn from(d: &Device) -> Self {
+        DeviceView {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            platform: d.platform,
+            remembered: d.remembered,
+            busy: d.busy,
+        }
+    }
+}
+
+/// This device, as others nearby see it.
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct MeView {
+    name: String,
+    fingerprint: String,
+    visible: bool,
+    /// Windows: the network is Public, so others can't send to this PC.
+    public_network: bool,
+    /// Why Nearby devices don't work at all, if they don't.
+    unavailable: Option<String>,
+}
+
+/// A remembered or blocked device, in Settings.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct RememberedView {
+    /// Its key, hex.
+    id: String,
+    /// The user's name for it, or its own.
+    name: String,
+    /// What it calls itself.
+    own_name: String,
+    platform: Platform,
+    fingerprint: String,
+    remembered: bool,
+    blocked: bool,
+    auto_accept: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -123,6 +215,9 @@ struct Snapshot {
     picked: Vec<PickedView>,
     settings: SettingsView,
     mobile: bool,
+    devices: Vec<DeviceView>,
+    me: MeView,
+    remembered: Vec<RememberedView>,
 }
 
 // ---------------------------------------------------------------------------
@@ -146,7 +241,7 @@ struct Inner {
     picked: Vec<Picked>,
     status: Status,
     task: Option<tauri::async_runtime::JoinHandle<()>>,
-    decision: Option<oneshot::Sender<bool>>,
+    decision: Option<oneshot::Sender<Decision>>,
     /// Bumped on every new transfer and on cancel, so stale events are ignored.
     generation: u64,
     samples: VecDeque<(Instant, u64)>,
@@ -155,12 +250,57 @@ struct Inner {
     download_dir: PathBuf,
     /// Shared into the app and not yet picked up by the UI.
     shared: SharedView,
+    /// Nearby devices, which outlive any one transfer.
+    nearby: Option<NearbyService>,
+    nearby_error: Option<String>,
+    /// Updates `devices` while the Send screen is open.
+    scan: Option<tauri::async_runtime::JoinHandle<()>>,
+    prober: Option<Prober>,
+    devices: Vec<Device>,
+    /// The device the last nearby send went to, to send to again.
+    target: Option<Device>,
+    /// A nearby device holds the transfer slot while it connects.
+    reserved: bool,
+    public_network: bool,
+    /// Android: held while this device is visible.
+    #[cfg(target_os = "android")]
+    visible_lock: Option<android::MulticastLock>,
 }
 
 struct AppState(Mutex<Inner>);
 
 fn snapshot(inner: &Inner) -> Snapshot {
     let s = &inner.settings;
+    let me = match &inner.nearby {
+        Some(n) => MeView {
+            name: n.name(),
+            fingerprint: n.fingerprint(),
+            visible: n.is_visible(),
+            public_network: inner.public_network,
+            unavailable: None,
+        },
+        None => MeView {
+            unavailable: inner.nearby_error.clone(),
+            ..MeView::default()
+        },
+    };
+    let remembered = inner
+        .nearby
+        .as_ref()
+        .map(|n| n.known())
+        .unwrap_or_default()
+        .iter()
+        .map(|d| RememberedView {
+            id: d.key.clone(),
+            name: d.display_name().to_string(),
+            own_name: d.name.clone(),
+            platform: d.platform,
+            fingerprint: d.fingerprint(),
+            remembered: d.remembered,
+            blocked: d.blocked,
+            auto_accept: d.auto_accept,
+        })
+        .collect();
     Snapshot {
         status: inner.status.clone(),
         picked: inner.picked.iter().map(|p| p.view.clone()).collect(),
@@ -170,8 +310,13 @@ fn snapshot(inner: &Inner) -> Snapshot {
             lan: s.lan,
             download_dir: inner.download_dir.display().to_string(),
             code_style: s.code_style,
+            device_name: s.device_name.clone().unwrap_or_default(),
+            nearby: s.nearby,
         },
         mobile: MOBILE,
+        devices: inner.devices.iter().map(DeviceView::from).collect(),
+        me,
+        remembered,
     }
 }
 
@@ -209,7 +354,10 @@ fn notice(st: &Status) -> Notice {
                 _ => "A message".into(),
             };
             Notice {
-                title: "Incoming transfer".into(),
+                title: match &st.peer {
+                    Some(p) => format!("From {}", p.name),
+                    None => "Incoming transfer".into(),
+                },
                 text: format!("{what} — open Rusp to accept"),
                 percent: None,
             }
@@ -235,10 +383,12 @@ fn notice(st: &Status) -> Notice {
             }
         }
         _ => Notice {
-            title: match &st.code {
-                Some(code) if st.sending && st.phase == Phase::Waiting => {
+            title: match (&st.code, &st.peer) {
+                (Some(code), _) if st.sending && st.phase == Phase::Waiting => {
                     format!("Sending · code {code}")
                 }
+                (_, Some(p)) if st.sending => format!("Sending to {}", p.name),
+                (_, Some(p)) => format!("Receiving from {}", p.name),
                 _ => verb.into(),
             },
             text: st.message.clone(),
@@ -295,6 +445,12 @@ fn apply_event(inner: &mut Inner, ev: Event) {
             st.offer = None;
             st.message = "The sender cancelled".into();
         }
+        Event::Peer(p) => {
+            if st.sending && st.phase == Phase::Waiting {
+                st.message = format!("Waiting for {} to accept…", p.name);
+            }
+            st.peer = Some(PeerView::from(&p));
+        }
         Event::Started { files, total } => {
             st.phase = Phase::Transferring;
             st.files = files;
@@ -323,7 +479,7 @@ fn apply_event(inner: &mut Inner, ev: Event) {
         }
         Event::FileDone { .. } => st.files_done += 1,
         Event::Finished => {}
-        Event::Peer(_) | Event::Direct { .. } | Event::LinkChanged { .. } => {}
+        Event::Direct { .. } | Event::LinkChanged { .. } => {}
     }
 }
 
@@ -368,6 +524,25 @@ fn finish(app: &AppHandle, generation: u64, result: rusp_core::Result<Option<Rec
 // ---------------------------------------------------------------------------
 // Platform bits
 // ---------------------------------------------------------------------------
+
+/// Show the offer and wait for the user's answer.
+async fn ask(app: AppHandle, generation: u64, incoming: Incoming) -> Decision {
+    let (tx, rx) = oneshot::channel();
+    let from_device = incoming.peer.is_some();
+    update(&app, generation, |inner| {
+        inner.decision = Some(tx);
+        inner.status.phase = Phase::Offer;
+        inner.status.offer = Some(OfferView::from(&incoming.offer));
+        if let Some(p) = &incoming.peer {
+            inner.status.peer = Some(PeerView::from(p));
+        }
+        inner.status.message = "Incoming transfer".into();
+    });
+    if from_device {
+        nearby::attention(&app);
+    }
+    rx.await.unwrap_or_default()
+}
 
 fn settings_path(app: &AppHandle) -> Option<PathBuf> {
     if MOBILE {
@@ -692,14 +867,16 @@ fn remove_picked(app: AppHandle, state: State<AppState>, index: usize) {
     publish(&app);
 }
 
-#[tauri::command]
-async fn start_send(app: AppHandle, text: Option<String>) -> Result<(), String> {
-    // Walking picked folders can take a while: do it off the main thread.
+const RUNNING: &str = "A transfer is already running.";
+
+/// The picked files and `text` as a request. Walking picked folders can take
+/// a while, so it happens off the main thread.
+async fn build_request(app: &AppHandle, text: Option<String>) -> Result<SendRequest, String> {
     let picked: Vec<(PickedView, PickedSource)> = {
         let state = app.state::<AppState>();
         let inner = state.0.lock().unwrap();
-        if inner.task.is_some() {
-            return Err("A transfer is already running.".into());
+        if nearby::busy(&inner) {
+            return Err(RUNNING.into());
         }
         inner
             .picked
@@ -731,14 +908,19 @@ async fn start_send(app: AppHandle, text: Option<String>) -> Result<(), String> 
     if req.is_empty() {
         return Err("Add some files or type a message first.".into());
     }
+    Ok(req)
+}
 
+#[tauri::command]
+async fn start_send(app: AppHandle, text: Option<String>) -> Result<(), String> {
+    let req = build_request(&app, text).await?;
     let state = app.state::<AppState>();
     let mut inner = state.0.lock().unwrap();
-    if inner.task.is_some() {
-        return Err("A transfer is already running.".into());
+    if nearby::busy(&inner) {
+        return Err(RUNNING.into());
     }
     #[cfg(target_os = "android")]
-    android::acquire_multicast_lock(&app);
+    let lock = android::MulticastLock::acquire();
     let opts = inner.settings.options();
     let style = inner.settings.code_style;
     inner.generation += 1;
@@ -753,6 +935,9 @@ async fn start_send(app: AppHandle, text: Option<String>) -> Result<(), String> 
     };
     let app2 = app.clone();
     inner.task = Some(tauri::async_runtime::spawn(async move {
+        // Broadcast discovery needs it until the receiver has connected.
+        #[cfg(target_os = "android")]
+        let _lock = lock;
         let sink_app = app2.clone();
         let sink = move |e: Event| update(&sink_app, generation, |inner| apply_event(inner, e));
         let r = rusp_core::send_with_new_code(&opts, style, req, &sink).await;
@@ -763,12 +948,81 @@ async fn start_send(app: AppHandle, text: Option<String>) -> Result<(), String> 
     Ok(())
 }
 
+/// Send the picked files and `text` to a device in the Nearby list.
+#[tauri::command]
+async fn start_send_to(
+    app: AppHandle,
+    instance: String,
+    text: Option<String>,
+) -> Result<(), String> {
+    let (device, service) = {
+        let state = app.state::<AppState>();
+        let inner = state.0.lock().unwrap();
+        let device = inner
+            .devices
+            .iter()
+            .chain(&inner.target)
+            .find(|d| d.id == instance)
+            .cloned()
+            .ok_or("That device isn't nearby any more.")?;
+        let service = inner
+            .nearby
+            .clone()
+            .ok_or("Nearby devices are unavailable.")?;
+        (device, service)
+    };
+    let req = build_request(&app, text).await?;
+    let state = app.state::<AppState>();
+    let mut inner = state.0.lock().unwrap();
+    if nearby::busy(&inner) {
+        return Err(RUNNING.into());
+    }
+    inner.generation += 1;
+    let generation = inner.generation;
+    inner.samples.clear();
+    inner.target = Some(device.clone());
+    inner.status = Status {
+        phase: Phase::Waiting,
+        sending: true,
+        to: Some(device.id.clone()),
+        message: format!("Connecting to {}…", device.name),
+        peer: Some(PeerView {
+            name: device.name.clone(),
+            platform: device.platform,
+            trust: if device.remembered {
+                Trust::Remembered
+            } else {
+                Trust::New
+            },
+            check: None,
+            calls_itself: None,
+        }),
+        ..Default::default()
+    };
+    let app2 = app.clone();
+    inner.task = Some(tauri::async_runtime::spawn(async move {
+        let sink_app = app2.clone();
+        let sink = move |e: Event| update(&sink_app, generation, |inner| apply_event(inner, e));
+        let r = service.send_to(&device, req, &sink).await;
+        if let Ok(met) = &r {
+            let remember = app2.state::<AppState>().0.lock().unwrap().status.remember;
+            if remember && let Err(e) = service.remember(met) {
+                tracing::warn!("could not remember {}: {e}", met.peer.name);
+            }
+        }
+        finish(&app2, generation, r.map(|_| None));
+    }));
+    drop(inner);
+    publish(&app);
+    Ok(())
+}
+
 #[tauri::command]
 fn start_receive(app: AppHandle, state: State<AppState>, code: String) -> Result<(), String> {
     let code = Code::parse(&code).map_err(|e| e.to_string())?;
     let mut inner = state.0.lock().unwrap();
-    if inner.task.is_some() {
-        return Err("A transfer is already running.".into());
+    if nearby::busy(&inner) {
+        return Err(RUNNING.into());
     }
     let out_dir = inner.download_dir.clone();
     std::fs::create_dir_all(&out_dir)
@@ -789,17 +1043,8 @@ fn start_receive(app: AppHandle, state: State<AppState>, code: String) -> Result
     inner.task = Some(tauri::async_runtime::spawn(async move {
         let sink_app = app2.clone();
         let sink = move |e: Event| update(&sink_app, generation, |inner| apply_event(inner, e));
-        let offer_app = app2.clone();
-        let decide = move |incoming: Incoming| async move {
-            let (tx, rx) = oneshot::channel();
-            update(&offer_app, generation, |inner| {
-                inner.decision = Some(tx);
-                inner.status.phase = Phase::Offer;
-                inner.status.offer = Some(OfferView::from(&incoming.offer));
-                inner.status.message = "Incoming transfer".into();
-            });
-            rx.await.unwrap_or(false)
-        };
+        let ask_app = app2.clone();
+        let decide = move |incoming| ask(ask_app, generation, incoming);
         let ropts = ReceiveOptions {
             out_dir,
             overwrite: false,
@@ -812,13 +1057,19 @@ fn start_receive(app: AppHandle, state: State<AppState>, code: String) -> Result
     Ok(())
 }
 
+/// Answer the offer. `remember` and `block` only mean something for a
+/// device nearby.
 #[tauri::command]
-fn respond(app: AppHandle, state: State<AppState>, accept: bool) {
+fn respond(app: AppHandle, state: State<AppState>, accept: bool, remember: bool, block: bool) {
     {
         let mut inner = state.0.lock().unwrap();
         if let Some(tx) = inner.decision.take() {
-            let _ = tx.send(accept);
-            if accept {
+            let _ = tx.send(Decision {
+                accept,
+                remember,
+                block,
+            });
+            if accept && !block {
                 inner.status.phase = Phase::Transferring;
                 inner.status.message = "Starting…".into();
             }
@@ -862,7 +1113,7 @@ fn save_settings(
     state: State<AppState>,
     settings: SettingsView,
 ) -> Result<(), String> {
-    let saved = {
+    let (saved, service, name, mode) = {
         let mut inner = state.0.lock().unwrap();
         let opt = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
         let mut new = Settings {
@@ -874,22 +1125,137 @@ fn save_settings(
                 CodeStyle::Words(n) => CodeStyle::Words(n.clamp(2, 8)),
                 digits => digits,
             },
+            device_name: Some(rusp_core::identity::sanitize_name(&settings.device_name))
+                .filter(|n| !n.is_empty()),
+            nearby: settings.nearby,
         };
         if !MOBILE {
             new.download_dir = opt(&settings.download_dir).map(PathBuf::from);
         }
         inner.download_dir = resolve_download_dir(&app, &new);
+        let name = nearby::device_name(&new);
+        let mode = new.nearby;
         inner.settings = new;
-        match &inner.settings_path {
+        let saved = match &inner.settings_path {
             Some(p) => inner
                 .settings
                 .save(p)
                 .map_err(|e| format!("Could not save settings: {e}")),
             None => Ok(()),
-        }
+        };
+        (saved, inner.nearby.clone(), name, mode)
     };
+    // Outside the lock: hiding says bye, and showing announces the new name.
+    if let Some(service) = service {
+        service.set_name(&name);
+        if let Err(e) = service.set_mode(mode) {
+            tracing::warn!("can't be visible to nearby devices: {e}");
+        }
+        // Settings are saved on screen; on Android this keeps the
+        // multicast lock in step with whether the phone is visible.
+        nearby::foreground(&app, true);
+    }
     publish(&app);
     saved
+}
+
+/// Look for nearby devices while the Send screen is open.
+#[tauri::command]
+fn scan_nearby(app: AppHandle, on: bool) {
+    nearby::scan(&app, on);
+}
+
+/// Whether the app is on screen. Android is only visible to devices nearby
+/// meanwhile, and nothing scans while it is hidden.
+#[tauri::command]
+fn nearby_active(app: AppHandle, on: bool) {
+    nearby::foreground(&app, on);
+}
+
+/// "Add by address": ask one address directly, for networks that drop
+/// broadcasts.
+#[tauri::command]
+fn probe_nearby(state: State<AppState>, address: String) -> Result<(), String> {
+    let inner = state.0.lock().unwrap();
+    let (Some(service), Some(prober)) = (&inner.nearby, &inner.prober) else {
+        return Err("Open the Send screen to look for devices.".into());
+    };
+    let addr = rusp_core::nearby::parse_address(&address, service.presence_port())
+        .ok_or("Type an address like 192.168.1.20.")?;
+    prober.probe(addr);
+    Ok(())
+}
+
+/// Sending: remember the device once the transfer finishes.
+#[tauri::command]
+fn set_remember(app: AppHandle, state: State<AppState>, on: bool) {
+    state.0.lock().unwrap().status.remember = on;
+    publish(&app);
+}
+
+/// Change a remembered or blocked device, by its key.
+fn change_device(
+    app: &AppHandle,
+    id: &str,
+    f: impl FnOnce(&mut rusp_core::identity::KnownDevices, &[u8; 32]),
+) -> Result<(), String> {
+    let service = app.state::<AppState>().0.lock().unwrap().nearby.clone();
+    let service = service.ok_or("Nearby devices are unavailable.")?;
+    service
+        .update_known(|k| {
+            let key = k
+                .list()
+                .iter()
+                .find(|d| d.key == id)
+                .and_then(|d| d.public_key());
+            if let Some(key) = key {
+                f(k, &key);
+            }
+        })
+        .map_err(|e| format!("Could not save: {e}"))?;
+    publish(app);
+    Ok(())
+}
+
+#[tauri::command]
+fn rename_device(app: AppHandle, id: String, name: String) -> Result<(), String> {
+    change_device(&app, &id, |k, key| {
+        k.rename(key, &name);
+    })
+}
+
+#[tauri::command]
+fn forget_device(app: AppHandle, id: String) -> Result<(), String> {
+    change_device(&app, &id, |k, key| {
+        k.forget(key);
+    })
+}
+
+#[tauri::command]
+fn block_device(app: AppHandle, id: String, on: bool) -> Result<(), String> {
+    change_device(&app, &id, |k, key| {
+        if on {
+            k.block(key, "", Platform::Unknown);
+        } else {
+            k.unblock(key);
+        }
+    })
+}
+
+#[tauri::command]
+fn auto_accept_device(app: AppHandle, id: String, on: bool) -> Result<(), String> {
+    change_device(&app, &id, |k, key| {
+        k.set_auto_accept(key, on);
+    })
+}
+
+/// Windows: the page where a network's Public or Private profile is set.
+#[tauri::command]
+fn open_network_settings(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url("ms-settings:network-status", None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -923,12 +1289,24 @@ pub fn run() {
                 .and_then(|p| Settings::load(p).ok())
                 .unwrap_or_default();
             let download_dir = resolve_download_dir(handle, &settings);
+            // The device's key and remembered devices sit beside the settings.
+            let dir = settings_path
+                .as_deref()
+                .and_then(|p| p.parent())
+                .map(PathBuf::from);
             app.manage(AppState(Mutex::new(Inner {
                 settings,
                 settings_path,
                 download_dir,
                 ..Default::default()
             })));
+            match dir {
+                Some(dir) => nearby::start(handle, dir),
+                None => {
+                    app.state::<AppState>().0.lock().unwrap().nearby_error =
+                        Some("no place to keep this device's key".into());
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -939,6 +1317,7 @@ pub fn run() {
             take_shared,
             remove_picked,
             start_send,
+            start_send_to,
             start_receive,
             respond,
             cancel,
@@ -946,6 +1325,15 @@ pub fn run() {
             save_settings,
             pick_download_dir,
             open_downloads,
+            scan_nearby,
+            nearby_active,
+            probe_nearby,
+            set_remember,
+            rename_device,
+            forget_device,
+            block_device,
+            auto_accept_device,
+            open_network_settings,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the Rusp app")
@@ -1025,6 +1413,47 @@ mod tests {
             text: None,
         });
         assert_eq!(notice(&st).text, "2 files, 2.0 KiB — open Rusp to accept");
+        assert_eq!(notice(&st).title, "Incoming transfer");
+
+        // A device nearby is named.
+        st.peer = Some(PeerView {
+            name: "Viswe's PC".into(),
+            platform: Platform::Windows,
+            trust: Trust::New,
+            check: Some("418 207".into()),
+            calls_itself: None,
+        });
+        assert_eq!(notice(&st).title, "From Viswe's PC");
+        st.phase = Phase::Waiting;
+        st.sending = true;
+        st.code = None;
+        assert_eq!(notice(&st).title, "Sending to Viswe's PC");
+    }
+
+    #[test]
+    fn the_peer_event_names_who_is_waited_for() {
+        let mut inner = Inner::default();
+        inner.status.phase = Phase::Waiting;
+        inner.status.sending = true;
+        apply_event(
+            &mut inner,
+            Event::Peer(rusp_core::PeerView {
+                name: "Bob's Phone".into(),
+                platform: Platform::Android,
+                trust: Trust::New,
+                check: Some("418 207".into()),
+                calls_itself: None,
+            }),
+        );
+        assert_eq!(inner.status.message, "Waiting for Bob's Phone to accept…");
+        let peer = inner.status.peer.as_ref().unwrap();
+        assert_eq!(peer.check.as_deref(), Some("418 207"));
+        let json = serde_json::to_value(snapshot(&inner)).unwrap();
+        assert_eq!(json["status"]["peer"]["trust"], "new");
+        assert_eq!(json["status"]["peer"]["platform"], "android");
+        assert_eq!(json["status"]["peer"]["check"], "418 207");
+        assert_eq!(json["settings"]["nearby"], "everyone");
+        assert!(json["devices"].as_array().unwrap().is_empty());
     }
 
     #[test]

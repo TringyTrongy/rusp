@@ -313,15 +313,39 @@ async fn send_with(
     send_session(link, req, events).await
 }
 
-/// Offer `req` over an authenticated link and send it once accepted.
+/// Offer `req` over an authenticated link and send it once accepted. On a
+/// link with a time limit for the answer, nobody answering in time cancels
+/// the offer with [`Error::NoAnswer`]. The limit is for the person: a
+/// receiver that pings has decided, and gets as long as it needs to check
+/// its partial files.
 pub async fn send_session(link: Link, req: SendRequest, events: &dyn EventSink) -> Result<()> {
     if req.is_empty() {
         return Err(Error::Input("nothing to send".into()));
     }
+    if let Some(peer) = link.peer() {
+        events.emit(Event::Peer(peer.clone()));
+    }
+    let answer_within = link.answer_within();
     let (mut rx, mut tx) = link.into_session();
     tx.send_msg(&Msg::Offer(req.offer())).await?;
     tx.flush().await?;
-    let resume = match rx.next_msg().await? {
+    let answer = match answer_within {
+        None => rx.next_msg().await?,
+        Some(wait) => match tokio::time::timeout(wait, rx.next_msg_or_ping()).await {
+            Ok(Ok(Msg::Ping)) => rx.next_msg().await?,
+            Ok(answer) => answer?,
+            Err(_) => {
+                let _ = tx
+                    .send_msg(&Msg::Cancel {
+                        reason: "nobody answered".into(),
+                    })
+                    .await;
+                let _ = tx.flush().await;
+                return Err(Error::NoAnswer);
+            }
+        },
+    };
+    let resume = match answer {
         Msg::Accept {
             resume, features, ..
         } => {
@@ -571,6 +595,10 @@ where
     Fut::Output: Into<Decision>,
 {
     let via = link.via().clone();
+    let peer = link.peer().cloned();
+    if let Some(p) = &peer {
+        events.emit(Event::Peer(p.clone()));
+    }
     let (mut rx, mut tx) = link.into_session();
     let offer = match rx.next_msg().await? {
         Msg::Offer(o) => o,
@@ -594,7 +622,7 @@ where
 
     let incoming = Incoming {
         offer: offer.clone(),
-        peer: None,
+        peer,
     };
     let decision = decide_unless_cancelled(&mut rx, decide(incoming), events).await?;
     if !decision.accept || decision.block {
@@ -607,6 +635,12 @@ where
         return Err(Error::Declined("you declined it".into()));
     }
 
+    // Hashing partial files can take a while; a sender waiting a limited
+    // time for the answer hears that there is one.
+    if tx.agreed().contains(Features::CANCEL) {
+        tx.send_msg(&Msg::Ping).await?;
+        tx.flush().await?;
+    }
     let agreed = Features::from_names(&offer.features) & Features::SUPPORTED;
     let (mut targets, resume) = prepare_targets(&offer, &rel.0, ropts).await?;
     tx.send_msg(&Msg::Accept {

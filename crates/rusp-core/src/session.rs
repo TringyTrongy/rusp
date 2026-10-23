@@ -6,12 +6,14 @@
 //! file loops above them never hold a link themselves. A transfer starts on
 //! link 0, the one its handshake ran on.
 
+use std::time::Duration;
+
 use tokio::io::{AsyncRead, AsyncWrite};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, BoxWrite, Frame, Frames, SecureChannel, SecureWriter};
 use crate::error::{Error, Result};
-use crate::events::Via;
+use crate::events::{PeerView, Via};
 use crate::protocol::{Features, KIND_DATA, KIND_MSG, Msg};
 
 /// An authenticated channel to the peer.
@@ -20,6 +22,12 @@ pub struct Link {
     writer: SecureWriter<BoxWrite>,
     exporter: Zeroizing<[u8; 32]>,
     via: Via,
+    /// The device on the other end, when the link authenticated a device.
+    peer: Option<PeerView>,
+    /// What both ends are known to support before any offer.
+    features: Features,
+    /// How long a sender waits for the answer to its offer.
+    answer_within: Option<Duration>,
 }
 
 impl Link {
@@ -36,11 +44,42 @@ impl Link {
             writer: writer.boxed(),
             exporter,
             via,
+            peer: None,
+            features: Features::default(),
+            answer_within: None,
         }
     }
 
     pub fn via(&self) -> &Via {
         &self.via
+    }
+
+    /// The device on the other end, for links that authenticated a device
+    /// rather than a code.
+    pub fn peer(&self) -> Option<&PeerView> {
+        self.peer.as_ref()
+    }
+
+    pub(crate) fn with_peer(mut self, peer: PeerView) -> Link {
+        self.peer = Some(peer);
+        self
+    }
+
+    /// Let messages of `features` through from the start, for links whose
+    /// handshake already showed both ends are v2.
+    pub(crate) fn with_features(mut self, features: Features) -> Link {
+        self.features = features;
+        self
+    }
+
+    /// Give up on an offer nobody answers within `wait`.
+    pub(crate) fn with_answer_within(mut self, wait: Duration) -> Link {
+        self.answer_within = Some(wait);
+        self
+    }
+
+    pub(crate) fn answer_within(&self) -> Option<Duration> {
+        self.answer_within
     }
 
     /// A secret only the two ends of this link know, expanded for `label`.
@@ -57,7 +96,7 @@ impl Link {
         let sink = FrameSink {
             links: vec![self.writer],
             active: 0,
-            agreed: Features::default(),
+            agreed: self.features,
         };
         (source, sink)
     }
@@ -97,6 +136,16 @@ impl FrameSource {
             Inbound::Data(_) => Err(Error::protocol("expected a control message")),
         }
     }
+
+    /// The next message, pings included, for waiting on a peer that pings
+    /// to say it is still there. Cancel-safe.
+    pub(crate) async fn next_msg_or_ping(&mut self) -> Result<Msg> {
+        let frame = self.links[self.active].recv().await?;
+        if frame.kind() != KIND_MSG {
+            return Err(Error::protocol("expected a control message"));
+        }
+        Msg::decode(frame.payload())
+    }
 }
 
 /// What goes to the peer, written to the active link only.
@@ -111,6 +160,10 @@ impl FrameSink {
     /// messages a v0.1 peer knows are sent.
     pub(crate) fn agree(&mut self, features: Features) {
         self.agreed = features;
+    }
+
+    pub(crate) fn agreed(&self) -> Features {
+        self.agreed
     }
 
     pub(crate) async fn send_msg(&mut self, msg: &Msg) -> Result<()> {

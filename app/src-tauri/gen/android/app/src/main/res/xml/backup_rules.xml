@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and earlier: the same files as data_extraction_rules.xml stay
+     out of backups. -->
+<full-backup-content>
+    <exclude domain="root" path="identity.key" />
+    <exclude domain="root" path="known_devices.json" />
+    <exclude domain="root" path="direct-marker.json" />
+</full-backup-content>

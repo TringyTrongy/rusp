@@ -14,9 +14,11 @@
 //! cancel-safe, so a link's reader runs in its own task ([`spawn_reader`]) and
 //! hands decrypted frames over a bounded channel that is.
 
+pub(crate) mod noise;
 mod pake;
 
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chacha20poly1305::{
@@ -75,7 +77,26 @@ pub struct SecureReader<R> {
     rx: ChaCha20Poly1305,
     rx_counter: u64,
     rbuf: Vec<u8>,
-    max_frame: usize,
+    max_frame: FrameLimit,
+}
+
+/// A reader's limit on frame size. It can still change once the reader runs
+/// in its own task, so a limit set until an offer is accepted can be lifted.
+#[derive(Clone)]
+pub(crate) struct FrameLimit(Arc<AtomicUsize>);
+
+impl FrameLimit {
+    fn new() -> FrameLimit {
+        FrameLimit(Arc::new(AtomicUsize::new(MAX_FRAME)))
+    }
+
+    pub(crate) fn set(&self, max: usize) {
+        self.0.store(max.min(MAX_FRAME), Ordering::Relaxed);
+    }
+
+    fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 /// The encrypting half of a [`SecureChannel`].
@@ -152,7 +173,7 @@ where
             rx: ChaCha20Poly1305::new(Key::from_slice(rx_key.as_ref())),
             rx_counter: 0,
             rbuf: Vec::new(),
-            max_frame: MAX_FRAME,
+            max_frame: FrameLimit::new(),
         },
         w: SecureWriter {
             io: w,
@@ -191,6 +212,12 @@ impl<R, W> SecureChannel<R, W> {
     pub fn into_split(self) -> (SecureReader<R>, SecureWriter<W>, Zeroizing<[u8; 32]>) {
         (self.r, self.w, self.exporter)
     }
+
+    /// The reader's frame size limit, which stays adjustable after the
+    /// channel became a link.
+    pub(crate) fn frame_limit(&self) -> FrameLimit {
+        self.r.max_frame.clone()
+    }
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> SecureChannel<R, W> {
@@ -220,7 +247,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> SecureChannel<R, W> {
 impl<R: AsyncRead + Unpin> SecureReader<R> {
     /// Refuse frames with more than `max` bytes of plaintext.
     pub fn set_max_frame(&mut self, max: usize) {
-        self.max_frame = max.min(MAX_FRAME);
+        self.max_frame.set(max);
     }
 
     /// Read and decrypt one frame. Returns its kind and plaintext payload.
@@ -250,7 +277,7 @@ impl<R: AsyncRead + Unpin> SecureReader<R> {
     /// The length on the wire of the next frame.
     async fn read_len(&mut self) -> Result<usize> {
         let len = self.io.read_u32().await? as usize;
-        if !(1 + TAG_LEN..=self.max_frame + TAG_LEN).contains(&len) {
+        if !(1 + TAG_LEN..=self.max_frame.get() + TAG_LEN).contains(&len) {
             return Err(Error::protocol("bad frame length"));
         }
         Ok(len)

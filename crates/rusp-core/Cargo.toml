@@ -24,7 +24,17 @@ if-addrs = "0.13"
 socket2 = "0.6"
 dirs = "6"
 zeroize = "1"
+# Noise XX for Nearby devices. Only the pure-Rust X25519, ChaCha20-Poly1305
+# and SHA-256 backends; the raw split feeds the channel's own key schedule.
+snow = { version = "=0.10.0", default-features = false, features = [
+    "use-curve25519",
+    "use-chacha20poly1305",
+    "use-sha2",
+    "use-getrandom",
+    "risky-raw-split",
+] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tempfile = "3"
+proptest = "1"

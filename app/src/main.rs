@@ -37,12 +37,27 @@ struct OfferView {
     text: Option<String>,
 }
 
+/// The device on the other end of a Nearby transfer.
+#[derive(Deserialize, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct PeerView {
+    name: String,
+    platform: String,
+    /// `"remembered"`, `"new"` or `"mismatch"`.
+    trust: String,
+    check: Option<String>,
+    calls_itself: Option<String>,
+}
+
 #[derive(Deserialize, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 struct Status {
     phase: String,
     sending: bool,
     code: Option<String>,
+    peer: Option<PeerView>,
+    remember: bool,
+    to: Option<String>,
     message: String,
     via: Option<String>,
     offer: Option<OfferView>,
@@ -77,6 +92,16 @@ enum CodeStyle {
     Words(u8),
 }
 
+/// Who can send to this device without a code.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum NearbyMode {
+    #[default]
+    Everyone,
+    Known,
+    Off,
+}
+
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 struct SettingsView {
@@ -85,6 +110,44 @@ struct SettingsView {
     lan: bool,
     download_dir: String,
     code_style: CodeStyle,
+    device_name: String,
+    nearby: NearbyMode,
+}
+
+/// A device in the Nearby list.
+#[derive(Deserialize, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct DeviceView {
+    id: String,
+    name: String,
+    platform: String,
+    remembered: bool,
+    busy: bool,
+}
+
+/// This device, as others nearby see it.
+#[derive(Deserialize, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct MeView {
+    name: String,
+    fingerprint: String,
+    visible: bool,
+    public_network: bool,
+    unavailable: Option<String>,
+}
+
+/// A remembered or blocked device.
+#[derive(Deserialize, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct RememberedView {
+    id: String,
+    name: String,
+    own_name: String,
+    platform: String,
+    fingerprint: String,
+    remembered: bool,
+    blocked: bool,
+    auto_accept: bool,
 }
 
 #[derive(Deserialize, Clone, Default, PartialEq)]
@@ -94,6 +157,9 @@ struct Snapshot {
     picked: Vec<PickedView>,
     settings: SettingsView,
     mobile: bool,
+    devices: Vec<DeviceView>,
+    me: MeView,
+    remembered: Vec<RememberedView>,
 }
 
 impl Snapshot {
@@ -135,6 +201,22 @@ struct Ctx {
     dragging: RwSignal<bool>,
     /// The message being written on the Send tab.
     draft: RwSignal<String>,
+    /// The app is on screen.
+    shown: RwSignal<bool>,
+}
+
+/// Arguments of the commands that turn something on or off.
+#[derive(Serialize)]
+struct Switch {
+    on: bool,
+}
+
+/// The receiver's answer to an offer.
+#[derive(Serialize)]
+struct Answer {
+    accept: bool,
+    remember: bool,
+    block: bool,
 }
 
 impl Ctx {
@@ -281,6 +363,55 @@ fn sentence(s: &str) -> String {
     out
 }
 
+fn platform_icon(platform: &str) -> Icon {
+    match platform {
+        "android" => Icon::Phone,
+        "cli" => Icon::Terminal,
+        _ => Icon::Computer,
+    }
+}
+
+fn platform_label(platform: &str) -> &'static str {
+    match platform {
+        "android" => "Android",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "macos" => "macOS",
+        "cli" => "Terminal",
+        _ => "Device",
+    }
+}
+
+/// What an offer holds, for "… wants to send you 3 files (1.2 GB)".
+fn offer_summary(o: &OfferView) -> String {
+    let files =
+        (o.count > 0).then(|| format!("{} ({})", plural(o.count, "file"), fmt_bytes(o.total)));
+    match (files, o.text.is_some()) {
+        (Some(files), true) => format!("{files} and a message"),
+        (Some(files), false) => files,
+        (None, _) => "a message".into(),
+    }
+}
+
+/// Windows closes Public networks to devices nearby; say so, and where to change it.
+#[component]
+fn PublicNetwork() -> impl IntoView {
+    let ctx = ctx();
+    view! {
+        <Show when=move || ctx.snap.with(|s| s.me.public_network)>
+            <div class="notice" role="note">
+                <Ico icon=Icon::Alert />
+                <p>
+                    "Windows treats this network as Public, so other devices can't send to this PC. You can still send to them."
+                </p>
+                <button class="btn ghost" on:click=move |_| ctx.act("open_network_settings", NoArgs {})>
+                    "Network settings"
+                </button>
+            </div>
+        </Show>
+    }
+}
+
 fn route_label(s: &SettingsView) -> String {
     let relay = s.relay.trim();
     match (s.lan, relay.is_empty()) {
@@ -323,14 +454,26 @@ fn App() -> impl IntoView {
     let tab = RwSignal::new(Tab::Send);
     let dragging = RwSignal::new(false);
     let draft = RwSignal::new(String::new());
+    let shown = RwSignal::new(!document().hidden());
     let ctx = Ctx {
         snap,
         toast,
         tab,
         dragging,
         draft,
+        shown,
     };
     provide_context(ctx);
+
+    // Android is visible to devices nearby only while Rusp is on screen,
+    // and no app looks for devices while it is hidden.
+    let report_shown = move || {
+        let on = !document().hidden();
+        shown.set(on);
+        ctx.act("nearby_active", Switch { on });
+    };
+    report_shown();
+    window_event_listener_untyped("visibilitychange", move |_| report_shown());
 
     spawn_local(async move {
         tauri::listen("state", move |s: Snapshot| snap.set(s)).await;
@@ -395,6 +538,7 @@ fn Band(busy: Memo<bool>) -> impl IntoView {
     let code = Memo::new(move |_| status.with(|s| s.code.clone().unwrap_or_default()));
     let sending = Memo::new(move |_| status.with(|s| s.sending));
     let waiting = Memo::new(move |_| status.with(|s| s.phase == "waiting"));
+    let peer = Memo::new(move |_| status.with(|s| s.peer.clone()));
     let tab_button = move |t: Tab, label: &'static str| {
         view! {
             <button
@@ -457,6 +601,26 @@ fn Band(busy: Memo<bool>) -> impl IntoView {
                         let c = code.get();
                         let compact = Signal::derive(move || !waiting.get());
                         (!c.is_empty()).then(|| view! { <FlapBoard code=c compact /> })
+                    }}
+                    // A nearby device instead of a code: where the transfer goes, or comes from.
+                    {move || {
+                        peer.get()
+                            .filter(|_| code.with(String::is_empty))
+                            .map(|p| {
+                                view! {
+                                    <div class="peer-plate">
+                                        <span class="plate-tile" aria-hidden="true">
+                                            <Ico icon=platform_icon(&p.platform) />
+                                        </span>
+                                        <span class="plate-text">
+                                            <span class="plate-label">
+                                                {move || if sending.get() { "To" } else { "From" }}
+                                            </span>
+                                            <span class="plate-name">{p.name.clone()}</span>
+                                        </span>
+                                    </div>
+                                }
+                            })
                     }}
                     // Until the code arrives, the transfer screen says it is getting one.
                     <Show when=move || sending.get() && waiting.get() && !code.with(String::is_empty)>
@@ -666,6 +830,20 @@ fn SendView() -> impl IntoView {
             }
         });
     };
+    let send_to = Callback::new(move |instance: String| {
+        let t = text.get_untracked();
+        if picked.with_untracked(Vec::is_empty) && t.trim().is_empty() {
+            ctx.notify("Add some files or type a message first.");
+            return;
+        }
+        ctx.act(
+            "start_send_to",
+            SendTo {
+                instance,
+                text: Some(t),
+            },
+        );
+    });
 
     view! {
         <section class="section files" class:dropping=move || ctx.dragging.get()>
@@ -767,11 +945,181 @@ fn SendView() -> impl IntoView {
                 on:input=move |ev| text.set(event_target_value(&ev))
             ></textarea>
         </section>
+        <Nearby send_to />
         <div class="dock">
             <button class="btn primary" on:click=send>
-                "Send"
+                "Send with code"
             </button>
         </div>
+    }
+}
+
+#[derive(Serialize)]
+struct SendTo {
+    instance: String,
+    text: Option<String>,
+}
+
+/// Devices nearby with Rusp open; tapping one sends to it. Looks while it is
+/// on screen.
+#[component]
+fn Nearby(send_to: Callback<String>) -> impl IntoView {
+    let ctx = ctx();
+    let devices = Memo::new(move |_| ctx.snap.with(|s| s.devices.clone()));
+    let unavailable = Memo::new(move |_| ctx.snap.with(|s| s.me.unavailable.clone()));
+    let adding = RwSignal::new(false);
+    let address = RwSignal::new(String::new());
+    Effect::new(move |_| {
+        let on = ctx.shown.get();
+        ctx.act("scan_nearby", Switch { on });
+    });
+    on_cleanup(move || ctx.act("scan_nearby", Switch { on: false }));
+
+    let probe = move || {
+        #[derive(Serialize)]
+        struct Args {
+            address: String,
+        }
+        let address = address.get_untracked();
+        if address.trim().is_empty() {
+            return;
+        }
+        spawn_local(async move {
+            match run("probe_nearby", &Args { address }).await {
+                Ok(()) => ctx.notify(
+                    "Asked that address. A device with Rusp open there shows up in a moment.",
+                ),
+                Err(e) => ctx.notify(e),
+            }
+        });
+    };
+
+    view! {
+        <section class="section">
+            <div class="section-head">
+                <h2>"Nearby"</h2>
+                <span class="meta num">
+                    {move || {
+                        let n = devices.with(Vec::len);
+                        if n == 0 && unavailable.with(Option::is_none) {
+                            view! {
+                                <span class="looking">
+                                    <span class="lamp live" aria-hidden="true"></span>
+                                    "Looking"
+                                </span>
+                            }
+                                .into_any()
+                        } else {
+                            plural(n, "device").into_any()
+                        }
+                    }}
+                </span>
+            </div>
+            {move || match unavailable.get() {
+                Some(e) => view! { <p class="empty">{format!("Nearby devices are unavailable: {e}")}</p> }.into_any(),
+                None if devices.with(Vec::is_empty) => {
+                    view! {
+                        <p class="empty">
+                            "Phones and computers on this network with Rusp open show up here."
+                        </p>
+                    }
+                        .into_any()
+                }
+                None => {
+                    view! {
+                        <ul class="devices" aria-label="Nearby devices">
+                            {move || {
+                                devices
+                                    .get()
+                                    .into_iter()
+                                    .map(|d| {
+                                        let label = format!("Send to {}", d.name);
+                                        let mut sub = platform_label(&d.platform).to_string();
+                                        if d.busy {
+                                            sub.push_str(" · busy");
+                                        }
+                                        let id = d.id.clone();
+                                        view! {
+                                            <li>
+                                                <button
+                                                    class="device"
+                                                    class:busy=d.busy
+                                                    aria-label=label
+                                                    on:click=move |_| send_to.run(id.clone())
+                                                >
+                                                    <span class="badge">
+                                                        <Ico icon=platform_icon(&d.platform) />
+                                                    </span>
+                                                    <span class="line-main">
+                                                        <span class="line-name">
+                                                            {d.name.clone()}
+                                                            {d
+                                                                .remembered
+                                                                .then(|| {
+                                                                    view! {
+                                                                        <span class="known" title="Remembered">
+                                                                            <Ico icon=Icon::Check />
+                                                                        </span>
+                                                                    }
+                                                                })}
+                                                        </span>
+                                                        <span class="line-sub">{sub}</span>
+                                                    </span>
+                                                    <span class="line-end">
+                                                        <Ico icon=Icon::Arrow />
+                                                    </span>
+                                                </button>
+                                            </li>
+                                        }
+                                    })
+                                    .collect_view()
+                            }}
+                        </ul>
+                    }
+                        .into_any()
+                }
+            }}
+            <PublicNetwork />
+            <Show
+                when=move || adding.get()
+                fallback=move || {
+                    view! {
+                        <div class="actions">
+                            <button class="btn ghost" on:click=move |_| adding.set(true)>
+                                "Add by address…"
+                            </button>
+                        </div>
+                    }
+                }
+            >
+                <div class="field">
+                    <label for="address">"Address"</label>
+                    <div class="field-row">
+                        <input
+                            id="address"
+                            placeholder="192.168.1.20"
+                            inputmode="decimal"
+                            autocomplete="off"
+                            spellcheck="false"
+                            enterkeyhint="search"
+                            prop:value=move || address.get()
+                            on:input=move |ev| address.set(event_target_value(&ev))
+                            on:keydown=move |ev| {
+                                if ev.key() == "Enter" {
+                                    probe();
+                                }
+                            }
+                        />
+                        <button class="btn secondary" on:click=move |_| probe()>
+                            "Look"
+                        </button>
+                    </div>
+                    <p class="hint">
+                        "For networks that keep devices from seeing each other. The other device needs Rusp open."
+                    </p>
+                </div>
+            </Show>
+        </section>
     }
 }
 
@@ -786,6 +1134,7 @@ fn ReceiveView() -> impl IntoView {
     let scanning = RwSignal::new(false);
     let mobile = Memo::new(move |_| ctx.snap.with(|s| s.mobile));
     let dir = Memo::new(move |_| ctx.snap.with(|s| s.settings.download_dir.clone()));
+    let me = Memo::new(move |_| ctx.snap.with(|s| s.me.clone()));
     let receive = move || {
         #[derive(Serialize)]
         struct Args {
@@ -858,9 +1207,34 @@ fn ReceiveView() -> impl IntoView {
             />
         </Show>
         <section class="section quiet">
-            <div class="kv">
-                <span class="kv-key">"Saving to"</span>
-                <span class="kv-value path">{move || dir.get()}</span>
+            <div class="kvs">
+                <div class="kv">
+                    <span class="kv-key">"Saving to"</span>
+                    <span class="kv-value path">{move || dir.get()}</span>
+                </div>
+                {move || {
+                    me.with(|m| {
+                        if m.visible {
+                            view! {
+                                <div class="kv">
+                                    <span class="kv-key">"Visible nearby as"</span>
+                                    <span class="kv-value path">{m.name.clone()}</span>
+                                </div>
+                            }
+                                .into_any()
+                        } else {
+                            view! {
+                                <div class="kv">
+                                    <span class="kv-key">"Nearby devices"</span>
+                                    <span class="kv-value">
+                                        "This one is hidden from them. Settings has who can send to you."
+                                    </span>
+                                </div>
+                            }
+                                .into_any()
+                        }
+                    })
+                }}
             </div>
         </section>
         <div class="dock">
@@ -886,6 +1260,9 @@ fn SettingsPanel() -> impl IntoView {
     let dir = RwSignal::new(String::new());
     let words = RwSignal::new(false);
     let word_count = RwSignal::new(3u8);
+    let device_name = RwSignal::new(String::new());
+    let nearby = RwSignal::new(NearbyMode::Everyone);
+    let me = Memo::new(move |_| ctx.snap.with(|s| s.me.clone()));
     // Load (and reload after saving) from the backend.
     Effect::new(move |_| {
         let s = saved.get();
@@ -893,6 +1270,8 @@ fn SettingsPanel() -> impl IntoView {
         password.set(s.relay_password);
         lan.set(s.lan);
         dir.set(s.download_dir);
+        device_name.set(s.device_name);
+        nearby.set(s.nearby);
         match s.code_style {
             CodeStyle::Digits => words.set(false),
             CodeStyle::Words(n) => {
@@ -917,6 +1296,8 @@ fn SettingsPanel() -> impl IntoView {
             } else {
                 CodeStyle::Digits
             },
+            device_name: device_name.get_untracked(),
+            nearby: nearby.get_untracked(),
         };
         spawn_local(async move {
             match run("save_settings", &Args { settings }).await {
@@ -935,7 +1316,73 @@ fn SettingsPanel() -> impl IntoView {
         });
     };
 
+    let choice = move |mode: NearbyMode, title: &'static str, sub: &'static str| {
+        view! {
+            <label class="choice">
+                <input
+                    type="radio"
+                    name="nearby"
+                    prop:checked=move || nearby.get() == mode
+                    on:change=move |_| nearby.set(mode)
+                />
+                <span class="choice-dot" aria-hidden="true"></span>
+                <span class="switch-text">
+                    <span class="switch-title">{title}</span>
+                    <span class="switch-sub">{sub}</span>
+                </span>
+            </label>
+        }
+    };
+
     view! {
+        <section class="section">
+            <div class="section-head">
+                <h2>"This device"</h2>
+            </div>
+            <div class="field">
+                <label for="device-name">"Name"</label>
+                <input
+                    id="device-name"
+                    maxlength="32"
+                    autocomplete="off"
+                    prop:placeholder=move || me.with(|m| m.name.clone())
+                    prop:value=move || device_name.get()
+                    on:input=move |ev| device_name.set(event_target_value(&ev))
+                />
+                <p class="hint">"What devices nearby see in their list."</p>
+            </div>
+            <Show when=move || me.with(|m| !m.fingerprint.is_empty())>
+                <div class="field kv">
+                    <span class="kv-key">"Fingerprint"</span>
+                    <span class="kv-value fingerprint">{move || me.with(|m| m.fingerprint.clone())}</span>
+                </div>
+            </Show>
+        </section>
+        <section class="section">
+            <div class="section-head">
+                <h2>"Who can send to you"</h2>
+            </div>
+            <div class="choices" role="radiogroup" aria-label="Who can send to you">
+                {choice(NearbyMode::Everyone, "Everyone", "Any device nearby can ask. You accept or decline every time.")}
+                {choice(
+                    NearbyMode::Known,
+                    "Only devices I've remembered",
+                    "Others nearby don't see this device.",
+                )}
+                {choice(NearbyMode::Off, "No one", "Hidden from devices nearby. You can still send to them, and use codes.")}
+            </div>
+            <p class="hint">
+                {move || {
+                    if mobile.get() {
+                        "Devices nearby see this one only while Rusp is on screen."
+                    } else {
+                        "Devices nearby see this one while Rusp is running."
+                    }
+                }}
+            </p>
+            <PublicNetwork />
+        </section>
+        <RememberedDevices />
         <section class="section">
             <div class="section-head">
                 <h2>"Route"</h2>
@@ -1050,9 +1497,354 @@ fn SettingsPanel() -> impl IntoView {
     }
 }
 
+/// What can be done to a remembered or blocked device.
+#[derive(Clone, Copy)]
+enum DeviceAction {
+    Rename,
+    AutoAccept(bool),
+    Block(bool),
+    Forget,
+}
+
+/// The menu of a device: label, whether it is destructive, and what it does.
+fn device_actions(d: &RememberedView) -> Vec<(&'static str, bool, DeviceAction)> {
+    if !d.remembered {
+        return vec![("Unblock", false, DeviceAction::Block(false))];
+    }
+    let mut actions = vec![("Rename", false, DeviceAction::Rename)];
+    if !d.blocked {
+        actions.push(if d.auto_accept {
+            ("Ask every time", false, DeviceAction::AutoAccept(false))
+        } else {
+            (
+                "Accept automatically",
+                false,
+                DeviceAction::AutoAccept(true),
+            )
+        });
+    }
+    actions.push(if d.blocked {
+        ("Unblock", false, DeviceAction::Block(false))
+    } else {
+        ("Block", false, DeviceAction::Block(true))
+    });
+    actions.push(("Forget", true, DeviceAction::Forget));
+    actions
+}
+
+/// Devices the user remembered or blocked, each with a menu to rename,
+/// accept automatically, block or forget it.
+#[component]
+fn RememberedDevices() -> impl IntoView {
+    let ctx = ctx();
+    let list = Memo::new(move |_| ctx.snap.with(|s| s.remembered.clone()));
+    let open = RwSignal::new(None::<String>);
+    let renaming = RwSignal::new(None::<(String, String)>);
+    let new_name = RwSignal::new(String::new());
+
+    #[derive(Serialize)]
+    struct Id {
+        id: String,
+    }
+    #[derive(Serialize)]
+    struct Toggle {
+        id: String,
+        on: bool,
+    }
+    #[derive(Serialize)]
+    struct Rename {
+        id: String,
+        name: String,
+    }
+    let perform = move |action: DeviceAction, id: String, name: String| {
+        open.set(None);
+        match action {
+            DeviceAction::Rename => {
+                new_name.set(name.clone());
+                renaming.set(Some((id, name)));
+            }
+            DeviceAction::AutoAccept(on) => ctx.act("auto_accept_device", Toggle { id, on }),
+            DeviceAction::Block(on) => ctx.act("block_device", Toggle { id, on }),
+            DeviceAction::Forget => ctx.act("forget_device", Id { id }),
+        }
+    };
+    let rename = move || {
+        if let Some((id, _)) = renaming.get_untracked() {
+            ctx.act(
+                "rename_device",
+                Rename {
+                    id,
+                    name: new_name.get_untracked(),
+                },
+            );
+        }
+        renaming.set(None);
+    };
+
+    view! {
+        <section class="section">
+            <div class="section-head">
+                <h2>"Remembered devices"</h2>
+                <span class="meta num">
+                    {move || {
+                        list.with(|l| if l.is_empty() { String::new() } else { plural(l.len(), "device") })
+                    }}
+                </span>
+            </div>
+            <Show
+                when=move || !list.with(Vec::is_empty)
+                fallback=|| {
+                    view! {
+                        <p class="empty">
+                            "Tick Remember when you send or receive, and the device shows up here, with a ✓ in the list next time."
+                        </p>
+                    }
+                }
+            >
+                <ul class="manifest known" aria-label="Remembered devices">
+                    {move || {
+                        list.get()
+                            .into_iter()
+                            .map(|d| {
+                                let sub = if d.blocked {
+                                    view! { "Blocked" }.into_any()
+                                } else {
+                                    let fingerprint = d.fingerprint.clone();
+                                    view! {
+                                        {d.auto_accept.then_some("Accepts automatically · ")}
+                                        <span class="fingerprint">{fingerprint}</span>
+                                    }
+                                        .into_any()
+                                };
+                                let more = format!("Options for {}", d.name);
+                                let actions = device_actions(&d);
+                                let (id, name) = (d.id.clone(), d.name.clone());
+                                let is_open = {
+                                    let id = id.clone();
+                                    move || open.get().as_deref() == Some(id.as_str())
+                                };
+                                let toggle = {
+                                    let id = id.clone();
+                                    move |_| open.update(|o| *o = if o.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) })
+                                };
+                                view! {
+                                    <li class="line">
+                                        <span class="badge" class:blocked=d.blocked>
+                                            <Ico icon=platform_icon(&d.platform) />
+                                        </span>
+                                        <span class="line-main">
+                                            <span class="line-name">{d.name.clone()}</span>
+                                            <span class="line-sub">{sub}</span>
+                                        </span>
+                                        <span class="menu-anchor">
+                                            <button
+                                                class="icon-btn"
+                                                aria-label=more
+                                                aria-haspopup="menu"
+                                                aria-expanded={
+                                                    let is_open = is_open.clone();
+                                                    move || is_open().to_string()
+                                                }
+                                                on:click=toggle
+                                            >
+                                                <Ico icon=Icon::More />
+                                            </button>
+                                            {move || {
+                                                is_open()
+                                                    .then(|| {
+                                                        let items = actions
+                                                            .iter()
+                                                            .map(|&(label, danger, action)| {
+                                                                let (id, name) = (id.clone(), name.clone());
+                                                                view! {
+                                                                    <button
+                                                                        role="menuitem"
+                                                                        class:danger=danger
+                                                                        on:click=move |_| perform(action, id.clone(), name.clone())
+                                                                    >
+                                                                        {label}
+                                                                    </button>
+                                                                }
+                                                            })
+                                                            .collect_view();
+                                                        view! {
+                                                            <div class="menu" role="menu">
+                                                                {items}
+                                                            </div>
+                                                        }
+                                                    })
+                                            }}
+                                        </span>
+                                    </li>
+                                }
+                            })
+                            .collect_view()
+                    }}
+                </ul>
+                <Show when=move || renaming.with(Option::is_some)>
+                    <div class="field">
+                        <label for="rename">
+                            {move || {
+                                renaming
+                                    .with(|r| r.as_ref().map(|(_, n)| format!("New name for {n}")).unwrap_or_default())
+                            }}
+                        </label>
+                        <div class="field-row">
+                            <input
+                                id="rename"
+                                maxlength="32"
+                                autocomplete="off"
+                                prop:value=move || new_name.get()
+                                on:input=move |ev| new_name.set(event_target_value(&ev))
+                                on:keydown=move |ev| {
+                                    if ev.key() == "Enter" {
+                                        rename();
+                                    }
+                                }
+                            />
+                            <button class="btn secondary" on:click=move |_| rename()>
+                                "Rename"
+                            </button>
+                        </div>
+                        <p class="hint">"Empty goes back to the name the device gives itself."</p>
+                    </div>
+                </Show>
+            </Show>
+        </section>
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Transfer
 // ---------------------------------------------------------------------------
+
+/// Who is on the other end of a Nearby transfer: how far to trust it, the
+/// check number both screens show, and whether to remember it.
+#[component]
+fn PeerPanel(remember: RwSignal<bool>) -> impl IntoView {
+    let ctx = ctx();
+    let status = Memo::new(move |_| ctx.snap.with(|s| s.status.clone()));
+    let peer = Memo::new(move |_| status.with(|s| s.peer.clone().unwrap_or_default()));
+    let sending = Memo::new(move |_| status.with(|s| s.sending));
+    let offer = Memo::new(move |_| status.with(|s| s.phase == "offer"));
+    let menu = RwSignal::new(false);
+    let remembering = move || {
+        if sending.get() {
+            status.with(|s| s.remember)
+        } else {
+            remember.get()
+        }
+    };
+    let set_remember = move |on: bool| {
+        if sending.get_untracked() {
+            ctx.act("set_remember", Switch { on });
+        } else {
+            remember.set(on);
+        }
+    };
+
+    view! {
+        <section class="section peer">
+            <div class="section-head">
+                <h2>{move || if peer.with(|p| p.check.is_some()) { "Check number" } else { "Device" }}</h2>
+                <Show when=move || offer.get()>
+                    <span class="menu-anchor">
+                        <button
+                            class="icon-btn"
+                            aria-label="More"
+                            aria-haspopup="menu"
+                            aria-expanded=move || menu.get().to_string()
+                            on:click=move |_| menu.update(|m| *m = !*m)
+                        >
+                            <Ico icon=Icon::More />
+                        </button>
+                        <Show when=move || menu.get()>
+                            <div class="menu" role="menu">
+                                <button
+                                    role="menuitem"
+                                    class="danger"
+                                    on:click=move |_| {
+                                        menu.set(false);
+                                        ctx.act(
+                                            "respond",
+                                            Answer {
+                                                accept: false,
+                                                remember: false,
+                                                block: true,
+                                            },
+                                        );
+                                    }
+                                >
+                                    {move || format!("Block {}", peer.with(|p| p.name.clone()))}
+                                </button>
+                            </div>
+                        </Show>
+                    </span>
+                </Show>
+            </div>
+            {move || {
+                peer.with(|p| p.check.clone())
+                    .map(|check| {
+                        view! {
+                            <p class="check-number num" aria-label=format!("Check number {check}")>
+                                {check.clone()}
+                            </p>
+                            <p class="hint">
+                                {move || format!("Make sure {} shows the same number.", peer.with(|p| p.name.clone()))}
+                            </p>
+                        }
+                    })
+            }}
+            {move || {
+                let p = peer.get();
+                match p.trust.as_str() {
+                    "remembered" => {
+                        let renamed = p.calls_itself.map(|n| format!(" · now calls itself {n}")).unwrap_or_default();
+                        view! {
+                            <p class="trust ok">
+                                <Ico icon=Icon::Check />
+                                <span>{format!("Remembered{renamed}")}</span>
+                            </p>
+                        }
+                            .into_any()
+                    }
+                    "mismatch" => {
+                        view! {
+                            <p class="trust bad">
+                                <Ico icon=Icon::Alert />
+                                <span>
+                                    {format!("This isn't the {} you remembered. Its identity is different.", p.name)}
+                                </span>
+                            </p>
+                            <p class="hint">"To remember this one instead, forget the other in Settings first."</p>
+                        }
+                            .into_any()
+                    }
+                    _ => {
+                        view! {
+                            <p class="trust">"New device"</p>
+                            <label class="switch remember">
+                                <input
+                                    type="checkbox"
+                                    prop:checked=remembering
+                                    on:change=move |ev| set_remember(event_target_checked(&ev))
+                                />
+                                <span class="switch-track" aria-hidden="true"></span>
+                                <span class="switch-text">
+                                    <span class="switch-title">{format!("Remember {}", p.name)}</span>
+                                    <span class="switch-sub">
+                                        "Only if the numbers match. Next time it has a ✓ and no number."
+                                    </span>
+                                </span>
+                            </label>
+                        }
+                            .into_any()
+                    }
+                }
+            }}
+        </section>
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct Line {
@@ -1172,10 +1964,24 @@ fn TransferView() -> impl IntoView {
         });
     };
 
-    #[derive(Serialize)]
-    struct Accept {
-        accept: bool,
-    }
+    // Ticked on the offer screen, sent with Accept. This view stays up from
+    // one transfer's end to the next request, so every offer starts unticked.
+    let remember = RwSignal::new(false);
+    Effect::new(move |_| {
+        if phase.get() != "offer" && remember.get_untracked() {
+            remember.set(false);
+        }
+    });
+    let show_peer = move || {
+        status.with(|s| {
+            s.peer.is_some()
+                && match s.phase.as_str() {
+                    "waiting" | "offer" => true,
+                    "transferring" => s.sending,
+                    _ => false,
+                }
+        })
+    };
     // The picked files and the message are still there after a failed send.
     let failed_send = move || status.with(|s| s.sending && s.phase == "failed");
     let send_again = move |_| {
@@ -1184,7 +1990,10 @@ fn TransferView() -> impl IntoView {
             text: Option<String>,
         }
         let text = Some(ctx.draft.get_untracked());
-        ctx.act("start_send", Args { text });
+        match status.with_untracked(|s| s.to.clone()) {
+            Some(instance) => ctx.act("start_send_to", SendTo { instance, text }),
+            None => ctx.act("start_send", Args { text }),
+        }
     };
 
     let lamp = move || match phase.get().as_str() {
@@ -1206,7 +2015,10 @@ fn TransferView() -> impl IntoView {
                 fmt_bytes(s.total)
             ),
             "failed" => "Transfer stopped".into(),
-            "offer" => "Incoming transfer".into(),
+            "offer" => match (&s.peer, &s.offer) {
+                (Some(p), Some(o)) => format!("{} wants to send you {}", p.name, offer_summary(o)),
+                _ => "Incoming transfer".into(),
+            },
             _ => s.message.clone(),
         })
     };
@@ -1232,6 +2044,10 @@ fn TransferView() -> impl IntoView {
                 {move || detail().map(|d| view! { <p class="status-detail">{d}</p> })}
             </div>
         </section>
+
+        <Show when=show_peer>
+            <PeerPanel remember />
+        </Show>
 
         <Show when=show_progress>
             <section class="section progress" class:done=move || phase.get() == "done">
@@ -1361,9 +2177,18 @@ fn TransferView() -> impl IntoView {
 
         {move || {
             let show = matches!(phase.get().as_str(), "offer" | "done");
+            // A device nearby could be anyone: before Accept, only the start of its message.
+            let preview = status.with(|s| s.phase == "offer" && s.peer.is_some());
             status
                 .with(|s| s.text.clone().or_else(|| s.offer.as_ref().and_then(|o| o.text.clone())))
                 .filter(|_| show)
+                .map(|t| {
+                    if preview && t.chars().count() > 200 {
+                        format!("{}…", t.chars().take(200).collect::<String>())
+                    } else {
+                        t
+                    }
+                })
                 .map(|t| {
                     view! {
                         <section class="section">
@@ -1447,10 +2272,34 @@ fn TransferView() -> impl IntoView {
                         }
                     }
                 >
-                    <button class="btn secondary" on:click=move |_| ctx.act("respond", Accept { accept: false })>
+                    <button
+                        class="btn secondary"
+                        on:click=move |_| {
+                            ctx.act(
+                                "respond",
+                                Answer {
+                                    accept: false,
+                                    remember: false,
+                                    block: false,
+                                },
+                            )
+                        }
+                    >
                         "Decline"
                     </button>
-                    <button class="btn primary" on:click=move |_| ctx.act("respond", Accept { accept: true })>
+                    <button
+                        class="btn primary"
+                        on:click=move |_| {
+                            ctx.act(
+                                "respond",
+                                Answer {
+                                    accept: true,
+                                    remember: remember.get_untracked(),
+                                    block: false,
+                                },
+                            )
+                        }
+                    >
                         "Accept"
                     </button>
                 </Show>

@@ -1,7 +1,8 @@
 //! Android helpers, in Rust over JNI: file names for picked `content://` URIs
-//! (they don't contain one), the Wi-Fi multicast lock for LAN discovery, media
-//! scans so received files show up in the Files app and pickers, and the
-//! foreground service that keeps transfers alive in the background.
+//! (they don't contain one), the Wi-Fi multicast lock for LAN discovery and
+//! Nearby devices, the phone's name, media scans so received files show up in
+//! the Files app and pickers, and the foreground service that keeps
+//! transfers alive in the background.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
@@ -13,51 +14,54 @@ use tauri::{AppHandle, Manager};
 
 use super::{Notice, Phase, Status};
 
-/// Held for the life of the app so the Java object is never collected (which would release it).
-static MULTICAST_LOCK: OnceLock<GlobalRef> = OnceLock::new();
+/// How many hold the multicast lock, and the Java object, kept so it is
+/// never collected (which would release it).
+static MULTICAST: Mutex<(usize, Option<GlobalRef>)> = Mutex::new((0, None));
 
-/// Many devices drop broadcast packets unless an app holds a Wi-Fi multicast
-/// lock; without it, LAN discovery fails when the phone is the sender.
-pub fn acquire_multicast_lock(app: &AppHandle) {
-    if MULTICAST_LOCK.get().is_some() {
-        return;
+/// Many devices drop broadcast and multicast packets unless an app holds a
+/// Wi-Fi multicast lock; without it, a phone neither finds nor is found. It
+/// is held while a code send looks for its receiver, while Nearby scans, and
+/// while the phone is visible, and released when the last of those stops.
+pub struct MulticastLock(());
+
+impl MulticastLock {
+    pub fn acquire() -> MulticastLock {
+        let mut held = MULTICAST.lock().unwrap();
+        if held.0 == 0 {
+            if held.1.is_none() {
+                held.1 = with_env("multicast lock", multicast_lock);
+            }
+            if let Some(lock) = &held.1 {
+                with_env("multicast lock", |env, _| {
+                    env.call_method(lock, "acquire", "()V", &[])?;
+                    Ok(())
+                });
+            }
+        }
+        held.0 += 1;
+        MulticastLock(())
     }
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
-    let _ = window.with_webview(|webview| {
-        webview.jni_handle().exec(
-            |env, activity, _webview| match multicast_lock(env, activity) {
-                Ok(lock) => {
-                    let _ = MULTICAST_LOCK.set(lock);
-                }
-                Err(e) => {
-                    let _ = env.exception_clear();
-                    tracing::warn!("could not acquire multicast lock: {e}");
-                }
-            },
-        );
-    });
 }
 
-fn multicast_lock(env: &mut JNIEnv, activity: &JObject) -> jni::errors::Result<GlobalRef> {
-    let ctx = env
-        .call_method(
-            activity,
-            "getApplicationContext",
-            "()Landroid/content/Context;",
-            &[],
-        )?
-        .l()?;
-    let service = env.new_string("wifi")?;
-    let wifi = env
-        .call_method(
-            &ctx,
-            "getSystemService",
-            "(Ljava/lang/String;)Ljava/lang/Object;",
-            &[JValue::Object(&service)],
-        )?
-        .l()?;
+impl Drop for MulticastLock {
+    fn drop(&mut self) {
+        let mut held = MULTICAST.lock().unwrap();
+        held.0 -= 1;
+        if held.0 == 0
+            && let Some(lock) = &held.1
+        {
+            with_env("multicast lock release", |env, _| {
+                if env.call_method(lock, "isHeld", "()Z", &[])?.z()? {
+                    env.call_method(lock, "release", "()V", &[])?;
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+fn multicast_lock(env: &mut JNIEnv, ctx: &JObject) -> jni::errors::Result<GlobalRef> {
+    let wifi = system_service(env, ctx, "wifi")?;
     let tag = env.new_string("rusp")?;
     let lock = env
         .call_method(
@@ -67,9 +71,43 @@ fn multicast_lock(env: &mut JNIEnv, activity: &JObject) -> jni::errors::Result<G
             &[JValue::Object(&tag)],
         )?
         .l()?;
+    // Counted here instead, so one release always lets go.
     env.call_method(&lock, "setReferenceCounted", "(Z)V", &[JValue::Bool(0)])?;
-    env.call_method(&lock, "acquire", "()V", &[])?;
     env.new_global_ref(lock)
+}
+
+/// The name the phone was given in its settings ("OnePlus 9 Pro"), or else
+/// its model.
+pub fn device_name() -> Option<String> {
+    with_env("device name", |env, ctx| {
+        let resolver = env
+            .call_method(
+                ctx,
+                "getContentResolver",
+                "()Landroid/content/ContentResolver;",
+                &[],
+            )?
+            .l()?;
+        let key = env.new_string("device_name")?;
+        let mut name = env
+            .call_static_method(
+                "android/provider/Settings$Global",
+                "getString",
+                "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&resolver), JValue::Object(&key)],
+            )?
+            .l()?;
+        if name.is_null() {
+            name = env
+                .get_static_field("android/os/Build", "MODEL", "Ljava/lang/String;")?
+                .l()?;
+        }
+        if name.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(String::from(env.get_string(&JString::from(name))?)))
+    })
+    .flatten()
 }
 
 /// Files written by path into shared storage are not indexed by MediaStore on

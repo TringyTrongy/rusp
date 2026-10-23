@@ -27,6 +27,14 @@ tracing = { workspace = true }
 # Text shared from other apps arrives as a percent-encoded data: URL.
 percent-encoding = "2"
 
+[target.'cfg(windows)'.dependencies]
+# Whether Windows treats the network as Public, which closes it to devices nearby.
+windows = { version = "0.62", features = [
+    "Win32_Networking_NetworkListManager",
+    "Win32_System_Com",
+] }
+if-addrs = "0.13"
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 # The JVM and application context, set up by Tauri; lets the transfer service

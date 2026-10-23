@@ -89,6 +89,24 @@ pub fn format_bytes(n: u64) -> String {
     format!("{v:.1} {}", UNITS[unit])
 }
 
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Exactly `N` bytes from hex, in either case.
+pub(crate) fn from_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let s = s.as_bytes();
+    if s.len() != N * 2 {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = [0u8; N];
+    for (i, pair) in s.chunks(2).enumerate() {
+        out[i] = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(out)
+}
+
 /// Add the default port to a relay address that lacks one.
 pub(crate) fn normalize_relay(addr: &str) -> String {
     let addr = addr.trim();
@@ -135,6 +153,16 @@ mod tests {
         assert_eq!(normalize_relay("::1"), "[::1]:9009");
         assert_eq!(normalize_relay("[::1]"), "[::1]:9009");
         assert_eq!(normalize_relay("[::1]:80"), "[::1]:80");
+    }
+
+    #[test]
+    fn hex_round_trips() {
+        let bytes = [0x00, 0x7f, 0xa5, 0xff];
+        assert_eq!(to_hex(&bytes), "007fa5ff");
+        assert_eq!(from_hex::<4>("007FA5ff"), Some(bytes));
+        assert_eq!(from_hex::<4>("007fa5f"), None);
+        assert_eq!(from_hex::<2>("0g12"), None);
+        assert_eq!(from_hex::<1>("+f"), None);
     }
 
     #[test]

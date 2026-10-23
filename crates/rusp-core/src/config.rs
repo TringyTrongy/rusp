@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::code::CodeStyle;
+use crate::nearby::NearbyMode;
 use crate::transport::Options;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +21,10 @@ pub struct Settings {
     pub download_dir: Option<PathBuf>,
     /// The kind of code a send gets.
     pub code_style: CodeStyle,
+    /// What nearby devices see this one as. Empty or `None` = the host name.
+    pub device_name: Option<String>,
+    /// Who can send to this device without a code.
+    pub nearby: NearbyMode,
 }
 
 /// One-off overrides from flags or environment variables; never saved.
@@ -39,14 +44,36 @@ impl Default for Settings {
             lan: true,
             download_dir: None,
             code_style: CodeStyle::Digits,
+            device_name: None,
+            nearby: NearbyMode::Everyone,
         }
     }
 }
 
 impl Settings {
+    /// `<config dir>/rusp`, e.g. `%APPDATA%\rusp` or `~/.config/rusp`, where
+    /// the settings, this device's key and the remembered devices are kept.
+    pub fn default_dir() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("rusp"))
+    }
+
     /// `<config dir>/rusp/config.json`, e.g. `%APPDATA%\rusp\config.json` or `~/.config/rusp/config.json`.
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("rusp").join("config.json"))
+        Self::default_dir().map(|d| d.join("config.json"))
+    }
+
+    /// The name nearby devices see: the one set, or else the host name.
+    pub fn device_name(&self) -> String {
+        let set = self
+            .device_name
+            .as_deref()
+            .map(crate::identity::sanitize_name)
+            .unwrap_or_default();
+        if set.is_empty() {
+            crate::identity::default_name()
+        } else {
+            set
+        }
     }
 
     pub fn load(path: &Path) -> io::Result<Settings> {
@@ -111,5 +138,42 @@ impl Settings {
             .clone()
             .or_else(dirs::download_dir)
             .unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_before_nearby_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            br#"{"relay":"r.example:9009","relay_password":null,"lan":false,"download_dir":null,"code_style":"digits"}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(s.relay.as_deref(), Some("r.example:9009"));
+        assert!(!s.lan);
+        assert_eq!(s.nearby, NearbyMode::Everyone);
+        assert_eq!(s.device_name, None);
+        assert!(!s.device_name().is_empty());
+
+        let s = Settings {
+            device_name: Some("  Den PC\u{202e} ".into()),
+            nearby: NearbyMode::Known,
+            ..s
+        };
+        s.save(&path).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.device_name(), "Den PC");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains(r#""nearby": "known""#)
+        );
     }
 }

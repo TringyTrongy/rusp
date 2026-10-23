@@ -45,6 +45,10 @@ pub struct PeerView {
     pub trust: Trust,
     /// The check number both screens show, until the device is remembered.
     pub check: Option<String>,
+    /// What a remembered device calls itself now, when that isn't the name
+    /// it was remembered under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calls_itself: Option<String>,
 }
 
 /// Steps of moving a transfer onto a direct Wi-Fi link.

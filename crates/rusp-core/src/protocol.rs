@@ -54,6 +54,23 @@ pub enum Platform {
     Unknown,
 }
 
+impl Platform {
+    /// The platform this build runs on, as an app describes itself.
+    pub fn native() -> Platform {
+        if cfg!(target_os = "android") {
+            Platform::Android
+        } else if cfg!(windows) {
+            Platform::Windows
+        } else if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else if cfg!(target_os = "linux") {
+            Platform::Linux
+        } else {
+            Platform::Unknown
+        }
+    }
+}
+
 /// How a device describes itself. Self-declared, so only good as a label.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -201,7 +218,9 @@ pub enum Msg {
     Cancel {
         reason: String,
     },
-    /// Keeps a link known to be alive; ignored wherever it may be sent.
+    /// Keeps a link known to be alive; ignored wherever it may be sent. A
+    /// receiver that accepted sends one before it gets ready to receive,
+    /// which a sender waiting a limited time for the answer takes as one.
     Ping,
 
     // Feature "direct".

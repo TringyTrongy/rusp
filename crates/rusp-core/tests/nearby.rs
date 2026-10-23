@@ -1,0 +1,628 @@
+//! Nearby devices on one machine: finding each other, the handshake and check
+//! number, who gets asked, busy devices, time limits, and remembering.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusp_core::events::NoEvents;
+use rusp_core::nearby::presence::{Announce, Flags, Kind, Probe};
+use rusp_core::nearby::{
+    Device, Limits, NearbyConfig, NearbyMode, NearbyService, Requests, SimpleSlot, Slot,
+};
+use rusp_core::transfer::{Decision, Incoming, Source};
+use rusp_core::{Error, Event, EventSink, Platform, ReceiveOptions, SendRequest, Trust};
+use tempfile::TempDir;
+use tokio::net::UdpSocket;
+use tokio::time::{sleep, timeout};
+
+/// Each test gets presence ports of its own, so tests can run in parallel.
+fn port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(39_700);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+struct Node {
+    svc: NearbyService,
+    requests: Requests,
+    slot: Arc<SimpleSlot>,
+    _dir: TempDir,
+}
+
+fn node(name: &str, port: u16, tweak: impl FnOnce(&mut NearbyConfig)) -> Node {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = NearbyConfig::new(dir.path(), name, Platform::Linux);
+    cfg.presence_port = port;
+    cfg.loopback = true;
+    cfg.limits = Limits {
+        cooldown: Duration::ZERO,
+        mute: Duration::ZERO,
+        ..Limits::default()
+    };
+    tweak(&mut cfg);
+    let slot = Arc::new(SimpleSlot::default());
+    let (svc, requests) = NearbyService::start(cfg, slot.clone()).unwrap();
+    Node {
+        svc,
+        requests,
+        slot,
+        _dir: dir,
+    }
+}
+
+/// A visible node on a port of its own.
+fn visible(name: &str, tweak: impl FnOnce(&mut NearbyConfig)) -> Node {
+    let n = node(name, port(), tweak);
+    n.svc.set_visible(true).unwrap();
+    n
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+/// `to` as `from`'s list shows it, asked for directly on loopback.
+async fn find(from: &Node, to: &Node) -> Device {
+    let scan = from.svc.scan();
+    let name = to.svc.name();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            scan.probe(loopback(to.svc.presence_port()));
+            sleep(Duration::from_millis(150)).await;
+            if let Some(d) = scan.devices().into_iter().find(|d| d.name == name) {
+                return d;
+            }
+        }
+    })
+    .await
+    .expect("the device shows up")
+}
+
+fn text(t: &str) -> SendRequest {
+    SendRequest {
+        text: Some(t.into()),
+        ..Default::default()
+    }
+}
+
+fn ropts(dir: &TempDir) -> ReceiveOptions {
+    ReceiveOptions {
+        out_dir: dir.path().into(),
+        overwrite: false,
+    }
+}
+
+#[derive(Default, Clone)]
+struct Recorder(Arc<Mutex<Vec<Event>>>);
+
+impl EventSink for Recorder {
+    fn emit(&self, event: Event) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+impl Recorder {
+    fn peer(&self) -> Option<rusp_core::PeerView> {
+        self.0.lock().unwrap().iter().find_map(|e| match e {
+            Event::Peer(p) => Some(p.clone()),
+            _ => None,
+        })
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, Event::Cancelled))
+    }
+}
+
+const LONG: Duration = Duration::from_secs(20);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_services_find_each_other_and_never_themselves() {
+    let shared_port = port();
+    let a = node("Alice's PC", shared_port, |_| {});
+    let b = node("Bob's Phone", shared_port, |_| {});
+    a.svc.set_visible(true).unwrap();
+    b.svc.set_visible(true).unwrap();
+    let (mut sa, mut sb) = (a.svc.scan(), b.svc.scan());
+    let names = |s: &rusp_core::nearby::Scan| -> Vec<String> {
+        s.devices().into_iter().map(|d| d.name).collect()
+    };
+    timeout(Duration::from_secs(8), async {
+        while names(&sa) != ["Bob's Phone"] || names(&sb) != ["Alice's PC"] {
+            assert!(!names(&sa).contains(&"Alice's PC".to_string()));
+            assert!(!names(&sb).contains(&"Bob's Phone".to_string()));
+            tokio::select! {
+                _ = sa.changed() => {}
+                _ = sb.changed() => {}
+            }
+        }
+    })
+    .await
+    .expect("both find each other by broadcast");
+    let bob = &sa.devices()[0];
+    assert_eq!(bob.platform, Platform::Linux);
+    assert!(!bob.remembered && !bob.busy);
+
+    // Going away says bye, and the list drops it without waiting.
+    b.svc.set_visible(false).unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !sa.devices().is_empty() {
+            sa.changed().await;
+        }
+    })
+    .await
+    .expect("bye removes the device");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_heard_from_once_expires() {
+    let a = node("Alice's PC", port(), |c| {
+        c.limits.expire = Duration::from_millis(800)
+    });
+    let fake = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let fake_port = fake.local_addr().unwrap().port();
+    let answer_once = tokio::spawn(async move {
+        let mut buf = [0u8; 600];
+        let (n, from) = fake.recv_from(&mut buf).await.unwrap();
+        let probe = Probe::parse(&buf[..n]).expect("a probe");
+        let reply = Announce {
+            kind: Kind::Reply,
+            nonce: probe.nonce,
+            instance: [7; 16],
+            tcp_port: 1,
+            platform: Platform::Android,
+            flags: Flags::default(),
+            key_id: [9; 8],
+            name: "Phone\u{202e}\n".into(),
+        };
+        fake.send_to(&reply.encode(), from).await.unwrap();
+        fake
+    });
+    let mut scan = a.svc.scan();
+    scan.probe(loopback(fake_port));
+    let found = timeout(Duration::from_secs(3), scan.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    // Names are cleaned up before anyone sees them.
+    assert_eq!(found[0].name, "Phone");
+    assert_eq!(found[0].platform, Platform::Android);
+    let _silent = answer_once.await.unwrap();
+    let start = std::time::Instant::now();
+    let gone = timeout(Duration::from_secs(3), scan.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(gone.is_empty());
+    assert!(
+        start.elapsed() >= Duration::from_millis(400),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_shows_the_same_check_number_on_both_sides() {
+    let a = node("Alice's PC", port(), |_| {});
+    let mut b = visible("Bob's Phone", |_| {});
+    let dst = tempfile::tempdir().unwrap();
+    let bob = find(&a, &b).await;
+    assert_eq!(bob.platform, Platform::Linux);
+
+    let events = Recorder::default();
+    let sending = a.svc.send_to(&bob, text("hello, Bob"), &events);
+    let receiving = async {
+        let request = b.requests.next().await.unwrap();
+        let shown = request.peer().clone();
+        let asked = Arc::new(Mutex::new(None));
+        let asked2 = asked.clone();
+        let got = request
+            .receive(
+                &ropts(&dst),
+                &NoEvents,
+                move |incoming: Incoming| async move {
+                    *asked2.lock().unwrap() = incoming.peer;
+                    true
+                },
+            )
+            .await;
+        (shown, asked.lock().unwrap().clone(), got)
+    };
+    let (met, (shown, asked, got)) = timeout(LONG, async { tokio::join!(sending, receiving) })
+        .await
+        .unwrap();
+    let met = met.unwrap();
+    assert_eq!(got.unwrap().text.as_deref(), Some("hello, Bob"));
+
+    // Each side sees the other by its proven name, as a new device.
+    assert_eq!(shown.name, "Alice's PC");
+    assert_eq!(shown.trust, Trust::New);
+    assert_eq!(met.peer.name, "Bob's Phone");
+    assert_eq!(met.peer.trust, Trust::New);
+    assert_eq!(asked.as_ref(), Some(&shown));
+    let sender_saw = events.peer().unwrap();
+    assert_eq!(sender_saw, met.peer);
+    let (s, r) = (sender_saw.check.unwrap(), shown.check.unwrap());
+    assert_eq!(s, r);
+    assert_eq!(s.len(), 7);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remembering_pins_only_when_ticked_and_only_once_finished() {
+    let a = node("Alice's PC", port(), |_| {});
+    let mut b = visible("Bob's Phone", |_| {});
+    let dst = tempfile::tempdir().unwrap();
+    let bob = find(&a, &b).await;
+    let alice_key = *a.svc.identity().public();
+
+    // Accepted without ticking Remember: nothing is pinned.
+    let send = a.svc.send_to(&bob, text("one"), &NoEvents);
+    let recv = async {
+        let r = b.requests.next().await.unwrap();
+        r.receive(&ropts(&dst), &NoEvents, |_| async { true }).await
+    };
+    let (met, got) = tokio::join!(send, recv);
+    got.unwrap();
+    assert!(b.svc.known().is_empty());
+    assert!(a.svc.known().is_empty());
+
+    // Ticked, but the transfer fails before it finishes: still nothing.
+    let mut broken = SendRequest::default();
+    broken
+        .add_file(
+            "gone.bin",
+            10,
+            Source::opener(|| Err(std::io::Error::other("unplugged"))),
+        )
+        .unwrap();
+    let send = a.svc.send_to(&bob, broken, &NoEvents);
+    let recv = async {
+        let r = b.requests.next().await.unwrap();
+        r.receive(&ropts(&dst), &NoEvents, |_| async {
+            Decision {
+                accept: true,
+                remember: true,
+                block: false,
+            }
+        })
+        .await
+    };
+    let (sent, got) = tokio::join!(send, recv);
+    assert!(sent.is_err() && got.is_err());
+    assert!(b.svc.known().is_empty());
+
+    // Ticked and finished: pinned, on the receiver's side only.
+    let send = a.svc.send_to(&bob, text("three"), &NoEvents);
+    let recv = async {
+        let r = b.requests.next().await.unwrap();
+        r.receive(&ropts(&dst), &NoEvents, |_| async {
+            Decision {
+                accept: true,
+                remember: true,
+                block: false,
+            }
+        })
+        .await
+    };
+    let (met3, got) = tokio::join!(send, recv);
+    got.unwrap();
+    let known = b.svc.known();
+    assert_eq!(known.len(), 1);
+    assert!(known[0].remembered);
+    assert_eq!(known[0].name, "Alice's PC");
+    assert_eq!(known[0].public_key(), Some(alice_key));
+    assert!(a.svc.known().is_empty());
+
+    // The sender remembers when its user says so.
+    assert!(a.svc.remember(&met3.unwrap()).unwrap());
+    assert_eq!(a.svc.known().len(), 1);
+    drop(met);
+
+    // Next time both know each other: no check number, a ✓ in the list.
+    let bob = find(&a, &b).await;
+    assert!(bob.remembered);
+    let events = Recorder::default();
+    let send = a.svc.send_to(&bob, text("four"), &events);
+    let recv = async {
+        let r = b.requests.next().await.unwrap();
+        let peer = r.peer().clone();
+        (
+            peer,
+            r.receive(&ropts(&dst), &NoEvents, |_| async { true }).await,
+        )
+    };
+    let (sent, (peer, got)) = tokio::join!(send, recv);
+    sent.unwrap();
+    got.unwrap();
+    assert_eq!(peer.trust, Trust::Remembered);
+    assert_eq!(peer.check, None);
+    assert_eq!(events.peer().unwrap().trust, Trust::Remembered);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_with_another_key_is_refused() {
+    let a = node("Alice's PC", port(), |_| {});
+    let mut b = visible("Bob's Phone", |_| {});
+    let mut bob = find(&a, &b).await;
+    bob.key_id[0] ^= 1;
+    let sent = timeout(LONG, a.svc.send_to(&bob, text("hi"), &NoEvents))
+        .await
+        .unwrap();
+    assert!(matches!(sent, Err(Error::IdentityChanged)), "{sent:?}");
+    assert!(
+        timeout(Duration::from_millis(500), b.requests.next())
+            .await
+            .is_err()
+    );
+}
+
+/// What `b` sees when `a` sends it a message: the request's peer, or why the
+/// sender was turned away before anyone was asked.
+async fn attempt(
+    a: &Node,
+    b: &mut Node,
+    bob: &Device,
+    decide: Decision,
+) -> Result<rusp_core::PeerView, Error> {
+    let dst = tempfile::tempdir().unwrap();
+    let send = a.svc.send_to(bob, text("knock knock"), &NoEvents);
+    let recv = async {
+        let r = timeout(Duration::from_secs(3), b.requests.next())
+            .await
+            .ok()??;
+        let peer = r.peer().clone();
+        let _ = r
+            .receive(&ropts(&dst), &NoEvents, move |_| async move { decide })
+            .await;
+        Some(peer)
+    };
+    let (sent, seen) = timeout(LONG, async { tokio::join!(send, recv) })
+        .await
+        .unwrap();
+    match seen {
+        Some(peer) => Ok(peer),
+        None => Err(sent.expect_err("refused before anyone was asked")),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_gets_asked() {
+    let a = node("Alice's PC", port(), |_| {});
+    let mut b = visible("Bob's Phone", |_| {});
+    let alice = *a.svc.identity().public();
+    let yes = Decision::from(true);
+    // Found once: a device that only takes transfers from devices it
+    // remembered isn't listed by strangers.
+    let bob = find(&a, &b).await;
+
+    // A stranger is asked about.
+    assert_eq!(
+        attempt(&a, &mut b, &bob, yes).await.unwrap().trust,
+        Trust::New
+    );
+
+    // Another remembered device going by the same name is a warning, and
+    // can't be remembered in its place.
+    b.svc
+        .update_known(|k| k.remember(&[42; 32], "alice's pc", Platform::Windows, None))
+        .unwrap();
+    let remember = Decision {
+        accept: true,
+        remember: true,
+        block: false,
+    };
+    assert_eq!(
+        attempt(&a, &mut b, &bob, remember).await.unwrap().trust,
+        Trust::Mismatch
+    );
+    assert!(b.svc.known().iter().all(|d| d.public_key() != Some(alice)));
+    b.svc.update_known(|k| k.forget(&[42; 32])).unwrap();
+
+    // Only remembered devices: a stranger is turned away without a question.
+    b.svc.set_mode(NearbyMode::Known).unwrap();
+    let refused = attempt(&a, &mut b, &bob, yes).await.unwrap_err();
+    assert!(
+        matches!(&refused, Error::Declined(r) if r.contains("unknown devices")),
+        "{refused:?}"
+    );
+    // A remembered one is asked.
+    b.svc
+        .update_known(|k| k.remember(&alice, "Alice's PC", Platform::Linux, None))
+        .unwrap();
+    let peer = attempt(&a, &mut b, &bob, yes).await.unwrap();
+    assert_eq!(peer.trust, Trust::Remembered);
+    assert_eq!(peer.check, None);
+
+    // A blocked device is told the device is busy.
+    b.svc.set_mode(NearbyMode::Everyone).unwrap();
+    b.svc
+        .update_known(|k| k.block(&alice, "Alice's PC", Platform::Linux))
+        .unwrap();
+    assert!(matches!(
+        attempt(&a, &mut b, &bob, yes).await,
+        Err(Error::Busy)
+    ));
+
+    // Blocking from the question works the same way next time.
+    b.svc.update_known(|k| k.forget(&alice)).unwrap();
+    let block = Decision {
+        accept: false,
+        remember: false,
+        block: true,
+    };
+    assert!(attempt(&a, &mut b, &bob, block).await.is_ok());
+    assert!(b.svc.known().iter().any(|d| d.blocked && !d.remembered));
+    assert!(matches!(
+        attempt(&a, &mut b, &bob, yes).await,
+        Err(Error::Busy)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_device_says_so_and_two_at_once_get_one_question() {
+    let a1 = node("Alice's PC", port(), |_| {});
+    let a2 = node("Carol's Laptop", port(), |_| {});
+    let b = visible("Bob's Phone", |_| {});
+    let bob = find(&a1, &b).await;
+
+    // Busy with something else.
+    assert!(b.slot.try_take());
+    let sent = timeout(LONG, a1.svc.send_to(&bob, text("hi"), &NoEvents))
+        .await
+        .unwrap();
+    assert!(matches!(sent, Err(Error::Busy)), "{sent:?}");
+    b.slot.free();
+
+    // Two at once: one question, one busy answer.
+    let bob2 = find(&a2, &b).await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let questions = asked.clone();
+    let mut requests = b.requests;
+    let serving = tokio::spawn(async move {
+        let dst = tempfile::tempdir().unwrap();
+        while let Some(r) = requests.next().await {
+            let questions = questions.clone();
+            let _ = r
+                .receive(&ropts(&dst), &NoEvents, move |_| async move {
+                    questions.fetch_add(1, Ordering::SeqCst);
+                    sleep(Duration::from_millis(1500)).await;
+                    false
+                })
+                .await;
+        }
+    });
+    let (r1, r2) = timeout(LONG, async {
+        tokio::join!(
+            a1.svc.send_to(&bob, text("from Alice"), &NoEvents),
+            a2.svc.send_to(&bob2, text("from Carol"), &NoEvents),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let busy = [&r1, &r2]
+        .iter()
+        .filter(|r| matches!(r, Err(Error::Busy)))
+        .count();
+    let declined = [&r1, &r2]
+        .iter()
+        .filter(|r| matches!(r, Err(Error::Declined(_))))
+        .count();
+    assert_eq!((busy, declined), (1, 1), "{r1:?} {r2:?}");
+    serving.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_question_is_declined() {
+    let a = node("Alice's PC", port(), |_| {});
+    let mut b = visible("Bob's Phone", |c| {
+        c.limits.prompt = Duration::from_millis(300)
+    });
+    let dst = tempfile::tempdir().unwrap();
+    let bob = find(&a, &b).await;
+    let send = a.svc.send_to(&bob, text("anyone?"), &NoEvents);
+    let recv = async {
+        let r = b.requests.next().await.unwrap();
+        r.receive(&ropts(&dst), &NoEvents, |_| std::future::pending::<bool>())
+            .await
+    };
+    let (sent, got) = timeout(LONG, async { tokio::join!(send, recv) })
+        .await
+        .unwrap();
+    assert!(
+        matches!(&got, Err(Error::Declined(r)) if r.contains("in time")),
+        "{got:?}"
+    );
+    assert!(matches!(sent, Err(Error::Declined(_))), "{sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sender_that_gives_up_closes_the_question() {
+    let a = node("Alice's PC", port(), |c| {
+        c.limits.give_up = Duration::from_millis(400)
+    });
+    let mut b = visible("Bob's Phone", |_| {});
+    let dst = tempfile::tempdir().unwrap();
+    let bob = find(&a, &b).await;
+    let events = Recorder::default();
+    let send = a.svc.send_to(&bob, text("anyone?"), &NoEvents);
+    let recv = async {
+        let r = b.requests.next().await.unwrap();
+        r.receive(&ropts(&dst), &events, |_| std::future::pending::<bool>())
+            .await
+    };
+    let (sent, got) = timeout(LONG, async { tokio::join!(send, recv) })
+        .await
+        .unwrap();
+    assert!(matches!(sent, Err(Error::NoAnswer)), "{sent:?}");
+    assert!(
+        matches!(&got, Err(Error::Cancelled(r)) if r == "nobody answered"),
+        "{got:?}"
+    );
+    assert!(events.cancelled());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_offer_from_a_stranger_is_refused_before_asking() {
+    let a = node("Alice's PC", port(), |_| {});
+    let mut b = visible("Bob's Phone", |_| {});
+    let dst = tempfile::tempdir().unwrap();
+    let bob = find(&a, &b).await;
+    let big = "x".repeat(5 << 20);
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let send = a.svc.send_to(&bob, text(&big), &NoEvents);
+    let questions = asked.clone();
+    let recv = async {
+        let r = b.requests.next().await.unwrap();
+        r.receive(&ropts(&dst), &NoEvents, move |_| async move {
+            questions.fetch_add(1, Ordering::SeqCst);
+            true
+        })
+        .await
+    };
+    let (sent, got) = timeout(LONG, async { tokio::join!(send, recv) })
+        .await
+        .unwrap();
+    assert!(sent.is_err());
+    assert!(
+        matches!(&got, Err(Error::Protocol(m)) if m.contains("frame length")),
+        "{got:?}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+    // From a remembered device the same offer is fine.
+    let alice = *a.svc.identity().public();
+    b.svc
+        .update_known(|k| k.remember(&alice, "Alice's PC", Platform::Linux, None))
+        .unwrap();
+    let send = a.svc.send_to(&bob, text(&big), &NoEvents);
+    let recv = async {
+        let r = b.requests.next().await.unwrap();
+        r.receive(&ropts(&dst), &NoEvents, |_| async { true }).await
+    };
+    let (sent, got) = timeout(LONG, async { tokio::join!(send, recv) })
+        .await
+        .unwrap();
+    sent.unwrap();
+    assert_eq!(got.unwrap().text.map(|t| t.len()), Some(big.len()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_outside_the_local_network_get_no_answer() {
+    let a = node("Alice's PC", port(), |_| {});
+    // Without the test switch, loopback is not the local network.
+    let b = visible("Bob's Phone", |c| c.loopback = false);
+    let scan = a.svc.scan();
+    for _ in 0..5 {
+        scan.probe(loopback(b.svc.presence_port()));
+        sleep(Duration::from_millis(200)).await;
+    }
+    assert!(scan.devices().iter().all(|d| d.name != "Bob's Phone"));
+}

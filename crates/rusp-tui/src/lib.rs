@@ -7,6 +7,7 @@ mod ui;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
@@ -15,9 +16,11 @@ use ratatui::crossterm::event::{
     KeyEventKind, KeyModifiers,
 };
 use ratatui::crossterm::execute;
+use rusp_core::nearby::{NearbyConfig, Request, SimpleSlot};
+use rusp_core::transfer::Decision;
 use rusp_core::{
-    Code, CodeStyle, Event, Incoming, Offer, Overrides, ReceiveOptions, ReceiveSummary,
-    SendRequest, Settings,
+    Code, CodeStyle, Event, Incoming, NearbyMode, NearbyService, Offer, Overrides, PeerView,
+    Platform, ReceiveOptions, ReceiveSummary, SendRequest, Settings, Trust,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -68,7 +71,9 @@ fn spawn_input_thread(tx: mpsc::UnboundedSender<Msg>) {
 pub(crate) enum Msg {
     Term(TermEvent),
     Core(Event),
-    Offer(Offer, oneshot::Sender<bool>),
+    Offer(Box<Incoming>, oneshot::Sender<Decision>),
+    /// A device nearby asks to send, while the Receive screen is open.
+    Nearby(Box<Request>),
     Finished(Result<Outcome, String>),
 }
 
@@ -99,6 +104,8 @@ pub(crate) struct SettingsForm {
     pub lan: bool,
     pub download: TextField,
     pub codes: CodeStyle,
+    pub name: TextField,
+    pub nearby: NearbyMode,
     pub sel: usize,
     pub editing: bool,
     pub message: Option<String>,
@@ -116,10 +123,14 @@ const CODE_STYLES: [CodeStyle; 8] = [
     CodeStyle::Words(8),
 ];
 
+/// The choices of the Nearby row, in order.
+const NEARBY_MODES: [NearbyMode; 3] = [NearbyMode::Everyone, NearbyMode::Known, NearbyMode::Off];
+
 impl SettingsForm {
-    pub const ROWS: usize = 5;
+    pub const ROWS: usize = 7;
     pub const LAN_ROW: usize = 2;
     pub const CODES_ROW: usize = 4;
+    pub const NEARBY_ROW: usize = 6;
 
     fn new(s: &Settings) -> Self {
         Self {
@@ -128,6 +139,8 @@ impl SettingsForm {
             lan: s.lan,
             download: TextField::new(s.download_dir().display().to_string()),
             codes: s.code_style,
+            name: TextField::new(s.device_name.clone().unwrap_or_default()),
+            nearby: s.nearby,
             sel: 0,
             editing: false,
             message: None,
@@ -144,11 +157,22 @@ impl SettingsForm {
         self.codes = CODE_STYLES[if forward { at + 1 } else { at + n - 1 } % n];
     }
 
+    /// Step the Nearby row forward or back, wrapping around.
+    fn step_nearby(&mut self, forward: bool) {
+        let n = NEARBY_MODES.len();
+        let at = NEARBY_MODES
+            .iter()
+            .position(|m| *m == self.nearby)
+            .unwrap_or(0);
+        self.nearby = NEARBY_MODES[if forward { at + 1 } else { at + n - 1 } % n];
+    }
+
     fn field_mut(&mut self) -> Option<&mut TextField> {
         match self.sel {
             0 => Some(&mut self.relay),
             1 => Some(&mut self.password),
             3 => Some(&mut self.download),
+            5 => Some(&mut self.name),
             _ => None,
         }
     }
@@ -161,6 +185,9 @@ impl SettingsForm {
             lan: self.lan,
             download_dir: opt(&self.download).map(PathBuf::from),
             code_style: self.codes,
+            device_name: Some(rusp_core::identity::sanitize_name(&self.name.value))
+                .filter(|n| !n.is_empty()),
+            nearby: self.nearby,
         }
     }
 }
@@ -170,7 +197,11 @@ pub(crate) struct Transfer {
     pub code: String,
     pub status: String,
     pub offer: Option<Offer>,
-    pub decision: Option<oneshot::Sender<bool>>,
+    pub decision: Option<oneshot::Sender<Decision>>,
+    /// The device on the other end of a Nearby transfer.
+    pub peer: Option<PeerView>,
+    /// Remember the device once the transfer finishes.
+    pub remember: bool,
     pub files: usize,
     pub total: u64,
     pub done: u64,
@@ -194,6 +225,8 @@ impl Transfer {
             status: String::new(),
             offer: None,
             decision: None,
+            peer: None,
+            remember: false,
             files: 0,
             total: 0,
             done: 0,
@@ -293,7 +326,22 @@ impl Transfer {
             }
             Event::FileDone { .. } => self.files_done += 1,
             Event::Finished => {}
-            Event::Peer(_) | Event::Direct { .. } | Event::LinkChanged { .. } => {}
+            Event::Peer(p) => self.peer = Some(p),
+            Event::Direct { .. } | Event::LinkChanged { .. } => {}
+        }
+    }
+
+    /// Answer the offer on screen.
+    fn answer(&mut self, accept: bool, block: bool) {
+        if let Some(decision) = self.decision.take() {
+            let _ = decision.send(Decision {
+                accept,
+                remember: accept && self.remember,
+                block,
+            });
+            if accept {
+                self.status = "Accepted".into();
+            }
         }
     }
 }
@@ -306,6 +354,8 @@ pub(crate) struct App {
     tx: mpsc::UnboundedSender<Msg>,
     pub tick: usize,
     pub flash: Option<String>,
+    /// Visible to devices nearby, while the Receive screen is open.
+    pub nearby: Option<(NearbyService, JoinHandle<()>)>,
     quit: bool,
 }
 
@@ -324,8 +374,54 @@ impl App {
             tx,
             tick: 0,
             flash: None,
+            nearby: None,
             quit: false,
         }
+    }
+
+    /// Be visible to devices nearby, passing their requests on.
+    fn show_nearby(&mut self) {
+        if self.nearby.is_some() || self.settings.nearby == NearbyMode::Off {
+            return;
+        }
+        let Some(dir) = Settings::default_dir() else {
+            return;
+        };
+        let mut cfg = NearbyConfig::new(dir, &self.settings.device_name(), Platform::Cli);
+        cfg.mode = self.settings.nearby;
+        let started = NearbyService::start(cfg, Arc::new(SimpleSlot::default())).and_then(
+            |(service, requests)| service.set_visible(true).map(|()| (service, requests)),
+        );
+        match started {
+            Ok((service, mut requests)) => {
+                let tx = self.tx.clone();
+                let forward = tokio::spawn(async move {
+                    while let Some(r) = requests.next().await {
+                        if tx.send(Msg::Nearby(Box::new(r))).is_err() {
+                            return;
+                        }
+                    }
+                });
+                self.nearby = Some((service, forward));
+            }
+            Err(e) => self.flash = Some(format!("Not visible to devices nearby: {e}")),
+        }
+    }
+
+    fn hide_nearby(&mut self) {
+        if let Some((_, forward)) = self.nearby.take() {
+            forward.abort();
+        }
+    }
+
+    /// What the Receive screen says about devices nearby.
+    pub fn nearby_note(&self) -> Option<String> {
+        let (service, _) = self.nearby.as_ref()?;
+        Some(format!(
+            "Devices nearby see this one as {} ({}) and can send to it without a code.",
+            service.name(),
+            service.fingerprint()
+        ))
     }
 
     pub fn options(&self) -> rusp_core::Options {
@@ -354,6 +450,7 @@ impl App {
         {
             task.abort();
         }
+        self.hide_nearby();
         Ok(())
     }
 
@@ -367,15 +464,31 @@ impl App {
                     t.on_event(ev);
                 }
             }
-            Msg::Offer(offer, decision) => {
+            Msg::Offer(incoming, decision) => {
                 if let Screen::Transfer(t) = &mut self.screen {
                     t.status = "Incoming transfer: accept it?".into();
+                    let Incoming { offer, peer } = *incoming;
                     t.offer = Some(offer);
+                    if peer.is_some() {
+                        t.peer = peer;
+                    }
                     t.decision = Some(decision);
+                }
+            }
+            // Only taken while the Receive screen waits; anything else
+            // drops it, which tells the device this one is busy.
+            Msg::Nearby(request) => {
+                if matches!(self.screen, Screen::Code { .. }) {
+                    self.hide_nearby();
+                    self.screen = self.start_nearby_receive(*request);
                 }
             }
             Msg::Finished(result) => {
                 if let Screen::Transfer(t) = &mut self.screen {
+                    // A question still on screen was given up on: a Nearby
+                    // request is declined when nobody answers in time.
+                    t.offer = None;
+                    t.decision = None;
                     t.task = None;
                     t.elapsed = t.started.map(|s| s.elapsed());
                     t.outcome = Some(match result {
@@ -539,7 +652,10 @@ impl App {
             Screen::Code { field, error } => match k.code {
                 KeyCode::Esc => next = Some(Screen::Home { sel: 2 }),
                 KeyCode::Enter => match Code::parse(&field.value) {
-                    Ok(code) => next = Some(self.start_receive(code)),
+                    Ok(code) => {
+                        self.hide_nearby();
+                        next = Some(self.start_receive(code));
+                    }
                     Err(e) => *error = Some(e.to_string()),
                 },
                 _ => {
@@ -580,6 +696,14 @@ impl App {
                         KeyCode::Left if form.sel == SettingsForm::CODES_ROW => {
                             form.step_codes(false)
                         }
+                        KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right
+                            if form.sel == SettingsForm::NEARBY_ROW =>
+                        {
+                            form.step_nearby(true)
+                        }
+                        KeyCode::Left if form.sel == SettingsForm::NEARBY_ROW => {
+                            form.step_nearby(false)
+                        }
                         KeyCode::Enter => form.editing = true,
                         KeyCode::Char('s') => {
                             let new = form.to_settings();
@@ -599,16 +723,22 @@ impl App {
             }
 
             Screen::Transfer(t) => {
-                if let Some(decision) = t.decision.take() {
+                if t.decision.is_some() {
+                    let nearby = t.peer.is_some();
                     match k.code {
                         KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                            let _ = decision.send(true);
-                            t.status = "Accepted".into();
+                            t.answer(true, false)
                         }
                         KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                            let _ = decision.send(false);
+                            t.answer(false, false)
                         }
-                        _ => t.decision = Some(decision),
+                        KeyCode::Char('r') | KeyCode::Char('R')
+                            if t.peer.as_ref().is_some_and(|p| p.trust == Trust::New) =>
+                        {
+                            t.remember = !t.remember
+                        }
+                        KeyCode::Char('b') | KeyCode::Char('B') if nearby => t.answer(false, true),
+                        _ => {}
                     }
                 } else if t.running() {
                     if matches!(k.code, KeyCode::Esc | KeyCode::Char('c')) {
@@ -624,6 +754,10 @@ impl App {
             }
         }
         if let Some(s) = next {
+            match s {
+                Screen::Code { .. } => self.show_nearby(),
+                _ => self.hide_nearby(),
+            }
             self.screen = s;
         }
     }
@@ -666,12 +800,7 @@ impl App {
             let sink = move |e: Event| {
                 let _ = sink_tx.send(Msg::Core(e));
             };
-            let offer_tx = tx.clone();
-            let decide = move |incoming: Incoming| async move {
-                let (otx, orx) = oneshot::channel();
-                let _ = offer_tx.send(Msg::Offer(incoming.offer, otx));
-                orx.await.unwrap_or(false)
-            };
+            let decide = ask(tx.clone());
             let ropts = ReceiveOptions {
                 out_dir,
                 overwrite: false,
@@ -682,6 +811,43 @@ impl App {
             ));
         }));
         Screen::Transfer(Box::new(t))
+    }
+
+    fn start_nearby_receive(&mut self, request: Request) -> Screen {
+        let out_dir = self.settings.download_dir();
+        let mut t = Transfer::new(false, String::new(), out_dir.clone());
+        let peer = request.peer().clone();
+        t.status = format!("{} wants to send you something…", peer.name);
+        t.peer = Some(peer);
+        let tx = self.tx.clone();
+        t.task = Some(tokio::spawn(async move {
+            let sink_tx = tx.clone();
+            let sink = move |e: Event| {
+                let _ = sink_tx.send(Msg::Core(e));
+            };
+            let ropts = ReceiveOptions {
+                out_dir,
+                overwrite: false,
+            };
+            let r = request.receive(&ropts, &sink, ask(tx.clone())).await;
+            let _ = tx.send(Msg::Finished(
+                r.map(Outcome::Received).map_err(|e| e.to_string()),
+            ));
+        }));
+        Screen::Transfer(Box::new(t))
+    }
+}
+
+/// Put an offer on screen and wait for the answer.
+fn ask(
+    tx: mpsc::UnboundedSender<Msg>,
+) -> impl FnOnce(Incoming) -> std::pin::Pin<Box<dyn Future<Output = Decision> + Send>> {
+    move |incoming| {
+        Box::pin(async move {
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.send(Msg::Offer(Box::new(incoming), otx));
+            orx.await.unwrap_or_default()
+        })
     }
 }
 
@@ -843,6 +1009,78 @@ mod snapshots {
         form.step_codes(true);
         assert_eq!(form.codes, CodeStyle::Words(2));
         assert_eq!(form.to_settings().code_style, CodeStyle::Words(2));
+    }
+
+    #[test]
+    fn nearby_row_steps_and_saves() {
+        let mut form = SettingsForm::new(&Settings::default());
+        assert_eq!(form.nearby, NearbyMode::Everyone);
+        form.step_nearby(false);
+        assert_eq!(form.nearby, NearbyMode::Off);
+        form.step_nearby(true);
+        form.step_nearby(true);
+        assert_eq!(form.nearby, NearbyMode::Known);
+        form.name = TextField::new("  Den PC ");
+        let s = form.to_settings();
+        assert_eq!(s.nearby, NearbyMode::Known);
+        assert_eq!(s.device_name.as_deref(), Some("Den PC"));
+        form.name = TextField::new("");
+        assert_eq!(form.to_settings().device_name, None);
+    }
+
+    #[test]
+    fn a_nearby_offer_shows_the_device_and_check_number() {
+        let mut a = app();
+        let mut t = Transfer::new(false, String::new(), PathBuf::from("/home/me/Downloads"));
+        t.on_event(Event::Peer(PeerView {
+            name: "Viswe's Phone".into(),
+            platform: Platform::Android,
+            trust: Trust::New,
+            check: Some("418 207".into()),
+            calls_itself: None,
+        }));
+        t.offer = Some(Offer {
+            files: vec![FileMeta {
+                path: "photo.jpg".into(),
+                size: 2_000_000,
+            }],
+            ..Offer::default()
+        });
+        let (tx, mut rx) = oneshot::channel();
+        t.decision = Some(tx);
+        a.screen = Screen::Transfer(Box::new(t));
+        let shown = render(&mut a);
+        assert!(shown.contains("Viswe's Phone"), "{shown}");
+        assert!(shown.contains("418 207"), "{shown}");
+        println!("{shown}");
+
+        // r ticks Remember, which goes with the answer.
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        a.on_key(key('r'));
+        a.on_key(key('y'));
+        let d = rx.try_recv().unwrap();
+        assert!(d.accept && d.remember && !d.block);
+    }
+
+    #[test]
+    fn an_offer_nobody_answered_leaves_the_screen_when_declined() {
+        let mut a = app();
+        let mut t = Transfer::new(false, String::new(), PathBuf::from("/home/me/Downloads"));
+        t.offer = Some(Offer::default());
+        let (tx, _rx) = oneshot::channel();
+        t.decision = Some(tx);
+        a.screen = Screen::Transfer(Box::new(t));
+        a.handle(Msg::Finished(Err("nobody answered in time".into())));
+        let shown = render(&mut a);
+        assert!(!shown.contains("y accept"), "{shown}");
+        assert!(shown.contains("Enter back to menu"), "{shown}");
+        let Screen::Transfer(t) = &a.screen else {
+            panic!("still on the transfer screen")
+        };
+        assert!(t.offer.is_none() && t.decision.is_none());
+        // The next key is the finished screen's, not a late answer.
+        a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(a.screen, Screen::Home { .. }));
     }
 
     #[test]

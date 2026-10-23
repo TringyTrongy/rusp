@@ -62,6 +62,19 @@ pub enum Error {
 
     #[error("{0}")]
     Input(String),
+
+    #[error("the other device is busy with another transfer; try again in a moment")]
+    Busy,
+
+    #[error("nobody answered on the other device")]
+    NoAnswer,
+
+    /// The device that answered isn't the one picked: its key differs.
+    #[error("device identity changed: the device that answered isn't the one you picked")]
+    IdentityChanged,
+
+    #[error("{0} isn't there any more; look for it again")]
+    DeviceGone(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

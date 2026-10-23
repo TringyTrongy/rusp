@@ -1,0 +1,289 @@
+//! Nearby devices in the app: the service that makes this device visible and
+//! lists others, wired to the transfer state.
+//!
+//! The service, the scan and the device list live beside the transfer task,
+//! not in it, so cancelling or dismissing a transfer leaves them alone, and
+//! on Android being visible doesn't keep the foreground service running.
+//! Requests take the app's one transfer slot under the same lock as
+//! everything else that starts a transfer, so two at once get one question.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rusp_core::nearby::{NearbyConfig, NearbyService, Request, Requests, Slot};
+use rusp_core::{Event, Platform, ReceiveOptions, Settings};
+use tauri::{AppHandle, Manager};
+
+use super::{AppState, Inner, MOBILE, PeerView, Phase, Status, finish, publish, update};
+
+/// The app's transfer slot: free while nothing runs, waits for an answer or
+/// is being set up.
+struct AppSlot(AppHandle);
+
+impl Slot for AppSlot {
+    fn try_take(&self) -> bool {
+        let state = self.0.state::<AppState>();
+        let mut inner = state.0.lock().unwrap();
+        if busy(&inner) {
+            return false;
+        }
+        inner.reserved = true;
+        true
+    }
+
+    fn free(&self) {
+        self.0.state::<AppState>().0.lock().unwrap().reserved = false;
+    }
+
+    fn busy(&self) -> bool {
+        busy(&self.0.state::<AppState>().0.lock().unwrap())
+    }
+}
+
+pub(crate) fn busy(inner: &Inner) -> bool {
+    inner.task.is_some() || inner.decision.is_some() || inner.reserved
+}
+
+/// What this device is called when the user hasn't named it: the name the
+/// phone was given in its settings, or the computer's host name.
+pub(crate) fn device_name(settings: &Settings) -> String {
+    #[cfg(target_os = "android")]
+    if settings
+        .device_name
+        .as_deref()
+        .is_none_or(|n| n.trim().is_empty())
+        && let Some(name) = super::android::device_name()
+    {
+        let name = rusp_core::identity::sanitize_name(&name);
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    settings.device_name()
+}
+
+/// Start the service, visible at once on desktop, and take its requests.
+pub(crate) fn start(app: &AppHandle, dir: PathBuf) {
+    let (name, mode) = {
+        let state = app.state::<AppState>();
+        let inner = state.0.lock().unwrap();
+        (device_name(&inner.settings), inner.settings.nearby)
+    };
+    let mut cfg = NearbyConfig::new(dir, &name, Platform::native());
+    cfg.mode = mode;
+    let started = {
+        let _rt = tauri::async_runtime::handle().inner().enter();
+        NearbyService::start(cfg, Arc::new(AppSlot(app.clone())))
+    };
+    let (service, requests) = match started {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("nearby devices are unavailable: {e}");
+            let state = app.state::<AppState>();
+            state.0.lock().unwrap().nearby_error = Some(e.to_string());
+            return;
+        }
+    };
+    // On Android the page says when it is in the foreground.
+    if !MOBILE && let Err(e) = service.set_visible(true) {
+        tracing::warn!("can't be visible to nearby devices: {e}");
+    }
+    app.state::<AppState>().0.lock().unwrap().nearby = Some(service);
+    tauri::async_runtime::spawn(serve(app.clone(), requests));
+    #[cfg(windows)]
+    watch_network_category(app.clone());
+}
+
+async fn serve(app: AppHandle, mut requests: Requests) {
+    while let Some(request) = requests.next().await {
+        take(&app, request);
+    }
+}
+
+/// A device nearby asks to send: show who, then receive as with a code.
+fn take(app: &AppHandle, request: Request) {
+    let peer = PeerView::from(request.peer());
+    let auto = request.auto_accept();
+    {
+        let state = app.state::<AppState>();
+        let mut inner = state.0.lock().unwrap();
+        let out_dir = inner.download_dir.clone();
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            tracing::warn!("cannot create {}: {e}", out_dir.display());
+            // Dropped after the lock: dropping frees the slot, which locks.
+            drop(inner);
+            drop(request);
+            return;
+        }
+        inner.generation += 1;
+        let generation = inner.generation;
+        inner.samples.clear();
+        inner.status = Status {
+            phase: Phase::Waiting,
+            sending: false,
+            message: if auto {
+                format!("Receiving from {}…", peer.name)
+            } else {
+                format!("{} wants to send you something…", peer.name)
+            },
+            peer: Some(peer),
+            saved_to: Some(out_dir.display().to_string()),
+            ..Default::default()
+        };
+        let ropts = ReceiveOptions {
+            out_dir,
+            overwrite: false,
+        };
+        let app2 = app.clone();
+        inner.task = Some(tauri::async_runtime::spawn(async move {
+            let sink_app = app2.clone();
+            let sink =
+                move |e: Event| update(&sink_app, generation, |inner| super::apply_event(inner, e));
+            let ask_app = app2.clone();
+            let decide = move |incoming| super::ask(ask_app, generation, incoming);
+            let r = request.receive(&ropts, &sink, decide).await;
+            finish(&app2, generation, r.map(Some));
+        }));
+    }
+    attention(app);
+    publish(app);
+}
+
+/// Flash the taskbar, so a request isn't missed behind other windows.
+pub(crate) fn attention(app: &AppHandle) {
+    #[cfg(desktop)]
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Critical));
+    }
+    #[cfg(mobile)]
+    let _ = app;
+}
+
+/// Look for devices while the Send screen is open, or stop.
+pub(crate) fn scan(app: &AppHandle, on: bool) {
+    {
+        let state = app.state::<AppState>();
+        let mut inner = state.0.lock().unwrap();
+        if on == inner.scan.is_some() {
+            return;
+        }
+        if let Some(task) = inner.scan.take() {
+            task.abort();
+            inner.devices.clear();
+            inner.prober = None;
+        }
+        if on && let Some(service) = inner.nearby.clone() {
+            let mut scan = service.scan();
+            inner.prober = Some(scan.prober());
+            #[cfg(target_os = "android")]
+            let lock = super::android::MulticastLock::acquire();
+            let app2 = app.clone();
+            inner.scan = Some(tauri::async_runtime::spawn(async move {
+                #[cfg(target_os = "android")]
+                let _lock = lock;
+                while let Some(devices) = scan.changed().await {
+                    app2.state::<AppState>().0.lock().unwrap().devices = devices;
+                    publish(&app2);
+                }
+            }));
+        }
+    }
+    publish(app);
+}
+
+/// Android: visible only while Rusp is on screen. Desktop apps stay visible
+/// while they run.
+pub(crate) fn foreground(app: &AppHandle, on: bool) {
+    if !on {
+        scan(app, false);
+    }
+    if !MOBILE {
+        return;
+    }
+    let service = app.state::<AppState>().0.lock().unwrap().nearby.clone();
+    let Some(service) = service else {
+        return;
+    };
+    if let Err(e) = service.set_visible(on) {
+        tracing::warn!("can't be visible to nearby devices: {e}");
+    }
+    #[cfg(target_os = "android")]
+    {
+        let held = (on && service.is_visible()).then(super::android::MulticastLock::acquire);
+        app.state::<AppState>().0.lock().unwrap().visible_lock = held;
+    }
+    publish(app);
+}
+
+/// Whether Windows treats a network this device is on as Public, which its
+/// firewall closes to devices nearby. Checked now and then, since the user
+/// can change it while Rusp runs.
+#[cfg(windows)]
+fn watch_network_category(app: AppHandle) {
+    std::thread::spawn(move || {
+        loop {
+            let public = netlist::public_network().unwrap_or(false);
+            let changed = {
+                let state = app.state::<AppState>();
+                let mut inner = state.0.lock().unwrap();
+                std::mem::replace(&mut inner.public_network, public) != public
+            };
+            if changed {
+                publish(&app);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
+    });
+}
+
+#[cfg(windows)]
+mod netlist {
+    use windows::Win32::Networking::NetworkListManager::{
+        INetworkListManager, NLM_ENUM_NETWORK_CONNECTED, NLM_NETWORK_CATEGORY_PUBLIC,
+        NetworkListManager,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
+
+    /// Whether a connected network that carries a local-network address is
+    /// in the Public category. Other networks, like a VPN's, don't matter.
+    pub fn public_network() -> windows::core::Result<bool> {
+        let adapters: Vec<String> = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| rusp_core::nearby::is_local(i.ip()))
+            .map(|i| i.adapter_name.trim_matches(['{', '}']).to_ascii_uppercase())
+            .collect();
+        // SAFETY: plain COM calls on this thread, which joins the
+        // multithreaded apartment first; every interface is released on drop.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let list: INetworkListManager =
+                CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)?;
+            let networks = list.GetNetworks(NLM_ENUM_NETWORK_CONNECTED)?;
+            loop {
+                let mut next = [None];
+                networks.Next(&mut next, None)?;
+                let Some(network) = next[0].take() else {
+                    return Ok(false);
+                };
+                if network.GetCategory()? != NLM_NETWORK_CATEGORY_PUBLIC {
+                    continue;
+                }
+                let connections = network.GetNetworkConnections()?;
+                loop {
+                    let mut next = [None];
+                    connections.Next(&mut next, None)?;
+                    let Some(connection) = next[0].take() else {
+                        break;
+                    };
+                    let adapter = format!("{:?}", connection.GetAdapterId()?).to_ascii_uppercase();
+                    if adapters.contains(&adapter) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+}
