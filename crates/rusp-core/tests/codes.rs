@@ -375,11 +375,12 @@ async fn receivers_joining_before_the_code_is_shown_are_squatters() {
                 }
             };
             drop(ear);
-            sleep(Duration::from_millis(100)).await;
-            let Reservation::Paired(mut s) =
-                reserve(&relay, None, room, Role::Receiver).await.unwrap()
-            else {
-                panic!("the sender should be waiting in the room by now");
+            // Join right away: whichever side reaches the relay first, the
+            // pairing happens before the 300 ms check lets the code be shown.
+            let mut s = match reserve(&relay, None, room, Role::Receiver).await.unwrap() {
+                Reservation::Paired(s) => s,
+                Reservation::Waiting(w) => w.paired(Some(Duration::from_secs(5))).await.unwrap(),
+                Reservation::Busy => panic!("a receiver should find the room free"),
             };
             let mut heard = Vec::new();
             let _ = timeout(Duration::from_secs(5), s.read_to_end(&mut heard)).await;
