@@ -630,10 +630,14 @@ fn describe_peer(p: &PeerView) -> Vec<String> {
         ),
     }];
     if let Some(check) = &p.check {
-        lines.push(format!(
-            "Check number: {check} (make sure {} shows the same)",
-            p.name
-        ));
+        lines.push(if p.trust == Trust::Remembered {
+            format!(
+                "Check number: {check} ({} doesn't know this device yet; make sure it shows the same)",
+                p.name
+            )
+        } else {
+            format!("Check number: {check} (make sure {} shows the same)", p.name)
+        });
     }
     lines
 }
@@ -1300,6 +1304,7 @@ mod tests {
             platform: Platform::Android,
             trust: Trust::New,
             check: Some("418 207".into()),
+            knows_you: false,
             calls_itself: None,
         };
         assert_eq!(
@@ -1311,8 +1316,17 @@ mod tests {
         );
         p.trust = Trust::Mismatch;
         assert!(describe_peer(&p)[0].starts_with("warning: this isn't the Bob's Phone"));
+        // Remembered here, but not there: the number stays, with why.
         p.trust = Trust::Remembered;
+        assert_eq!(
+            describe_peer(&p),
+            [
+                "✓ Bob's Phone (Android, remembered)",
+                "Check number: 418 207 (Bob's Phone doesn't know this device yet; make sure it shows the same)"
+            ]
+        );
         p.check = None;
+        p.knows_you = true;
         assert_eq!(describe_peer(&p), ["✓ Bob's Phone (Android, remembered)"]);
     }
 

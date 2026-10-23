@@ -45,7 +45,10 @@ struct PeerView {
     platform: String,
     /// `"remembered"`, `"new"` or `"mismatch"`.
     trust: String,
+    /// Until the two devices remember each other.
     check: Option<String>,
+    /// It remembers this device.
+    knows_you: bool,
     calls_itself: Option<String>,
 }
 
@@ -1396,7 +1399,7 @@ fn SettingsPanel() -> impl IntoView {
                 <span class="switch-track" aria-hidden="true"></span>
                 <span class="switch-text">
                     <span class="switch-title">"Local network"</span>
-                    <span class="switch-sub">"Connect directly when both devices share a network."</span>
+                    <span class="switch-sub">"Look for the other device on the same network first."</span>
                 </span>
             </label>
             <div class="field">
@@ -1718,6 +1721,19 @@ fn RememberedDevices() -> impl IntoView {
 // Transfer
 // ---------------------------------------------------------------------------
 
+/// The line under the check number. A device remembered here only has one
+/// because it doesn't remember this one back.
+fn compare_hint(p: &PeerView) -> String {
+    if p.trust == "remembered" {
+        format!(
+            "{} doesn't know this device yet. Check that it shows the same number.",
+            p.name
+        )
+    } else {
+        format!("Make sure {} shows the same number.", p.name)
+    }
+}
+
 /// Who is on the other end of a Nearby transfer: how far to trust it, the
 /// check number both screens show, and whether to remember it.
 #[component]
@@ -1789,9 +1805,7 @@ fn PeerPanel(remember: RwSignal<bool>) -> impl IntoView {
                             <p class="check-number num" aria-label=format!("Check number {check}")>
                                 {check.clone()}
                             </p>
-                            <p class="hint">
-                                {move || format!("Make sure {} shows the same number.", peer.with(|p| p.name.clone()))}
-                            </p>
+                            <p class="hint">{move || peer.with(compare_hint)}</p>
                         }
                     })
             }}
@@ -1833,7 +1847,11 @@ fn PeerPanel(remember: RwSignal<bool>) -> impl IntoView {
                                 <span class="switch-text">
                                     <span class="switch-title">{format!("Remember {}", p.name)}</span>
                                     <span class="switch-sub">
-                                        "Only if the numbers match. Next time it has a ✓ and no number."
+                                        {if p.knows_you {
+                                            "Only if the numbers match. Next time it has a ✓ and no number."
+                                        } else {
+                                            "Only if the numbers match. Next time it has a ✓."
+                                        }}
                                     </span>
                                 </span>
                             </label>

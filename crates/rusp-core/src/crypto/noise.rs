@@ -12,6 +12,12 @@
 //! the middle runs two channels with different exporters, and has to commit
 //! in one before it learns the dialer's nonce in the other, so whatever keys
 //! it tries, each attempt shows matching numbers one time in a million.
+//!
+//! Each side also says, with its nonce, whether it remembers the other. A
+//! device that remembers the other still shows the number while the other
+//! doesn't remember it back, so the other has something to compare with.
+//! The flag isn't part of the number. A device that claims to remember the
+//! other when it doesn't only hides the number its own user needs.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -269,9 +275,22 @@ async fn recv<R: AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> Result<usize> 
     Ok(n)
 }
 
+/// What comparing check numbers gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Check {
+    /// `418 207`.
+    pub number: String,
+    /// The other device says it remembers this one.
+    pub knows_you: bool,
+}
+
 /// The listener's half of the check number: commit, read the dialer's
-/// nonce, reveal.
-pub(crate) async fn check_number_listening<R, W>(ch: &mut SecureChannel<R, W>) -> Result<String>
+/// nonce, reveal. `knows_them` tells the dialer whether this device
+/// remembers it.
+pub(crate) async fn check_number_listening<R, W>(
+    ch: &mut SecureChannel<R, W>,
+    knows_them: bool,
+) -> Result<Check>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -282,19 +301,29 @@ where
     })
     .await?;
     ch.flush().await?;
-    let theirs = match ch.recv_msg().await? {
-        Msg::SasNonce { n } => nonce(&n)?,
+    let (theirs, knows_you) = match ch.recv_msg().await? {
+        Msg::SasNonce { n, knows_you } => (nonce(&n)?, knows_you),
         other => return Err(other.unexpected()),
     };
-    ch.send_msg(&Msg::SasReveal { n: to_hex(&mine) }).await?;
+    ch.send_msg(&Msg::SasReveal {
+        n: to_hex(&mine),
+        knows_you: knows_them,
+    })
+    .await?;
     ch.flush().await?;
-    Ok(check_number(ch, &theirs, &mine))
+    Ok(Check {
+        number: check_number(ch, &theirs, &mine),
+        knows_you,
+    })
 }
 
 /// The dialer's half: read the commitment, send a nonce, and check the
 /// revealed one against the commitment. A listener that turns the dialer
 /// away says so here, in place of its commitment.
-pub(crate) async fn check_number_dialing<R, W>(ch: &mut SecureChannel<R, W>) -> Result<String>
+pub(crate) async fn check_number_dialing<R, W>(
+    ch: &mut SecureChannel<R, W>,
+    knows_them: bool,
+) -> Result<Check>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -306,16 +335,23 @@ where
         other => return Err(other.unexpected()),
     };
     let mine: [u8; 32] = rand::random();
-    ch.send_msg(&Msg::SasNonce { n: to_hex(&mine) }).await?;
+    ch.send_msg(&Msg::SasNonce {
+        n: to_hex(&mine),
+        knows_you: knows_them,
+    })
+    .await?;
     ch.flush().await?;
-    let theirs = match ch.recv_msg().await? {
-        Msg::SasReveal { n } => nonce(&n)?,
+    let (theirs, knows_you) = match ch.recv_msg().await? {
+        Msg::SasReveal { n, knows_you } => (nonce(&n)?, knows_you),
         other => return Err(other.unexpected()),
     };
     if commitment(&theirs) != committed {
         return Err(Error::BadCode);
     }
-    Ok(check_number(ch, &mine, &theirs))
+    Ok(Check {
+        number: check_number(ch, &mine, &theirs),
+        knows_you,
+    })
 }
 
 fn nonce(hex: &str) -> Result<[u8; 32]> {
@@ -407,12 +443,15 @@ mod tests {
         );
         assert_eq!(*d.channel.export(b"x"), *l.channel.export(b"x"));
 
-        let (dn, ln) = tokio::join!(
-            check_number_dialing(&mut d.channel),
-            check_number_listening(&mut l.channel)
+        // The dialer remembers the listener, which doesn't remember it back.
+        let (dc, lc) = tokio::join!(
+            check_number_dialing(&mut d.channel, true),
+            check_number_listening(&mut l.channel, false)
         );
-        let (dn, ln) = (dn.unwrap(), ln.unwrap());
-        assert_eq!(dn, ln);
+        let (dc, lc) = (dc.unwrap(), lc.unwrap());
+        assert!(!dc.knows_you && lc.knows_you);
+        let dn = dc.number;
+        assert_eq!(dn, lc.number);
         assert!(
             dn.len() == 7 && dn.as_bytes()[3] == b' ' && dn.replace(' ', "").parse::<u32>().is_ok(),
             "{dn}"
@@ -489,8 +528,9 @@ mod tests {
         to_listener.send_msg(&nonce).await.unwrap();
         to_listener.flush().await.unwrap();
         let reveal = match to_listener.recv_msg().await.unwrap() {
-            Msg::SasReveal { .. } if tamper => Msg::SasReveal {
+            Msg::SasReveal { knows_you, .. } if tamper => Msg::SasReveal {
                 n: to_hex(&[7u8; 32]),
+                knows_you,
             },
             other => other,
         };
@@ -510,15 +550,15 @@ mod tests {
             assert_ne!(*d.channel.export(b"x"), *l.channel.export(b"x"));
 
             let (dn, ln, ()) = tokio::join!(
-                check_number_dialing(&mut d.channel),
-                check_number_listening(&mut l.channel),
+                check_number_dialing(&mut d.channel, false),
+                check_number_listening(&mut l.channel, false),
                 relay_check_number(&mut m_as_listener.channel, &mut m_as_dialer.channel, tamper),
             );
             if tamper {
                 assert!(matches!(dn, Err(Error::BadCode)), "{dn:?}");
             } else {
                 let (dn, ln) = (dn.unwrap(), ln.unwrap());
-                assert_ne!(dn, ln, "two channels gave the same number");
+                assert_ne!(dn.number, ln.number, "two channels gave the same number");
             }
         }
     }
@@ -529,7 +569,7 @@ mod tests {
         let (ls, _) = generate_keypair();
         let (mut d, mut l) = pair(&ds, &ls).await;
         // A dialer that sends something huge where its nonce goes.
-        let (listening, ()) = tokio::join!(check_number_listening(&mut l.channel), async {
+        let (listening, ()) = tokio::join!(check_number_listening(&mut l.channel, false), async {
             d.channel.recv_msg().await.unwrap();
             let big = vec![b' '; CHECK_FRAME_MAX + 1];
             d.channel.send_frame(KIND_MSG, &big).await.unwrap();
@@ -555,7 +595,7 @@ mod tests {
                 .await
                 .unwrap();
             l.channel.flush().await.unwrap();
-            let r = check_number_dialing(&mut d.channel).await;
+            let r = check_number_dialing(&mut d.channel, false).await;
             match r {
                 Err(Error::Busy) => assert!(busy),
                 Err(Error::Declined(reason)) => assert_eq!(reason, decline),

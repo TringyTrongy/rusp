@@ -375,7 +375,7 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
             Some((&form.password, true)),
             "only if the relay requires one",
         ),
-        ("LAN discovery", None, "try a direct connection first"),
+        ("LAN discovery", None, "try the local network first"),
         (
             "Download folder",
             Some((&form.download, false)),
@@ -678,6 +678,9 @@ fn peer_lines(p: &PeerView, remember: bool) -> Vec<Line<'static>> {
         .fg(BAD),
     }];
     if let Some(check) = &p.check {
+        if p.trust == Trust::Remembered {
+            lines.push(Line::from(format!("{} doesn't know this device yet.", p.name)).fg(MUTED));
+        }
         lines.push(Line::from(vec![
             "Check number ".fg(MUTED),
             check.clone().bold(),

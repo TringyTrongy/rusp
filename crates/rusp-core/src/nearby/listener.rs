@@ -347,7 +347,8 @@ async fn admit(
             return Ok(());
         }
     };
-    let check = noise::check_number_listening(&mut auth.channel).await?;
+    let check =
+        noise::check_number_listening(&mut auth.channel, trust == Trust::Remembered).await?;
 
     let limit = auth.channel.frame_limit();
     limit.set(if trust == Trust::Remembered {
@@ -355,9 +356,12 @@ async fn admit(
     } else {
         UNKNOWN_OFFER_MAX
     });
-    let peer = shared.peer_view(&key, &declared, platform, check);
-    let auto_accept =
-        trust == Trust::Remembered && shared.known().get(&key).is_some_and(|d| d.auto_accept);
+    let peer = shared.peer_view(&key, &declared, platform, trust, check);
+    // A device that doesn't remember this one asks its user to compare the
+    // number with this screen, so the user here is asked and sees it too.
+    let auto_accept = trust == Trust::Remembered
+        && peer.knows_you
+        && shared.known().get(&key).is_some_and(|d| d.auto_accept);
     let link = Link::new(auth.channel, Via::Lan(from.to_string()))
         .with_peer(peer.clone())
         .with_features(Features::CANCEL);
@@ -418,7 +422,7 @@ impl Request {
     }
 
     /// Whether this one is accepted without asking: a remembered device the
-    /// user set to accept automatically.
+    /// user set to accept automatically, once it remembers this one too.
     pub fn auto_accept(&self) -> bool {
         self.auto_accept
     }

@@ -1037,6 +1037,7 @@ mod snapshots {
             platform: Platform::Android,
             trust: Trust::New,
             check: Some("418 207".into()),
+            knows_you: true,
             calls_itself: None,
         }));
         t.offer = Some(Offer {
@@ -1060,6 +1061,38 @@ mod snapshots {
         a.on_key(key('y'));
         let d = rx.try_recv().unwrap();
         assert!(d.accept && d.remember && !d.block);
+    }
+
+    #[test]
+    fn a_remembered_device_that_doesnt_know_this_one_gets_the_number_too() {
+        let mut a = app();
+        let mut t = Transfer::new(false, String::new(), PathBuf::from("/home/me/Downloads"));
+        t.on_event(Event::Peer(PeerView {
+            name: "Den PC".into(),
+            platform: Platform::Windows,
+            trust: Trust::Remembered,
+            check: Some("418 207".into()),
+            knows_you: false,
+            calls_itself: None,
+        }));
+        t.offer = Some(Offer::default());
+        let (tx, mut rx) = oneshot::channel();
+        t.decision = Some(tx);
+        a.screen = Screen::Transfer(Box::new(t));
+        let shown = render(&mut a);
+        assert!(shown.contains("Den PC (remembered)"), "{shown}");
+        assert!(
+            shown.contains("Den PC doesn't know this device yet."),
+            "{shown}"
+        );
+        assert!(shown.contains("418 207"), "{shown}");
+        // It is remembered here already: nothing to tick.
+        assert!(!shown.contains("remember Den PC"), "{shown}");
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        a.on_key(key('r'));
+        a.on_key(key('y'));
+        let d = rx.try_recv().unwrap();
+        assert!(d.accept && !d.remember);
     }
 
     #[test]

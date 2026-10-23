@@ -2,7 +2,7 @@
 //! number, who gets asked, busy devices, time limits, and remembering.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use rusp_core::nearby::{
     Device, Limits, NearbyConfig, NearbyMode, NearbyService, Requests, SimpleSlot, Slot,
 };
 use rusp_core::transfer::{Decision, Incoming, Source};
-use rusp_core::{Error, Event, EventSink, Platform, ReceiveOptions, SendRequest, Trust};
+use rusp_core::{Error, Event, EventSink, PeerView, Platform, ReceiveOptions, SendRequest, Trust};
 use tempfile::TempDir;
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
@@ -103,7 +103,7 @@ impl EventSink for Recorder {
 }
 
 impl Recorder {
-    fn peer(&self) -> Option<rusp_core::PeerView> {
+    fn peer(&self) -> Option<PeerView> {
         self.0.lock().unwrap().iter().find_map(|e| match e {
             Event::Peer(p) => Some(p.clone()),
             _ => None,
@@ -342,7 +342,83 @@ async fn remembering_pins_only_when_ticked_and_only_once_finished() {
     got.unwrap();
     assert_eq!(peer.trust, Trust::Remembered);
     assert_eq!(peer.check, None);
-    assert_eq!(events.peer().unwrap().trust, Trust::Remembered);
+    let sender_saw = events.peer().unwrap();
+    assert_eq!(sender_saw.trust, Trust::Remembered);
+    assert_eq!(sender_saw.check, None);
+}
+
+/// What each side shows when `a` sends to `b`: `a`'s view of `b`, `b`'s
+/// view of `a`, and whether `b`'s user was asked.
+async fn views(a: &Node, b: &mut Node, bob: &Device) -> (PeerView, PeerView, bool) {
+    let dst = tempfile::tempdir().unwrap();
+    let events = Recorder::default();
+    let send = a.svc.send_to(bob, text("hi"), &events);
+    let recv = async {
+        let r = b.requests.next().await.unwrap();
+        let peer = r.peer().clone();
+        let asked = AtomicBool::new(false);
+        r.receive(&ropts(&dst), &NoEvents, |_| async {
+            asked.store(true, Ordering::Relaxed);
+            true
+        })
+        .await
+        .unwrap();
+        (peer, asked.into_inner())
+    };
+    let (met, (shown, asked)) = timeout(LONG, async { tokio::join!(send, recv) })
+        .await
+        .unwrap();
+    let met = met.unwrap();
+    assert_eq!(events.peer().as_ref(), Some(&met.peer));
+    (met.peer, shown, asked)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_check_number_shows_on_both_sides_until_both_remember() {
+    let a = node("Alice's PC", port(), |_| {});
+    let mut b = visible("Bob's Phone", |_| {});
+    let bob = find(&a, &b).await;
+    let alice_key = *a.svc.identity().public();
+    let bob_key = *b.svc.identity().public();
+    // A remembered device is also set to be accepted automatically.
+    let pin = |n: &Node, key: &[u8; 32], name: &str, on: bool| {
+        n.svc
+            .update_known(|k| {
+                k.forget(key);
+                if on {
+                    k.remember(key, name, Platform::Linux, None);
+                    k.set_auto_accept(key, true);
+                }
+            })
+            .unwrap();
+    };
+    let trust = |on| if on { Trust::Remembered } else { Trust::New };
+
+    for (alice_pinned, bob_pinned) in [(false, false), (true, false), (false, true), (true, true)] {
+        pin(&a, &bob_key, "Bob's Phone", alice_pinned);
+        pin(&b, &alice_key, "Alice's PC", bob_pinned);
+        let (alice_sees, bob_sees, bob_asked) = views(&a, &mut b, &bob).await;
+        let case =
+            format!("Alice remembers Bob: {alice_pinned}, Bob remembers Alice: {bob_pinned}");
+
+        // Each side keeps its own trust line, and learns what the other said.
+        assert_eq!(alice_sees.trust, trust(alice_pinned), "{case}");
+        assert_eq!(bob_sees.trust, trust(bob_pinned), "{case}");
+        assert_eq!(alice_sees.knows_you, bob_pinned, "{case}");
+        assert_eq!(bob_sees.knows_you, alice_pinned, "{case}");
+
+        // Either side not remembering the other puts the same number on both,
+        // and Bob is asked, so the number stays on his screen to compare.
+        if alice_pinned && bob_pinned {
+            assert_eq!((alice_sees.check, bob_sees.check), (None, None), "{case}");
+            assert!(!bob_asked, "{case}");
+        } else {
+            let number = alice_sees.check.expect(&case);
+            assert_eq!(bob_sees.check.as_ref(), Some(&number), "{case}");
+            assert_eq!(number.len(), 7, "{case}");
+            assert!(bob_asked, "{case}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -369,7 +445,7 @@ async fn attempt(
     b: &mut Node,
     bob: &Device,
     decide: Decision,
-) -> Result<rusp_core::PeerView, Error> {
+) -> Result<PeerView, Error> {
     let dst = tempfile::tempdir().unwrap();
     let send = a.svc.send_to(bob, text("knock knock"), &NoEvents);
     let recv = async {
@@ -431,13 +507,14 @@ async fn who_gets_asked() {
         matches!(&refused, Error::Declined(r) if r.contains("unknown devices")),
         "{refused:?}"
     );
-    // A remembered one is asked.
+    // A remembered one is asked, still with the number while it doesn't
+    // remember this device back.
     b.svc
         .update_known(|k| k.remember(&alice, "Alice's PC", Platform::Linux, None))
         .unwrap();
     let peer = attempt(&a, &mut b, &bob, yes).await.unwrap();
     assert_eq!(peer.trust, Trust::Remembered);
-    assert_eq!(peer.check, None);
+    assert!(peer.check.is_some() && !peer.knows_you, "{peer:?}");
 
     // A blocked device is told the device is busy.
     b.svc.set_mode(NearbyMode::Everyone).unwrap();

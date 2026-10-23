@@ -43,8 +43,12 @@ pub struct PeerView {
     pub name: String,
     pub platform: Platform,
     pub trust: Trust,
-    /// The check number both screens show, until the device is remembered.
+    /// The check number both screens show, until the two devices remember
+    /// each other.
     pub check: Option<String>,
+    /// It remembers this device, by its own account. Until it does, the
+    /// number shows even for a device remembered here.
+    pub knows_you: bool,
     /// What a remembered device calls itself now, when that isn't the name
     /// it was remembered under.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -106,10 +106,11 @@ async fn connect(
         },
     )
     .await?;
-    let check = noise::check_number_dialing(&mut auth.channel).await?;
-    auth.channel.frame_limit().set(MAX_FRAME);
     let declared = sanitize_name(&auth.info.name);
-    let peer = shared.peer_view(&auth.remote, &declared, auth.info.platform, check);
+    let trust = shared.trust(&auth.remote, &declared);
+    let check = noise::check_number_dialing(&mut auth.channel, trust == Trust::Remembered).await?;
+    auth.channel.frame_limit().set(MAX_FRAME);
+    let peer = shared.peer_view(&auth.remote, &declared, auth.info.platform, trust, check);
     let link = Link::new(auth.channel, Via::Lan(addr.to_string()))
         .with_peer(peer.clone())
         .with_features(Features::CANCEL)

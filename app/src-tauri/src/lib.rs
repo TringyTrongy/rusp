@@ -84,8 +84,10 @@ struct PeerView {
     name: String,
     platform: Platform,
     trust: Trust,
-    /// Shown on both screens until the device is remembered.
+    /// Shown on both screens until the two devices remember each other.
     check: Option<String>,
+    /// The other device remembers this one.
+    knows_you: bool,
     /// What a remembered device calls itself now, if that changed.
     calls_itself: Option<String>,
 }
@@ -97,6 +99,7 @@ impl From<&rusp_core::PeerView> for PeerView {
             platform: p.platform,
             trust: p.trust,
             check: p.check.clone(),
+            knows_you: p.knows_you,
             calls_itself: p.calls_itself.clone(),
         }
     }
@@ -434,9 +437,9 @@ fn apply_event(inner: &mut Inner, ev: Event) {
         Event::Connected { via } => {
             st.message = format!("Connected via {via}");
             st.via = Some(match via {
-                Via::Lan(addr) => format!("Direct over the local network · {addr}"),
-                Via::Relay(relay) => format!("Through relay {relay}"),
-                Via::Direct(link) => format!("Direct Wi-Fi link · {link}"),
+                Via::Lan(addr) => format!("Local network · {addr}"),
+                Via::Relay(relay) => format!("Relay · {relay}"),
+                Via::Direct(link) => format!("Direct link · {link}"),
             });
         }
         Event::Cancelled => {
@@ -995,6 +998,7 @@ async fn start_send_to(
                 Trust::New
             },
             check: None,
+            knows_you: false,
             calls_itself: None,
         }),
         ..Default::default()
@@ -1421,6 +1425,7 @@ mod tests {
             platform: Platform::Windows,
             trust: Trust::New,
             check: Some("418 207".into()),
+            knows_you: false,
             calls_itself: None,
         });
         assert_eq!(notice(&st).title, "From Viswe's PC");
@@ -1442,6 +1447,7 @@ mod tests {
                 platform: Platform::Android,
                 trust: Trust::New,
                 check: Some("418 207".into()),
+                knows_you: true,
                 calls_itself: None,
             }),
         );
@@ -1452,8 +1458,31 @@ mod tests {
         assert_eq!(json["status"]["peer"]["trust"], "new");
         assert_eq!(json["status"]["peer"]["platform"], "android");
         assert_eq!(json["status"]["peer"]["check"], "418 207");
+        assert_eq!(json["status"]["peer"]["knowsYou"], true);
         assert_eq!(json["settings"]["nearby"], "everyone");
         assert!(json["devices"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_direct_link_is_called_direct() {
+        let mut inner = Inner::default();
+        for (via, label) in [
+            (
+                Via::Lan("10.81.66.51:63148".into()),
+                "Local network · 10.81.66.51:63148",
+            ),
+            (
+                Via::Relay("relay.example.com:9009".into()),
+                "Relay · relay.example.com:9009",
+            ),
+            (
+                Via::Direct("Wi-Fi Direct · 5 GHz".into()),
+                "Direct link · Wi-Fi Direct · 5 GHz",
+            ),
+        ] {
+            apply_event(&mut inner, Event::Connected { via });
+            assert_eq!(inner.status.via.as_deref(), Some(label));
+        }
     }
 
     #[test]

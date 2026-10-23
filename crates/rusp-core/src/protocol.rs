@@ -207,9 +207,15 @@ pub enum Msg {
     },
     SasNonce {
         n: String,
+        /// The dialer remembers the listener. Not part of the number.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        knows_you: bool,
     },
     SasReveal {
         n: String,
+        /// The listener remembers the dialer. Not part of the number.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        knows_you: bool,
     },
 
     // Feature "cancel".
@@ -436,6 +442,10 @@ mod tests {
                 ..Offer::default()
             }),
             Msg::SasCommit { c: "00".into() },
+            Msg::SasReveal {
+                n: "00".into(),
+                knows_you: true,
+            },
             Msg::Cancel {
                 reason: "gave up".into(),
             },

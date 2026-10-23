@@ -27,6 +27,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
 
+use crate::crypto::noise::Check;
 use crate::error::Result;
 use crate::events::{EventSink, PeerView, Trust};
 use crate::identity::{Identity, KeyId, KnownDevice, KnownDevices, PublicKey, sanitize_name};
@@ -284,15 +285,16 @@ impl Shared {
         }
     }
 
-    /// Who `key` is, as the screens show it.
+    /// Who `key` is, trusted as far as `trust`, as the screens show it. The
+    /// check number stays until each device remembers the other.
     fn peer_view(
         &self,
         key: &PublicKey,
         declared: &str,
         platform: Platform,
-        check: String,
+        trust: Trust,
+        check: Check,
     ) -> PeerView {
-        let trust = self.trust(key, declared);
         let known = self.known();
         let remembered = known.get(key).filter(|d| d.remembered);
         let name = match remembered {
@@ -303,11 +305,13 @@ impl Shared {
         let calls_itself = remembered
             .filter(|d| !declared.is_empty() && !d.name.eq_ignore_ascii_case(declared))
             .map(|_| declared.to_string());
+        let both = trust == Trust::Remembered && check.knows_you;
         PeerView {
             name,
             platform,
             trust,
-            check: (trust != Trust::Remembered).then_some(check),
+            check: (!both).then_some(check.number),
+            knows_you: check.knows_you,
             calls_itself,
         }
     }
@@ -795,7 +799,7 @@ mod tests {
         let mut auth = shake(&svc, port).await;
         assert_eq!(auth.info.name, "Bob's Phone");
         let (check, request) = tokio::join!(
-            noise::check_number_dialing(&mut auth.channel),
+            noise::check_number_dialing(&mut auth.channel, false),
             requests.next()
         );
         check.unwrap();
@@ -829,7 +833,7 @@ mod tests {
         let (svc, _requests, port) = listening(dir.path(), |c| c.mode = NearbyMode::Known);
         let mut auth = shake(&svc, port).await;
         assert_eq!(auth.info.name, "");
-        let refused = noise::check_number_dialing(&mut auth.channel).await;
+        let refused = noise::check_number_dialing(&mut auth.channel, false).await;
         assert!(
             matches!(&refused, Err(Error::Declined(r)) if r.contains("unknown devices")),
             "{refused:?}"
