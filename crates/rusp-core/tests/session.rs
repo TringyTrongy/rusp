@@ -7,7 +7,7 @@ use rusp_core::crypto::{Role, SecureChannel};
 use rusp_core::events::NoEvents;
 use rusp_core::protocol::{KIND_DATA, KIND_MSG, Msg, Offer};
 use rusp_core::{
-    Code, Error, Event, FileMeta, Link, ReceiveOptions, SendRequest, Via, receive_session,
+    Code, Error, Event, FileMeta, Link, Options, ReceiveOptions, SendRequest, Via, receive_session,
     send_session,
 };
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadHalf, WriteHalf};
@@ -34,6 +34,13 @@ where
     W: AsyncWrite + Send + Unpin + 'static,
 {
     Link::new(ch, Via::Lan("in memory".into()))
+}
+
+/// A shared default [`Options`] with no direct-link provider, borrowable for
+/// the whole test (the futures outlive each call).
+fn opts() -> &'static Options {
+    static O: std::sync::OnceLock<Options> = std::sync::OnceLock::new();
+    O.get_or_init(Options::default)
 }
 
 fn ropts(dir: &std::path::Path) -> ReceiveOptions {
@@ -77,7 +84,7 @@ async fn sender_leaving_withdraws_the_question() {
             text: Some("hello".into()),
             ..Default::default()
         };
-        send_session(link(s), req, &NoEvents).await
+        send_session(link(s), req, opts(), &NoEvents).await
     });
 
     let (asked_tx, asked_rx) = oneshot::channel();
@@ -88,7 +95,7 @@ async fn sender_leaving_withdraws_the_question() {
     };
     let events = Recorder::default();
     let ropts = ropts(dst.path());
-    let receiving = receive_session(link(r), &ropts, &events, |_| async move {
+    let receiving = receive_session(link(r), &ropts, opts(), &events, |_| async move {
         let _ = guard.asked.take().unwrap().send(());
         let _keep = guard;
         std::future::pending::<bool>().await
@@ -145,7 +152,7 @@ async fn sender_resetting_withdraws_the_question() {
     let (asked_tx, asked_rx) = oneshot::channel();
     let events = Recorder::default();
     let ropts = ropts(dst.path());
-    let receiving = receive_session(link(r), &ropts, &events, |_| async move {
+    let receiving = receive_session(link(r), &ropts, opts(), &events, |_| async move {
         let _ = asked_tx.send(());
         std::future::pending::<bool>().await
     });
@@ -169,7 +176,9 @@ async fn cancel_message_withdraws_the_question() {
     let (mut s, r) = channels().await;
     let events = Recorder::default();
     let ropts = ropts(dst.path());
-    let receiving = receive_session(link(r), &ropts, &events, |_| std::future::pending::<bool>());
+    let receiving = receive_session(link(r), &ropts, opts(), &events, |_| {
+        std::future::pending::<bool>()
+    });
     let sending = async {
         let offer = Offer {
             text: Some("hi".into()),
@@ -215,7 +224,7 @@ async fn a_quick_answer_is_not_a_cancellation() {
     drop(s);
     let events = Recorder::default();
     let ropts = ropts(dst.path());
-    let result = receive_session(link(r), &ropts, &events, |_| async { false }).await;
+    let result = receive_session(link(r), &ropts, opts(), &events, |_| async { false }).await;
     assert!(!events.cancelled());
     assert!(
         matches!(result, Err(Error::Declined(_)) | Err(Error::Io(_))),
@@ -231,7 +240,7 @@ async fn interrupted_file_keeps_every_byte_received() {
         .map(|i| (i % 253) as u8)
         .collect();
     let ropts = ropts(dst.path());
-    let receiving = receive_session(link(r), &ropts, &NoEvents, |_| async { true });
+    let receiving = receive_session(link(r), &ropts, opts(), &NoEvents, |_| async { true });
     let sending = async {
         let offer = Offer {
             files: vec![FileMeta {
@@ -287,7 +296,7 @@ async fn v1_receiver_only_gets_v1_messages() {
     req.add_path(&src.path().join("a.bin")).unwrap();
 
     let (s, mut r) = channels().await;
-    let sending = send_session(link(s), req, &NoEvents);
+    let sending = send_session(link(s), req, opts(), &NoEvents);
     let old_receiver = async {
         let mut types = Vec::new();
         let mut bytes = 0;
@@ -340,7 +349,7 @@ async fn v1_sender_gets_a_v1_accept() {
     let data = b"from the old days".to_vec();
     let (mut s, r) = channels().await;
     let ropts = ropts(dst.path());
-    let receiving = receive_session(link(r), &ropts, &NoEvents, |_| async { true });
+    let receiving = receive_session(link(r), &ropts, opts(), &NoEvents, |_| async { true });
     let old_sender = async {
         let offer = format!(
             r#"{{"type":"offer","version":1,"files":[{{"path":"old.txt","size":{}}}],"dirs":[],"text":null}}"#,

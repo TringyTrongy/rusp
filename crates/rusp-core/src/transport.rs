@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 
 use crate::code::{Code, CodeStyle, RoomId};
 use crate::crypto::Role;
+use crate::direct::{DirectHandle, Timeouts};
 use crate::error::{Error, Result};
 use crate::events::{Event, EventSink, Via};
 use crate::relay::Reservation;
@@ -35,6 +36,11 @@ pub struct Options {
     pub lan_search: Duration,
     /// Receiver: how long to wait at the relay for the sender.
     pub peer_timeout: Duration,
+    /// What this device can do towards a direct Wi-Fi link. `None` means it
+    /// never offers or joins one, so a transfer stays on its first link.
+    pub direct: Option<DirectHandle>,
+    /// How long each step of setting up a direct link may take.
+    pub timeouts: Timeouts,
 }
 
 impl Default for Options {
@@ -46,6 +52,8 @@ impl Default for Options {
             discovery_port: crate::DEFAULT_PORT,
             lan_search: Duration::from_millis(1500),
             peer_timeout: Duration::from_secs(60),
+            direct: None,
+            timeouts: Timeouts::default(),
         }
     }
 }

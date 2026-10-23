@@ -25,6 +25,7 @@ use crate::identity::{key_id, sanitize_name};
 use crate::protocol::Features;
 use crate::session::Link;
 use crate::transfer::{SendRequest, send_session};
+use crate::transport::Options;
 
 /// Between dialing one address of a device and the next.
 const STAGGER: Duration = Duration::from_millis(250);
@@ -34,6 +35,7 @@ pub(super) async fn send_to(
     shared: &Arc<Shared>,
     device: &Device,
     req: SendRequest,
+    opts: &Options,
     events: &dyn EventSink,
 ) -> Result<Met> {
     if req.is_empty() {
@@ -42,7 +44,7 @@ pub(super) async fn send_to(
     let (link, met) = timeout(shared.limits.handshake, connect(shared, device, events))
         .await
         .map_err(|_| Error::protocol(format!("{} didn't answer in time", device.name)))??;
-    send_session(link, req, events).await?;
+    send_session(link, req, opts, events).await?;
     if met.peer.trust == Trust::Remembered {
         let saved = shared.update_known(|k| k.seen(&met.key, met.peer.platform, met.addr));
         if let Err(e) = saved {

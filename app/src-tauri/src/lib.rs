@@ -982,6 +982,7 @@ async fn start_send_to(
     }
     inner.generation += 1;
     let generation = inner.generation;
+    let opts = inner.settings.options();
     inner.samples.clear();
     inner.target = Some(device.clone());
     inner.status = Status {
@@ -1007,7 +1008,7 @@ async fn start_send_to(
     inner.task = Some(tauri::async_runtime::spawn(async move {
         let sink_app = app2.clone();
         let sink = move |e: Event| update(&sink_app, generation, |inner| apply_event(inner, e));
-        let r = service.send_to(&device, req, &sink).await;
+        let r = service.send_to(&device, req, &opts, &sink).await;
         if let Ok(met) = &r {
             let remember = app2.state::<AppState>().0.lock().unwrap().status.remember;
             if remember && let Err(e) = service.remember(met) {

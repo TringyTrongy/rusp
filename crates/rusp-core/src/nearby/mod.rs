@@ -33,6 +33,7 @@ use crate::events::{EventSink, PeerView, Trust};
 use crate::identity::{Identity, KeyId, KnownDevice, KnownDevices, PublicKey, sanitize_name};
 use crate::protocol::Platform;
 use crate::transfer::SendRequest;
+use crate::transport::Options;
 
 pub use listener::{Request, Requests};
 use presence::{Announce, Instance};
@@ -499,14 +500,17 @@ impl NearbyService {
 
     /// Ask `device` to take `req`, and send it once accepted. Gives up with
     /// [`Error::NoAnswer`](crate::Error::NoAnswer) if nobody answers on the
-    /// other side in time.
+    /// other side in time. Only the direct-link part of `opts` applies: with
+    /// a provider there, the transfer may move onto a direct link, as with
+    /// [`send_session`](crate::send_session).
     pub async fn send_to(
         &self,
         device: &Device,
         req: SendRequest,
+        opts: &Options,
         events: &dyn EventSink,
     ) -> Result<Met> {
-        client::send_to(self.shared(), device, req, events).await
+        client::send_to(self.shared(), device, req, opts, events).await
     }
 
     /// Remember the device a transfer just went to. False when the user has
@@ -613,6 +617,8 @@ mod tests {
     use crate::code::Code;
     use crate::crypto::noise::{self, Authenticated, DeviceInfo};
     use crate::crypto::{Role, SecureChannel};
+    use crate::direct::DirectHandle;
+    use crate::direct::loopback::{LoopbackConfig, LoopbackProvider};
     use crate::error::Error;
     use crate::events::{NoEvents, Via};
     use crate::protocol::{Features, Msg, Offer, PROTOCOL_VERSION};
@@ -808,11 +814,12 @@ mod tests {
             out_dir: out.path().into(),
             overwrite: false,
         };
+        let opts = Options::default();
         let asked = AtomicBool::new(false);
         let asked_ref = &asked;
         let receiving = request
             .unwrap()
-            .receive(&ropts, &NoEvents, move |_| async move {
+            .receive(&ropts, &opts, &NoEvents, move |_| async move {
                 asked_ref.store(true, Ordering::Relaxed);
                 true
             });
@@ -880,7 +887,7 @@ mod tests {
                 text: Some("hi".into()),
                 ..SendRequest::default()
             };
-            send_session(link, req, &NoEvents).await
+            send_session(link, req, &Options::default(), &NoEvents).await
         });
         // A receiver that said yes, then takes its time over partial files.
         assert!(matches!(r.recv_msg().await.unwrap(), Msg::Offer(_)));
@@ -911,7 +918,10 @@ mod tests {
             overwrite: false,
         };
         let receiving = tokio::spawn(async move {
-            receive_session(link, &ropts, &NoEvents, |_| async { true }).await
+            receive_session(link, &ropts, &Options::default(), &NoEvents, |_| async {
+                true
+            })
+            .await
         });
         s.send_msg(&Msg::Offer(text_offer())).await.unwrap();
         s.flush().await.unwrap();
@@ -922,6 +932,57 @@ mod tests {
         assert!(matches!(s.recv_msg().await.unwrap(), Msg::Finished));
         let got = receiving.await.unwrap().unwrap();
         assert_eq!(got.text.as_deref(), Some("hi"));
+    }
+
+    #[tokio::test]
+    async fn a_nearby_transfer_agrees_on_moving_to_a_direct_link() {
+        let (mut s, r) = channels().await;
+        let link = Link::new(r, Via::Lan("test".into()))
+            .with_peer(PeerView {
+                name: "Phone".into(),
+                platform: Platform::Android,
+                trust: Trust::Remembered,
+                check: None,
+                knows_you: true,
+                calls_itself: None,
+            })
+            .with_features(Features::CANCEL);
+        let opts = Options {
+            direct: Some(DirectHandle::new(LoopbackProvider::new(
+                LoopbackConfig::default(),
+            ))),
+            ..Options::default()
+        };
+        let out = tempfile::tempdir().unwrap();
+        let ropts = ReceiveOptions {
+            out_dir: out.path().into(),
+            overwrite: false,
+        };
+        let receiving = tokio::spawn(async move {
+            receive_session(link, &ropts, &opts, &NoEvents, |_| async { true }).await
+        });
+        let offer = Offer {
+            features: (Features::SUPPORTED | Features::DIRECT).names(),
+            ..text_offer()
+        };
+        s.send_msg(&Msg::Offer(offer)).await.unwrap();
+        s.flush().await.unwrap();
+        assert!(matches!(s.recv_msg().await.unwrap(), Msg::Ping));
+        let Msg::Accept {
+            features, direct, ..
+        } = s.recv_msg().await.unwrap()
+        else {
+            panic!("expected an accept");
+        };
+        assert_eq!(
+            Features::from_names(&features),
+            Features::SUPPORTED | Features::DIRECT
+        );
+        assert!(direct.is_some());
+        s.send_msg(&Msg::Done).await.unwrap();
+        s.flush().await.unwrap();
+        assert!(matches!(s.recv_msg().await.unwrap(), Msg::Finished));
+        receiving.await.unwrap().unwrap();
     }
 
     #[test]

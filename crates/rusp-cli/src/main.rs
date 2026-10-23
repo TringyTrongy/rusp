@@ -798,12 +798,13 @@ async fn send_to(
     if device.busy {
         eprintln!("{} looks busy; asking anyway.", device.name);
     }
+    let opts = settings.options();
     let events = CliEvents::new(false);
     events
         .bar
         .set_message(format!("Waiting for {} to accept…", device.name));
     let result = tokio::select! {
-        r = service.send_to(device, req, &events) => r,
+        r = service.send_to(device, req, &opts, &events) => r,
         _ = tokio::signal::ctrl_c() => {
             events.bar.abandon();
             bail!("cancelled");
@@ -844,6 +845,7 @@ async fn receive_nearby(
         out_dir: out_dir.clone(),
         overwrite,
     };
+    let opts = settings.options();
     let (service, mut requests) = nearby_service(settings)?;
     service
         .set_visible(true)
@@ -906,7 +908,7 @@ async fn receive_nearby(
             decision
         };
         let result = tokio::select! {
-            r = request.receive(&ropts, &events, decide) => r,
+            r = request.receive(&ropts, &opts, &events, decide) => r,
             _ = tokio::signal::ctrl_c() => {
                 events.bar.abandon();
                 bail!("cancelled (partial files are kept and will resume next time)");

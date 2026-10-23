@@ -134,6 +134,7 @@ fn take(app: &AppHandle, request: Request) {
             out_dir,
             overwrite: false,
         };
+        let opts = inner.settings.options();
         let app2 = app.clone();
         inner.task = Some(tauri::async_runtime::spawn(async move {
             let sink_app = app2.clone();
@@ -141,7 +142,7 @@ fn take(app: &AppHandle, request: Request) {
                 move |e: Event| update(&sink_app, generation, |inner| super::apply_event(inner, e));
             let ask_app = app2.clone();
             let decide = move |incoming| super::ask(ask_app, generation, incoming);
-            let r = request.receive(&ropts, &sink, decide).await;
+            let r = request.receive(&ropts, &opts, &sink, decide).await;
             finish(&app2, generation, r.map(Some));
         }));
     }

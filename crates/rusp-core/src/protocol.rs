@@ -124,8 +124,10 @@ impl Features {
     pub const MIGRATE: Features = Features(1 << 1);
     /// Setting up a direct Wi-Fi link.
     pub const DIRECT: Features = Features(1 << 2);
-    /// Everything this build implements.
-    pub const SUPPORTED: Features = Features::CANCEL;
+    /// Everything this build implements that doesn't depend on a provider.
+    /// [`DIRECT`](Self::DIRECT) is advertised separately, only when a direct
+    /// link provider is configured.
+    pub const SUPPORTED: Features = Features(Features::CANCEL.0 | Features::MIGRATE.0);
 
     const NAMES: [(Features, &'static str); 3] = [
         (Features::CANCEL, "cancel"),
@@ -159,6 +161,14 @@ impl BitAnd for Features {
 
     fn bitand(self, rhs: Features) -> Features {
         Features(self.0 & rhs.0)
+    }
+}
+
+impl std::ops::BitOr for Features {
+    type Output = Features;
+
+    fn bitor(self, rhs: Features) -> Features {
+        Features(self.0 | rhs.0)
     }
 }
 
@@ -509,7 +519,7 @@ mod tests {
         let all = Features::from_names(&["direct".into(), "cancel".into(), "migrate".into()]);
         assert!(all.contains(Features::CANCEL) && all.contains(Features::DIRECT));
         assert_eq!(all.names(), ["cancel", "migrate", "direct"]);
-        assert_eq!((all & Features::SUPPORTED).names(), ["cancel"]);
+        assert_eq!((all & Features::SUPPORTED).names(), ["cancel", "migrate"]);
         assert_eq!(Features::from_names(&[]).names(), Vec::<String>::new());
         assert!(Features::default().contains(Features::default()));
         assert!(!Features::default().contains(Features::CANCEL));

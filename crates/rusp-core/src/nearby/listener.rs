@@ -30,6 +30,7 @@ use crate::identity::{KnownDevices, PublicKey, sanitize_name};
 use crate::protocol::{Features, Msg, PROTOCOL_VERSION};
 use crate::session::Link;
 use crate::transfer::{Decision, Incoming, ReceiveOptions, ReceiveSummary, receive_session};
+use crate::transport::Options;
 
 pub(crate) const HELLO: &[u8; 8] = b"RUSPNB1T";
 pub(crate) const HELLO_VERSION: u8 = 1;
@@ -432,10 +433,12 @@ impl Request {
     /// offer that doesn't arrive in time, is too large from a device that
     /// isn't remembered, or names unsafe paths. An unanswered question is
     /// declined after a while. A device is remembered only once the
-    /// transfer finished, and only if the user said so.
+    /// transfer finished, and only if the user said so. Only the direct-link
+    /// part of `opts` applies.
     pub async fn receive<F, Fut>(
         self,
         ropts: &ReceiveOptions,
+        opts: &Options,
         events: &dyn EventSink,
         decide: F,
     ) -> Result<ReceiveSummary>
@@ -487,7 +490,7 @@ impl Request {
             decision
         };
 
-        let session = receive_session(link, ropts, events, ask);
+        let session = receive_session(link, ropts, opts, events, ask);
         tokio::pin!(session);
         let offer_by = tokio::time::Instant::from_std(arrived + shared.limits.offer);
         // The session goes first: an offer that is already there counts.

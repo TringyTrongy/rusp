@@ -33,7 +33,7 @@ use tokio::io::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::AbortHandle;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::code::Code;
 use crate::error::{Error, Result};
@@ -345,14 +345,14 @@ impl<W: AsyncWrite + Send + Unpin + 'static> SecureWriter<W> {
 
 /// Spare frame buffers, so a busy link doesn't allocate for every frame.
 #[derive(Clone, Default)]
-struct Pool(Arc<Mutex<Vec<Vec<u8>>>>);
+pub(crate) struct Pool(Arc<Mutex<Vec<Vec<u8>>>>);
 
 impl Pool {
-    fn take(&self) -> Vec<u8> {
+    pub(crate) fn take(&self) -> Vec<u8> {
         self.0.lock().unwrap().pop().unwrap_or_default()
     }
 
-    fn give(&self, buf: Vec<u8>) {
+    pub(crate) fn give(&self, buf: Vec<u8>) {
         if buf.capacity() > POOLED_MAX {
             return;
         }
@@ -383,6 +383,10 @@ impl Frame {
 
 impl Drop for Frame {
     fn drop(&mut self) {
+        // A message may carry credentials; don't leave it for the next frame.
+        if self.buf.first() == Some(&KIND_MSG) {
+            self.buf.zeroize();
+        }
         self.pool.give(std::mem::take(&mut self.buf));
     }
 }

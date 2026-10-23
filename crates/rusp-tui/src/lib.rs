@@ -819,6 +819,7 @@ impl App {
         let peer = request.peer().clone();
         t.status = format!("{} wants to send you something…", peer.name);
         t.peer = Some(peer);
+        let opts = self.options();
         let tx = self.tx.clone();
         t.task = Some(tokio::spawn(async move {
             let sink_tx = tx.clone();
@@ -829,7 +830,7 @@ impl App {
                 out_dir,
                 overwrite: false,
             };
-            let r = request.receive(&ropts, &sink, ask(tx.clone())).await;
+            let r = request.receive(&ropts, &opts, &sink, ask(tx.clone())).await;
             let _ = tx.send(Msg::Finished(
                 r.map(Outcome::Received).map_err(|e| e.to_string()),
             ));

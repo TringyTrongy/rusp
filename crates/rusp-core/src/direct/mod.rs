@@ -5,14 +5,27 @@
 //! is wiped from memory when dropped and never shows up in `Debug` output.
 
 mod caps;
+pub(crate) mod link;
+pub mod provider;
+pub(crate) mod upgrade;
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod loopback;
 
 use std::fmt;
 use std::net::IpAddr;
 
+use rand::Rng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
-pub use caps::{DirectCaps, HostKind, JoinKind, Perm};
+pub use caps::{
+    DirectCaps, FORCE_MIN_REMAINING, HostKind, JoinKind, PeerTrust, Perm, PlanContext, check_plan,
+    consents, select_plan, wanted,
+};
+pub use provider::{
+    BoxFut, DirectHandle, HostedLink, JoinedLink, LinkInfo, LinkProvider, Timeouts,
+};
 
 /// One end of the transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +95,30 @@ pub struct LinkCredentials {
     pub freq_mhz: Option<u32>,
     pub addrs: Vec<IpAddr>,
     pub port: u16,
+}
+
+impl LinkCredentials {
+    /// Fresh credentials for one attempt. The SSID follows Android's
+    /// `DIRECT-xy…` rule and carries no app name; the passphrase is about
+    /// 143 bits of WPA2-PSK. The host fills `addrs` and `port` in once it is
+    /// listening.
+    pub(crate) fn generate(plan: &DirectPlan) -> LinkCredentials {
+        const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut rng = rand::thread_rng();
+        let pick = |rng: &mut rand::rngs::ThreadRng, n: usize| {
+            (0..n)
+                .map(|_| ALNUM[rng.gen_range(0..ALNUM.len())] as char)
+                .collect::<String>()
+        };
+        LinkCredentials {
+            ssid: format!("DIRECT-{}{}", pick(&mut rng, 2), pick(&mut rng, 8)),
+            passphrase: Secret::new(pick(&mut rng, 24)),
+            band: plan.band,
+            freq_mhz: plan.freq_mhz,
+            addrs: Vec::new(),
+            port: 0,
+        }
+    }
 }
 
 impl fmt::Debug for LinkCredentials {

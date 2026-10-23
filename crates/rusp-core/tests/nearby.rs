@@ -12,7 +12,9 @@ use rusp_core::nearby::{
     Device, Limits, NearbyConfig, NearbyMode, NearbyService, Requests, SimpleSlot, Slot,
 };
 use rusp_core::transfer::{Decision, Incoming, Source};
-use rusp_core::{Error, Event, EventSink, PeerView, Platform, ReceiveOptions, SendRequest, Trust};
+use rusp_core::{
+    Error, Event, EventSink, Options, PeerView, Platform, ReceiveOptions, SendRequest, Trust,
+};
 use tempfile::TempDir;
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
@@ -84,6 +86,13 @@ fn text(t: &str) -> SendRequest {
         text: Some(t.into()),
         ..Default::default()
     }
+}
+
+/// A shared default [`Options`] with no direct-link provider, borrowable for
+/// the whole test.
+fn opts() -> &'static Options {
+    static O: std::sync::OnceLock<Options> = std::sync::OnceLock::new();
+    O.get_or_init(Options::default)
 }
 
 fn ropts(dir: &TempDir) -> ReceiveOptions {
@@ -216,7 +225,7 @@ async fn sending_shows_the_same_check_number_on_both_sides() {
     assert_eq!(bob.platform, Platform::Linux);
 
     let events = Recorder::default();
-    let sending = a.svc.send_to(&bob, text("hello, Bob"), &events);
+    let sending = a.svc.send_to(&bob, text("hello, Bob"), opts(), &events);
     let receiving = async {
         let request = b.requests.next().await.unwrap();
         let shown = request.peer().clone();
@@ -225,6 +234,7 @@ async fn sending_shows_the_same_check_number_on_both_sides() {
         let got = request
             .receive(
                 &ropts(&dst),
+                opts(),
                 &NoEvents,
                 move |incoming: Incoming| async move {
                     *asked2.lock().unwrap() = incoming.peer;
@@ -262,10 +272,11 @@ async fn remembering_pins_only_when_ticked_and_only_once_finished() {
     let alice_key = *a.svc.identity().public();
 
     // Accepted without ticking Remember: nothing is pinned.
-    let send = a.svc.send_to(&bob, text("one"), &NoEvents);
+    let send = a.svc.send_to(&bob, text("one"), opts(), &NoEvents);
     let recv = async {
         let r = b.requests.next().await.unwrap();
-        r.receive(&ropts(&dst), &NoEvents, |_| async { true }).await
+        r.receive(&ropts(&dst), opts(), &NoEvents, |_| async { true })
+            .await
     };
     let (met, got) = tokio::join!(send, recv);
     got.unwrap();
@@ -281,10 +292,10 @@ async fn remembering_pins_only_when_ticked_and_only_once_finished() {
             Source::opener(|| Err(std::io::Error::other("unplugged"))),
         )
         .unwrap();
-    let send = a.svc.send_to(&bob, broken, &NoEvents);
+    let send = a.svc.send_to(&bob, broken, opts(), &NoEvents);
     let recv = async {
         let r = b.requests.next().await.unwrap();
-        r.receive(&ropts(&dst), &NoEvents, |_| async {
+        r.receive(&ropts(&dst), opts(), &NoEvents, |_| async {
             Decision {
                 accept: true,
                 remember: true,
@@ -298,10 +309,10 @@ async fn remembering_pins_only_when_ticked_and_only_once_finished() {
     assert!(b.svc.known().is_empty());
 
     // Ticked and finished: pinned, on the receiver's side only.
-    let send = a.svc.send_to(&bob, text("three"), &NoEvents);
+    let send = a.svc.send_to(&bob, text("three"), opts(), &NoEvents);
     let recv = async {
         let r = b.requests.next().await.unwrap();
-        r.receive(&ropts(&dst), &NoEvents, |_| async {
+        r.receive(&ropts(&dst), opts(), &NoEvents, |_| async {
             Decision {
                 accept: true,
                 remember: true,
@@ -328,13 +339,14 @@ async fn remembering_pins_only_when_ticked_and_only_once_finished() {
     let bob = find(&a, &b).await;
     assert!(bob.remembered);
     let events = Recorder::default();
-    let send = a.svc.send_to(&bob, text("four"), &events);
+    let send = a.svc.send_to(&bob, text("four"), opts(), &events);
     let recv = async {
         let r = b.requests.next().await.unwrap();
         let peer = r.peer().clone();
         (
             peer,
-            r.receive(&ropts(&dst), &NoEvents, |_| async { true }).await,
+            r.receive(&ropts(&dst), opts(), &NoEvents, |_| async { true })
+                .await,
         )
     };
     let (sent, (peer, got)) = tokio::join!(send, recv);
@@ -352,12 +364,12 @@ async fn remembering_pins_only_when_ticked_and_only_once_finished() {
 async fn views(a: &Node, b: &mut Node, bob: &Device) -> (PeerView, PeerView, bool) {
     let dst = tempfile::tempdir().unwrap();
     let events = Recorder::default();
-    let send = a.svc.send_to(bob, text("hi"), &events);
+    let send = a.svc.send_to(bob, text("hi"), opts(), &events);
     let recv = async {
         let r = b.requests.next().await.unwrap();
         let peer = r.peer().clone();
         let asked = AtomicBool::new(false);
-        r.receive(&ropts(&dst), &NoEvents, |_| async {
+        r.receive(&ropts(&dst), opts(), &NoEvents, |_| async {
             asked.store(true, Ordering::Relaxed);
             true
         })
@@ -427,7 +439,7 @@ async fn a_device_with_another_key_is_refused() {
     let mut b = visible("Bob's Phone", |_| {});
     let mut bob = find(&a, &b).await;
     bob.key_id[0] ^= 1;
-    let sent = timeout(LONG, a.svc.send_to(&bob, text("hi"), &NoEvents))
+    let sent = timeout(LONG, a.svc.send_to(&bob, text("hi"), opts(), &NoEvents))
         .await
         .unwrap();
     assert!(matches!(sent, Err(Error::IdentityChanged)), "{sent:?}");
@@ -447,14 +459,19 @@ async fn attempt(
     decide: Decision,
 ) -> Result<PeerView, Error> {
     let dst = tempfile::tempdir().unwrap();
-    let send = a.svc.send_to(bob, text("knock knock"), &NoEvents);
+    let send = a.svc.send_to(bob, text("knock knock"), opts(), &NoEvents);
     let recv = async {
         let r = timeout(Duration::from_secs(3), b.requests.next())
             .await
             .ok()??;
         let peer = r.peer().clone();
         let _ = r
-            .receive(&ropts(&dst), &NoEvents, move |_| async move { decide })
+            .receive(
+                &ropts(&dst),
+                opts(),
+                &NoEvents,
+                move |_| async move { decide },
+            )
             .await;
         Some(peer)
     };
@@ -550,7 +567,7 @@ async fn a_busy_device_says_so_and_two_at_once_get_one_question() {
 
     // Busy with something else.
     assert!(b.slot.try_take());
-    let sent = timeout(LONG, a1.svc.send_to(&bob, text("hi"), &NoEvents))
+    let sent = timeout(LONG, a1.svc.send_to(&bob, text("hi"), opts(), &NoEvents))
         .await
         .unwrap();
     assert!(matches!(sent, Err(Error::Busy)), "{sent:?}");
@@ -566,7 +583,7 @@ async fn a_busy_device_says_so_and_two_at_once_get_one_question() {
         while let Some(r) = requests.next().await {
             let questions = questions.clone();
             let _ = r
-                .receive(&ropts(&dst), &NoEvents, move |_| async move {
+                .receive(&ropts(&dst), opts(), &NoEvents, move |_| async move {
                     questions.fetch_add(1, Ordering::SeqCst);
                     sleep(Duration::from_millis(1500)).await;
                     false
@@ -576,8 +593,8 @@ async fn a_busy_device_says_so_and_two_at_once_get_one_question() {
     });
     let (r1, r2) = timeout(LONG, async {
         tokio::join!(
-            a1.svc.send_to(&bob, text("from Alice"), &NoEvents),
-            a2.svc.send_to(&bob2, text("from Carol"), &NoEvents),
+            a1.svc.send_to(&bob, text("from Alice"), opts(), &NoEvents),
+            a2.svc.send_to(&bob2, text("from Carol"), opts(), &NoEvents),
         )
     })
     .await
@@ -603,11 +620,13 @@ async fn an_unanswered_question_is_declined() {
     });
     let dst = tempfile::tempdir().unwrap();
     let bob = find(&a, &b).await;
-    let send = a.svc.send_to(&bob, text("anyone?"), &NoEvents);
+    let send = a.svc.send_to(&bob, text("anyone?"), opts(), &NoEvents);
     let recv = async {
         let r = b.requests.next().await.unwrap();
-        r.receive(&ropts(&dst), &NoEvents, |_| std::future::pending::<bool>())
-            .await
+        r.receive(&ropts(&dst), opts(), &NoEvents, |_| {
+            std::future::pending::<bool>()
+        })
+        .await
     };
     let (sent, got) = timeout(LONG, async { tokio::join!(send, recv) })
         .await
@@ -628,11 +647,13 @@ async fn a_sender_that_gives_up_closes_the_question() {
     let dst = tempfile::tempdir().unwrap();
     let bob = find(&a, &b).await;
     let events = Recorder::default();
-    let send = a.svc.send_to(&bob, text("anyone?"), &NoEvents);
+    let send = a.svc.send_to(&bob, text("anyone?"), opts(), &NoEvents);
     let recv = async {
         let r = b.requests.next().await.unwrap();
-        r.receive(&ropts(&dst), &events, |_| std::future::pending::<bool>())
-            .await
+        r.receive(&ropts(&dst), opts(), &events, |_| {
+            std::future::pending::<bool>()
+        })
+        .await
     };
     let (sent, got) = timeout(LONG, async { tokio::join!(send, recv) })
         .await
@@ -654,11 +675,11 @@ async fn a_large_offer_from_a_stranger_is_refused_before_asking() {
     let big = "x".repeat(5 << 20);
 
     let asked = Arc::new(AtomicUsize::new(0));
-    let send = a.svc.send_to(&bob, text(&big), &NoEvents);
+    let send = a.svc.send_to(&bob, text(&big), opts(), &NoEvents);
     let questions = asked.clone();
     let recv = async {
         let r = b.requests.next().await.unwrap();
-        r.receive(&ropts(&dst), &NoEvents, move |_| async move {
+        r.receive(&ropts(&dst), opts(), &NoEvents, move |_| async move {
             questions.fetch_add(1, Ordering::SeqCst);
             true
         })
@@ -679,10 +700,11 @@ async fn a_large_offer_from_a_stranger_is_refused_before_asking() {
     b.svc
         .update_known(|k| k.remember(&alice, "Alice's PC", Platform::Linux, None))
         .unwrap();
-    let send = a.svc.send_to(&bob, text(&big), &NoEvents);
+    let send = a.svc.send_to(&bob, text(&big), opts(), &NoEvents);
     let recv = async {
         let r = b.requests.next().await.unwrap();
-        r.receive(&ropts(&dst), &NoEvents, |_| async { true }).await
+        r.receive(&ropts(&dst), opts(), &NoEvents, |_| async { true })
+            .await
     };
     let (sent, got) = timeout(LONG, async { tokio::join!(send, recv) })
         .await

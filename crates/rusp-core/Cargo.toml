@@ -34,7 +34,13 @@ snow = { version = "=0.10.0", default-features = false, features = [
     "risky-raw-split",
 ] }
 
+[features]
+# A mock direct-link provider and faulty streams, for exercising the upgrade
+# engine without real Wi-Fi hardware. Only this crate's own tests turn it on.
+test-util = []
+
 [dev-dependencies]
+rusp-core = { path = ".", features = ["test-util"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tempfile = "3"
 proptest = "1"
