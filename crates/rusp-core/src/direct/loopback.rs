@@ -1,17 +1,20 @@
 //! A direct-link provider and stream that need no Wi-Fi, so the upgrade
 //! engine can be exercised end to end in tests.
 //!
-//! [`LoopbackProvider`] "hosts" and "joins" with whatever delays and failures
-//! a test asks for, and hands out `127.0.0.1` so the real [`link`](super::link)
-//! code dials over loopback. It counts the networks it brought up and tore
-//! down, and keeps the passphrases it was handed so tests can look for them
-//! where they must never appear. [`FaultyStream`] wraps either a direct link
-//! or the original link to throttle it, stall it without closing, or kill it.
+//! [`LoopbackProvider`] "hosts" and "joins" every kind of network with
+//! whatever delays and failures a test asks for, and hands out `127.0.0.1`
+//! so the real [`link`](super::link) code dials over loopback. It counts the
+//! networks it brought up and tore down, and keeps the plans and passphrases
+//! it was handed so tests can look for them where they must never appear. A
+//! join that would take the device off its Wi-Fi can cut the original link,
+//! as leaving the network would. [`FaultyStream`] wraps either a direct link
+//! or the original link to throttle it, stall it without closing, kill it,
+//! or cut it on cue.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -20,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep, sleep};
 
-use super::provider::{BoxFut, HostedLink, JoinedLink, LinkInfo, LinkProvider, Stream};
+use super::provider::{BoxFut, HostedLink, JoinedLink, LinkInfo, LinkProvider, Owner, Stream};
 use super::{Band, DirectCaps, DirectPlan, HostKind, JoinKind, LinkCredentials, Perm, Secret};
 use crate::error::{Error, Result};
 use crate::protocol::Platform;
@@ -37,6 +40,11 @@ pub struct Fault {
     pub kill_after: Option<u64>,
     /// `true` ends a killed link with an error, `false` with end of file.
     pub kill_error: bool,
+    /// Once this turns true the link breaks both ways: with an error, as
+    /// for the device that left the network, or, with `cut_stalls`, by going
+    /// quiet for good, as for the device left behind.
+    pub cut: Arc<AtomicBool>,
+    pub cut_stalls: bool,
 }
 
 /// How a [`LoopbackProvider`] behaves.
@@ -57,6 +65,11 @@ pub struct LoopbackConfig {
     pub teardowns: Arc<AtomicUsize>,
     /// Every passphrase handed to `host` or `join`.
     pub passphrases: Arc<Mutex<Vec<Secret>>>,
+    /// Every plan handed to `host` or `join`.
+    pub plans: Arc<Mutex<Vec<DirectPlan>>>,
+    /// Set by a join that takes the device off its Wi-Fi network; give it
+    /// the [`Fault::cut`] of the original link's streams.
+    pub leaving_cuts: Option<Arc<AtomicBool>>,
     pub kind: String,
 }
 
@@ -72,26 +85,26 @@ impl Default for LoopbackConfig {
             networks: Arc::default(),
             teardowns: Arc::default(),
             passphrases: Arc::default(),
+            plans: Arc::default(),
+            leaving_cuts: None,
             kind: "Loopback".into(),
         }
     }
 }
 
-/// Capabilities that let either side host and join, so [`select_plan`] always
-/// finds a plan between two loopback peers.
+/// Capabilities like a phone's, so [`select_plan`] always finds a plan
+/// between two loopback peers: the receiver hosts and the sender joins, or
+/// the other way round. Tests give a side a PC's abilities for the other
+/// kinds.
 ///
 /// [`select_plan`]: super::select_plan
 pub fn loopback_caps() -> DirectCaps {
     DirectCaps {
-        v: 1,
-        force: true,
-        allow_peer: true,
-        host: vec![HostKind::LegacyAp],
-        join: vec![JoinKind::P2pJoin],
-        sta_freq_mhz: None,
+        host: vec![HostKind::WfdGroup],
+        join: vec![JoinKind::P2pJoin, JoinKind::P2pPair],
+        sta_band: Some(Band::FiveGhz),
         perm: Perm::Granted,
-        blocked: None,
-        platform: Platform::Linux,
+        ..DirectCaps::new(Platform::Android)
     }
 }
 
@@ -116,16 +129,23 @@ impl LoopbackProvider {
         }
     }
 
-    fn handed(&self, creds: &LinkCredentials) {
+    fn handed(&self, plan: &DirectPlan, creds: &LinkCredentials) {
         self.0
             .passphrases
             .lock()
             .unwrap()
             .push(creds.passphrase.clone());
+        self.0.plans.lock().unwrap().push(plan.clone());
     }
 
-    /// A network for a step that took `delay` and fails with `fail`, if given.
-    fn bring_up(&self, delay: Duration, fail: Option<String>) -> BoxFut<'_, Result<LoopbackLink>> {
+    /// A network for a step that took `delay` and fails with `fail`, if
+    /// given. A network joiners pair with names its owner.
+    fn bring_up(
+        &self,
+        delay: Duration,
+        fail: Option<String>,
+        paired: bool,
+    ) -> BoxFut<'_, Result<LoopbackLink>> {
         let info = self.info();
         let networks = Arc::clone(&self.0.networks);
         let teardowns = Arc::clone(&self.0.teardowns);
@@ -136,6 +156,10 @@ impl LoopbackProvider {
             }
             networks.fetch_add(1, Ordering::SeqCst);
             Ok(LoopbackLink {
+                owner: paired.then(|| Owner {
+                    name: info.kind.clone(),
+                    addr: None,
+                }),
                 info,
                 _teardown: Teardown(teardowns),
             })
@@ -150,21 +174,31 @@ impl LinkProvider for LoopbackProvider {
 
     fn host(
         &self,
-        _plan: &DirectPlan,
+        plan: &DirectPlan,
         creds: LinkCredentials,
     ) -> BoxFut<'_, Result<Box<dyn HostedLink>>> {
-        self.handed(&creds);
-        let up = self.bring_up(self.0.host_delay, self.0.host_fail.clone());
+        self.handed(plan, &creds);
+        let paired = plan.host_kind == HostKind::WinGroup;
+        let up = self.bring_up(self.0.host_delay, self.0.host_fail.clone(), paired);
         Box::pin(async move { Ok(Box::new(up.await?) as Box<dyn HostedLink>) })
     }
 
     fn join(
         &self,
-        _plan: &DirectPlan,
+        plan: &DirectPlan,
         creds: &LinkCredentials,
     ) -> BoxFut<'_, Result<Box<dyn JoinedLink>>> {
-        self.handed(creds);
-        let up = self.bring_up(self.0.join_delay, self.0.join_fail.clone());
+        self.handed(plan, creds);
+        let mut fail = self.0.join_fail.clone();
+        if plan.join_kind == JoinKind::P2pPair && creds.owner_name.is_none() {
+            fail = Some("the host didn't say how to find it".into());
+        }
+        if self.0.caps.leaves_with(plan.join_kind)
+            && let Some(cut) = &self.0.leaving_cuts
+        {
+            cut.store(true, Ordering::SeqCst);
+        }
+        let up = self.bring_up(self.0.join_delay, fail, false);
         Box::pin(async move { Ok(Box::new(up.await?) as Box<dyn JoinedLink>) })
     }
 
@@ -184,6 +218,7 @@ impl Drop for Teardown {
 
 struct LoopbackLink {
     info: LinkInfo,
+    owner: Option<Owner>,
     _teardown: Teardown,
 }
 
@@ -198,6 +233,10 @@ impl HostedLink for LoopbackLink {
 
     fn info(&self) -> LinkInfo {
         self.info.clone()
+    }
+
+    fn owner(&self) -> Option<Owner> {
+        self.owner.clone()
     }
 
     fn close(self: Box<Self>) -> BoxFut<'static, ()> {
@@ -219,7 +258,7 @@ impl JoinedLink for LoopbackLink {
     }
 }
 
-/// A stream that can be throttled, stalled or killed. `S` is usually a
+/// A stream that can be throttled, stalled, killed or cut. `S` is usually a
 /// [`TcpStream`] for a direct link, or an in-memory duplex for the original.
 pub struct FaultyStream<S> {
     inner: S,
@@ -241,6 +280,17 @@ impl<S> FaultyStream<S> {
             sleep: None,
         }
     }
+
+    /// What the stream does once it has been cut, if it has.
+    fn cut(&self) -> Option<io::Result<()>> {
+        if !self.fault.cut.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "left the network",
+        )))
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
@@ -250,6 +300,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if let Some(cut) = this.cut() {
+            // Left behind, nothing more arrives, and nothing says so.
+            return if this.fault.cut_stalls {
+                Poll::Pending
+            } else {
+                Poll::Ready(cut)
+            };
+        }
         if this.fault.kill_after.is_some_and(|k| this.read >= k) {
             return Poll::Ready(if this.fault.kill_error {
                 Err(io::Error::new(
@@ -280,6 +338,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FaultyStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if let Some(cut) = this.cut() {
+            // Left behind, writes pile up unanswered.
+            return if this.fault.cut_stalls {
+                Poll::Pending
+            } else {
+                Poll::Ready(cut.map(|()| 0))
+            };
+        }
         let Some(bps) = this.fault.throttle_bps else {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         };
@@ -307,6 +373,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FaultyStream<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.fault.cut.load(Ordering::SeqCst) && this.fault.cut_stalls {
+            return Poll::Pending;
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 

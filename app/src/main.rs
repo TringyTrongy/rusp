@@ -52,6 +52,39 @@ struct PeerView {
     calls_itself: Option<String>,
 }
 
+/// One attempt at a direct link, for the details sheet.
+#[derive(Deserialize, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct AttemptView {
+    /// How far it got, or "Used".
+    step: String,
+    reason: Option<String>,
+    band: Option<String>,
+    /// Bytes per second while the transfer used it.
+    rate: Option<f64>,
+}
+
+/// Which way the data goes right now.
+#[derive(Deserialize, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct RouteView {
+    /// `"lan"`, `"relay"`, `"setting_up"`, `"direct"` or `"back"`.
+    kind: String,
+    text: String,
+    reason: Option<String>,
+    attempts: Vec<AttemptView>,
+}
+
+/// Asking whether this device may leave its Wi-Fi for a faster link.
+#[derive(Deserialize, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct ConsentView {
+    peer: String,
+    minutes: u32,
+    /// When no answer counts as no, in milliseconds since the Unix epoch.
+    ends_at: f64,
+}
+
 #[derive(Deserialize, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 struct Status {
@@ -63,6 +96,8 @@ struct Status {
     to: Option<String>,
     message: String,
     via: Option<String>,
+    route: Option<RouteView>,
+    consent: Option<ConsentView>,
     offer: Option<OfferView>,
     files: usize,
     total: u64,
@@ -115,6 +150,8 @@ struct SettingsView {
     code_style: CodeStyle,
     device_name: String,
     nearby: NearbyMode,
+    /// "Direct connection".
+    direct: bool,
 }
 
 /// A device in the Nearby list.
@@ -303,6 +340,18 @@ fn fmt_bytes(n: u64) -> String {
         unit += 1;
     }
     format!("{v:.1} {}", UNITS[unit])
+}
+
+/// A rate like the route chip shows it: "80 MB/s", "4.4 MB/s", "350 kB/s".
+fn fmt_rate(bytes_per_sec: f64) -> String {
+    match bytes_per_sec {
+        r if r >= 9.95e6 => format!("{:.0} MB/s", r / 1e6),
+        r if r >= 1e6 => {
+            let mb = format!("{:.1}", r / 1e6);
+            format!("{} MB/s", mb.strip_suffix(".0").unwrap_or(&mb))
+        }
+        r => format!("{:.0} kB/s", r / 1e3),
+    }
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -599,6 +648,7 @@ fn Band(busy: Memo<bool>) -> impl IntoView {
                                 (_, false) => "Receiving",
                             }}
                         </h1>
+                        <RouteChip />
                     </div>
                     {move || {
                         let c = code.get();
@@ -1265,6 +1315,7 @@ fn SettingsPanel() -> impl IntoView {
     let word_count = RwSignal::new(3u8);
     let device_name = RwSignal::new(String::new());
     let nearby = RwSignal::new(NearbyMode::Everyone);
+    let direct = RwSignal::new(true);
     let me = Memo::new(move |_| ctx.snap.with(|s| s.me.clone()));
     // Load (and reload after saving) from the backend.
     Effect::new(move |_| {
@@ -1275,6 +1326,7 @@ fn SettingsPanel() -> impl IntoView {
         dir.set(s.download_dir);
         device_name.set(s.device_name);
         nearby.set(s.nearby);
+        direct.set(s.direct);
         match s.code_style {
             CodeStyle::Digits => words.set(false),
             CodeStyle::Words(n) => {
@@ -1301,6 +1353,7 @@ fn SettingsPanel() -> impl IntoView {
             },
             device_name: device_name.get_untracked(),
             nearby: nearby.get_untracked(),
+            direct: direct.get_untracked(),
         };
         spawn_local(async move {
             match run("save_settings", &Args { settings }).await {
@@ -1400,6 +1453,20 @@ fn SettingsPanel() -> impl IntoView {
                 <span class="switch-text">
                     <span class="switch-title">"Local network"</span>
                     <span class="switch-sub">"Look for the other device on the same network first."</span>
+                </span>
+            </label>
+            <label class="switch direct-switch">
+                <input
+                    type="checkbox"
+                    prop:checked=move || direct.get()
+                    on:change=move |ev| direct.set(event_target_checked(&ev))
+                />
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="switch-text">
+                    <span class="switch-title">"Direct connection"</span>
+                    <span class="switch-sub">
+                        "Big transfers move to a direct Wi-Fi link between the two devices when that is faster. Both stay online, except a PC on 2.4 GHz Wi-Fi: for 250 MB or more it asks first, then briefly leaves its Wi-Fi."
+                    </span>
                 </span>
             </label>
             <div class="field">
@@ -1864,6 +1931,190 @@ fn PeerPanel(remember: RwSignal<bool>) -> impl IntoView {
     }
 }
 
+/// Which way the data goes, always in view during a transfer: the local
+/// network, the relay, a direct link being set up, the direct link itself
+/// (in platform yellow) or back on the original route. A tap shows every
+/// attempt at a direct link.
+#[component]
+fn RouteChip() -> impl IntoView {
+    let ctx = ctx();
+    let route = Memo::new(move |_| ctx.snap.with(|s| s.status.route.clone()));
+    // Rebuilt, with its little entrance, only when the route itself changes.
+    let shape = Memo::new(move |_| {
+        route.with(|r| r.as_ref().map(|r| (r.kind.clone(), !r.attempts.is_empty())))
+    });
+    let text = move || route.with(|r| r.as_ref().map(|r| r.text.clone()).unwrap_or_default());
+    let open = RwSignal::new(false);
+    view! {
+        {move || {
+            shape
+                .get()
+                .map(|(kind, details)| {
+                    let class = format!("route-chip {kind}");
+                    if details {
+                        view! {
+                            <button
+                                class=class
+                                aria-haspopup="dialog"
+                                aria-label=move || format!("{}. Route details", text())
+                                on:click=move |_| open.set(true)
+                            >
+                                <span class="chip-lamp" aria-hidden="true"></span>
+                                <span class="chip-text">{text}</span>
+                                <Ico icon=Icon::More />
+                            </button>
+                        }
+                            .into_any()
+                    } else {
+                        view! {
+                            <span class=class>
+                                <span class="chip-lamp" aria-hidden="true"></span>
+                                <span class="chip-text">{text}</span>
+                            </span>
+                        }
+                            .into_any()
+                    }
+                })
+        }}
+        <Show when=move || open.get()>
+            <RouteSheet close=Callback::new(move |()| open.set(false)) />
+        </Show>
+    }
+}
+
+/// Every attempt at a direct link in this transfer: how far it got, why it
+/// ended, its band and how fast it went. Never any credentials.
+#[component]
+fn RouteSheet(close: Callback<()>) -> impl IntoView {
+    let ctx = ctx();
+    let route = Memo::new(move |_| {
+        ctx.snap
+            .with(|s| s.status.route.clone().unwrap_or_default())
+    });
+    view! {
+        <div class="scrim" on:click=move |_| close.run(())>
+            <section
+                class="sheet"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="route-sheet-title"
+                on:click=|ev| ev.stop_propagation()
+            >
+                <div class="section-head">
+                    <h2 id="route-sheet-title">"Route"</h2>
+                    <button class="icon-btn" aria-label="Close" on:click=move |_| close.run(())>
+                        <Ico icon=Icon::Close />
+                    </button>
+                </div>
+                <p class="sheet-lead">{move || route.with(|r| r.text.clone())}</p>
+                <ul class="attempts">
+                    {move || {
+                        route
+                            .with(|r| {
+                                r.attempts
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, a)| {
+                                        let facts = [a.band.clone(), a.rate.map(fmt_rate)]
+                                            .into_iter()
+                                            .flatten()
+                                            .collect::<Vec<_>>()
+                                            .join(" · ");
+                                        view! {
+                                            <li class="attempt">
+                                                <span class="attempt-head">
+                                                    <span>{format!("Direct link, try {}", i + 1)}</span>
+                                                    <span class="attempt-facts num">{facts}</span>
+                                                </span>
+                                                <span class="attempt-step">{a.step.clone()}</span>
+                                                {a.reason.clone().map(|r| view! { <span class="attempt-reason">{sentence(&r)}</span> })}
+                                            </li>
+                                        }
+                                    })
+                                    .collect_view()
+                            })
+                    }}
+                </ul>
+            </section>
+        </div>
+    }
+}
+
+/// "Speed up this transfer?": this device would leave its Wi-Fi for the
+/// other device's faster network. No answer before the countdown ends is
+/// Not now.
+#[component]
+fn ConsentCard() -> impl IntoView {
+    let ctx = ctx();
+    let consent = Memo::new(move |_| ctx.snap.with(|s| s.status.consent.clone()));
+    let mobile = Memo::new(move |_| ctx.snap.with(|s| s.mobile));
+    let now = RwSignal::new(js_sys::Date::now());
+    let ticker = set_interval_with_handle(
+        move || now.set(js_sys::Date::now()),
+        Duration::from_millis(250),
+    )
+    .ok();
+    on_cleanup(move || {
+        if let Some(h) = ticker {
+            h.clear();
+        }
+    });
+    let left = move || {
+        consent.with(|c| {
+            c.as_ref()
+                .map(|c| ((c.ends_at - now.get()) / 1000.0).ceil().max(0.0) as u32)
+        })
+    };
+    let answer = move |yes: bool| {
+        #[derive(Serialize)]
+        struct Args {
+            yes: bool,
+        }
+        ctx.act("answer_direct", Args { yes });
+    };
+    view! {
+        <Show when=move || left().is_some_and(|s| s > 0)>
+            <div class="scrim">
+                <section class="sheet ask" role="alertdialog" aria-modal="true" aria-labelledby="ask-title" aria-describedby="ask-text">
+                    <h2 id="ask-title">"Speed up this transfer?"</h2>
+                    <p id="ask-text">
+                        {move || {
+                            consent
+                                .with(|c| {
+                                    c.as_ref()
+                                        .map(|c| {
+                                            let device = if mobile.get() { "this device" } else { "this PC" };
+                                            let minutes = if c.minutes == 1 {
+                                                "a minute".to_string()
+                                            } else {
+                                                format!("{} minutes", c.minutes)
+                                            };
+                                            format!(
+                                                "Internet on {device} will pause for about {minutes} while it connects directly to {} over 5 GHz.",
+                                                c.peer
+                                            )
+                                        })
+                                        .unwrap_or_default()
+                                })
+                        }}
+                    </p>
+                    <p class="hint num">
+                        {move || format!("Not now in {} s", left().unwrap_or(0))}
+                    </p>
+                    <div class="sheet-actions">
+                        <button class="btn secondary" on:click=move |_| answer(false)>
+                            "Not now"
+                        </button>
+                        <button class="btn primary" on:click=move |_| answer(true)>
+                            "Speed up"
+                        </button>
+                    </div>
+                </section>
+            </div>
+        </Show>
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Line {
     name: String,
@@ -2245,6 +2496,8 @@ fn TransferView() -> impl IntoView {
                 </ul>
             </section>
         </Show>
+
+        <ConsentCard />
 
         <div class="dock">
             <Show

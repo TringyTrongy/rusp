@@ -250,11 +250,104 @@ body {
 
 /* ---------------------------------------------------------------- board */
 
+.board-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .board-head h1 {
   margin: 12px 0 10px;
   font: 600 24px/1 var(--font-board);
   letter-spacing: 0.01em;
   color: var(--band-ink);
+}
+
+/* The route chip: which way the data goes, like the platform a train leaves
+   from. Platform yellow once it takes the direct link. */
+.route-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--band-line);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--band-ink);
+  font: 600 14px/1 var(--font-board);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  animation: chip 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: background-color 0.2s, color 0.2s, border-color 0.2s;
+}
+
+button.route-chip {
+  padding-right: 6px;
+  cursor: pointer;
+}
+
+button.route-chip:hover {
+  border-color: var(--band-ink-2);
+}
+
+.chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.route-chip .icon {
+  width: 16px;
+  height: 16px;
+  opacity: 0.75;
+}
+
+.chip-lamp {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--band-ink-2);
+}
+
+.route-chip.lan .chip-lamp {
+  background: #4cc584;
+}
+
+.route-chip.setting_up .chip-lamp {
+  background: var(--signal);
+  animation: lamp 1.2s linear infinite;
+}
+
+.route-chip.back .chip-lamp {
+  background: #e8b54b;
+}
+
+.route-chip.direct {
+  border-color: var(--signal);
+  background: var(--signal);
+  color: var(--signal-ink);
+}
+
+button.route-chip.direct:hover {
+  border-color: var(--signal-hover);
+  background: var(--signal-hover);
+}
+
+.route-chip.direct .chip-lamp {
+  background: var(--signal-ink);
+}
+
+@keyframes chip {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
 }
 
 .board {
@@ -1495,6 +1588,113 @@ input[readonly] {
   color: var(--glyph);
 }
 
+/* A sheet over the page: the route details, and the question whether to
+   leave the Wi-Fi for a faster link. */
+.scrim {
+  position: fixed;
+  z-index: 40;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(8, 12, 28, 0.45);
+  animation: scrim 0.18s ease-out;
+}
+
+.sheet {
+  width: min(var(--col), 100%);
+  max-height: 80vh;
+  overflow-y: auto;
+  padding: 20px 16px calc(16px + env(safe-area-inset-bottom));
+  border-radius: 12px 12px 0 0;
+  background: var(--ground);
+  box-shadow: 0 -10px 28px rgba(8, 12, 28, 0.28);
+  animation: sheet 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.sheet h2 {
+  margin: 0;
+  font: 600 21px/1.1 var(--font-board);
+  letter-spacing: 0.01em;
+}
+
+.sheet-lead {
+  margin: 0 0 4px;
+  font: 600 15px/1.2 var(--font-board);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+}
+
+.attempts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.attempt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 0;
+  border-top: 1px solid var(--rule);
+}
+
+.attempt-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-weight: 600;
+}
+
+.attempt-facts,
+.attempt-step {
+  font-size: 14px;
+  color: var(--ink-2);
+}
+
+.attempt-reason {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.sheet.ask p {
+  margin: 10px 0 0;
+}
+
+.sheet.ask .hint {
+  margin-top: 8px;
+}
+
+.sheet-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.sheet-actions .btn {
+  flex: 1;
+  min-height: 52px;
+  font-size: 18px;
+}
+
+@keyframes scrim {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes sheet {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+}
+
+.switch.direct-switch {
+  margin-top: 16px;
+}
+
 .toast {
   position: fixed;
   z-index: 30;
@@ -1522,10 +1722,14 @@ input[readonly] {
   .flap.a .glyph,
   .flap.b .glyph,
   .toast,
-  .menu {
+  .menu,
+  .route-chip,
+  .scrim,
+  .sheet {
     animation: none;
   }
-  .lamp.live {
+  .lamp.live,
+  .route-chip.setting_up .chip-lamp {
     animation: none;
   }
   .seg-fill,

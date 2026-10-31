@@ -263,6 +263,12 @@ pub enum Msg {
         stage: Stage,
         reason: String,
     },
+    /// From the joiner of a plan that takes it off its Wi-Fi: its user
+    /// agreed, so the host may bring its network up.
+    DirectAgreed {
+        #[serde(rename = "gen")]
+        generation: u32,
+    },
     /// From the receiver, as the first frame on the new link it picked.
     LinkChosen {
         #[serde(rename = "gen")]
@@ -324,6 +330,7 @@ impl Msg {
             Msg::DirectHostUp { .. } => "direct_host_up",
             Msg::DirectJoined { .. } => "direct_joined",
             Msg::DirectFailed { .. } => "direct_failed",
+            Msg::DirectAgreed { .. } => "direct_agreed",
             Msg::LinkChosen { .. } => "link_chosen",
             Msg::Migrate { .. } => "migrate",
             Msg::Continue { .. } => "continue",
@@ -360,6 +367,7 @@ impl Msg {
             | Msg::DirectHostUp { .. }
             | Msg::DirectJoined { .. }
             | Msg::DirectFailed { .. }
+            | Msg::DirectAgreed { .. }
             | Msg::LinkChosen { .. } => Some(Features::DIRECT),
             Msg::Migrate { .. }
             | Msg::Continue { .. }
@@ -440,6 +448,8 @@ mod tests {
             freq_mhz: Some(5180),
             addrs: vec!["192.168.49.1".parse().unwrap()],
             port: 40_000,
+            owner_name: Some("ZEPHDOWS".into()),
+            owner_addr: Some("16:ac:60:57:35:87".into()),
         };
         let msgs = [
             Msg::Offer(Offer {
@@ -464,10 +474,20 @@ mod tests {
             Msg::DirectPlan(DirectPlan {
                 generation: 1,
                 host: Side::Receiver,
-                host_kind: HostKind::LegacyAp,
-                join_kind: JoinKind::P2pJoin,
+                host_kind: HostKind::WinGroup,
+                join_kind: JoinKind::P2pPair,
                 band: Band::Auto,
                 freq_mhz: None,
+                leaves: false,
+            }),
+            Msg::DirectPlan(DirectPlan {
+                generation: 2,
+                host: Side::Sender,
+                host_kind: HostKind::WfdGroup,
+                join_kind: JoinKind::Station,
+                band: Band::FiveGhz,
+                freq_mhz: Some(5220),
+                leaves: true,
             }),
             Msg::DirectHostUp {
                 generation: 1,
@@ -478,6 +498,7 @@ mod tests {
                 stage: Stage::Join,
                 reason: "timed out".into(),
             },
+            Msg::DirectAgreed { generation: 2 },
             Msg::Migrate { to: 1 },
             Msg::ResumeAt {
                 generation: 1,
@@ -497,13 +518,22 @@ mod tests {
         }
         let chosen = serde_json::to_string(&Msg::LinkChosen { generation: 3 }).unwrap();
         assert_eq!(chosen, r#"{"type":"link_chosen","gen":3}"#);
+        // A plan from before plans could ask, or from a newer build with
+        // kinds this one doesn't know.
+        let plan = br#"{"type":"direct_plan","gen":1,"host":"receiver","host_kind":"legacy_ap","join_kind":"p2p_join"}"#;
+        let Msg::DirectPlan(plan) = Msg::decode(plan).unwrap() else {
+            panic!()
+        };
+        assert_eq!(plan.host_kind, HostKind::Unknown);
+        assert!(!plan.leaves && plan.band == Band::Auto);
     }
 
     #[test]
     fn unknown_values_from_newer_peers_decode() {
         let offer = br#"{"type":"offer","files":[],"features":["cancel","teleport"],
             "from":{"name":"x","platform":"toaster"},
-            "direct":{"v":9,"host":["wfd_group","laser"],"join":["p2p_join"],"perm":"maybe"}}"#;
+            "direct":{"v":9,"host":["wfd_group","laser"],"join":["p2p_join","teleport"],
+            "sta_band":"60ghz","perm":"maybe"}}"#;
         let Msg::Offer(o) = Msg::decode(offer).unwrap() else {
             panic!()
         };
@@ -511,7 +541,9 @@ mod tests {
         assert_eq!(o.from.unwrap().platform, Platform::Unknown);
         let caps = o.direct.unwrap();
         assert_eq!(caps.host, [HostKind::WfdGroup, HostKind::Unknown]);
-        assert_eq!(caps.join, [JoinKind::P2pJoin]);
+        assert_eq!(caps.join, [JoinKind::P2pJoin, JoinKind::Unknown]);
+        assert_eq!(caps.sta_band, Some(Band::Auto));
+        assert!(!caps.wired && !caps.can_leave);
     }
 
     #[test]

@@ -1,19 +1,22 @@
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rusp_core::code::DEFAULT_WORDS;
+use rusp_core::direct::DirectHandle;
+use rusp_core::events::DirectStage;
 use rusp_core::identity::{KeyId, KnownDevice, KnownDevices};
 use rusp_core::nearby::{Device, NearbyConfig, Requests, SimpleSlot};
 use rusp_core::relay::{Relay, RelayConfig};
 use rusp_core::transfer::Decision;
 use rusp_core::{
     Code, CodeStyle, Event, EventSink, Incoming, NearbyMode, NearbyService, Offer, Overrides,
-    PeerView, Platform, ReceiveOptions, SendRequest, Settings, Trust, format_bytes,
+    PeerView, Platform, ReceiveOptions, Reply, Route, RouteKind, SendRequest, Settings, Trust,
+    format_bytes,
 };
 
 /// Send files, folders and text between computers, end-to-end encrypted.
@@ -139,6 +142,12 @@ enum Command {
         /// Who can send to this device without a code.
         #[arg(long, value_name = "everyone|known|off", value_parser = parse_nearby)]
         nearby: Option<NearbyMode>,
+        /// Direct connection: move big transfers onto a direct Wi-Fi link
+        /// between the two devices when that is faster. A PC on 2.4 GHz
+        /// Wi-Fi asks before it briefly leaves its Wi-Fi, for transfers of
+        /// 250 MB or more. Off keeps transfers on the local network or relay.
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        direct: Option<bool>,
     },
     /// Open the interactive terminal UI.
     Tui,
@@ -253,20 +262,29 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         no_relay: cli.net.no_relay,
         no_lan: cli.net.no_lan,
     };
+    // A direct link this device left its Wi-Fi for comes down with the
+    // process; put back what one cut short last time.
+    rusp_direct::recover();
+    let net = Net {
+        settings: &settings,
+        overrides: &overrides,
+        direct: rusp_direct::provider(),
+    };
 
     match cli.command {
         None | Some(Command::Tui) => {
             if !std::io::stdout().is_terminal() {
                 bail!("the interactive UI needs a terminal; see `rusp --help`");
             }
-            rusp_tui::run(settings, settings_path, overrides).await
+            let direct = net.direct.clone();
+            rusp_tui::run(settings, settings_path, overrides, direct).await
         }
         Some(Command::Send {
             to: Some(to),
             paths,
             text,
             ..
-        }) => send_to(&settings, &to, paths, text).await,
+        }) => send_to(&net, &to, paths, text).await,
         Some(Command::Send {
             paths,
             text,
@@ -274,21 +292,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             words,
             qr,
             to: None,
-        }) => send(&settings, &overrides, paths, text, code, words, qr).await,
+        }) => send(&net, paths, text, code, words, qr).await,
         Some(Command::Receive {
             nearby: true,
             out,
             yes,
             overwrite,
             ..
-        }) => receive_nearby(&settings, out, yes, overwrite).await,
+        }) => receive_nearby(&net, out, yes, overwrite).await,
         Some(Command::Receive {
             code,
             out,
             yes,
             overwrite,
             nearby: false,
-        }) => receive(&settings, &overrides, code, out, yes, overwrite).await,
+        }) => receive(&net, code, out, yes, overwrite).await,
         Some(Command::Nearby { wait }) => list_nearby(&settings, wait).await,
         Some(Command::Devices { action }) => devices(&settings, action),
         Some(Command::Relay {
@@ -311,6 +329,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             download_dir,
             name,
             nearby,
+            direct,
         }) => config(
             settings,
             settings_path,
@@ -321,8 +340,30 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 download_dir,
                 name,
                 nearby,
+                direct,
             },
         ),
+    }
+}
+
+/// What every transfer starts from: the settings, the command line's
+/// changes to them, and this device's direct-link provider, if it has one.
+struct Net<'a> {
+    settings: &'a Settings,
+    overrides: &'a Overrides,
+    direct: Option<DirectHandle>,
+}
+
+impl Net<'_> {
+    /// The options for a transfer, with the command line's changes when
+    /// `overridden`.
+    fn options(&self, overridden: bool) -> rusp_core::Options {
+        let opts = if overridden {
+            self.settings.options_with(self.overrides)
+        } else {
+            self.settings.options()
+        };
+        self.settings.with_direct(opts, self.direct.as_ref())
     }
 }
 
@@ -333,6 +374,8 @@ struct CliEvents {
     files: std::sync::atomic::AtomicUsize,
     /// Also draw the code as a QR code.
     qr: bool,
+    /// The way the data goes, which leads the progress line.
+    route: Mutex<Route>,
 }
 
 impl CliEvents {
@@ -344,7 +387,46 @@ impl CliEvents {
             bar,
             files: Default::default(),
             qr,
+            route: Mutex::default(),
         }
+    }
+
+    /// Ask on the terminal whether this PC may leave its Wi-Fi for a faster
+    /// link, without holding the transfer up. No answer within `wait`
+    /// seconds is no, and with nobody at a terminal the answer is no.
+    fn ask_to_leave(&self, peer: String, minutes: u32, wait: u32, reply: Reply) {
+        if !std::io::stdin().is_terminal() {
+            reply.answer(false);
+            return;
+        }
+        let bar = self.bar.clone();
+        std::thread::spawn(move || {
+            // Taken down rather than suspended, as for the offer: progress
+            // keeps coming while the question waits.
+            let shown = !bar.is_hidden();
+            bar.set_draw_target(ProgressDrawTarget::hidden());
+            if shown {
+                let _ = console::Term::stderr().clear_line();
+            }
+            let about = if minutes == 1 {
+                "a minute".to_string()
+            } else {
+                format!("{minutes} minutes")
+            };
+            eprintln!(
+                "Speed up this transfer? Internet on this PC will pause for about {about} while it connects directly to {peer} over 5 GHz."
+            );
+            let yes = matches!(
+                prompt_within(&format!("Speed up? [y/N] ({wait} s) "), wait)
+                    .map(|a| a.to_lowercase())
+                    .as_deref(),
+                Some("y" | "yes")
+            );
+            reply.answer(yes);
+            if shown {
+                bar.set_draw_target(ProgressDrawTarget::stderr());
+            }
+        });
     }
 
     fn show_code(&self, code: &str, display: &str, changed: bool) {
@@ -382,6 +464,13 @@ impl EventSink for CliEvents {
     fn emit(&self, event: Event) {
         use std::sync::atomic::Ordering::Relaxed;
         let bar = &self.bar;
+        {
+            let mut route = self.route.lock().unwrap();
+            route.on_event(&event);
+            if let Some(label) = route.label() {
+                bar.set_prefix(route_text(route.kind(), &label));
+            }
+        }
         match event {
             Event::Waiting { relay, lan_port } => bar.set_message(match (relay, lan_port) {
                 (Some(r), Some(_)) => {
@@ -405,7 +494,7 @@ impl EventSink for CliEvents {
                 bar.set_position(0);
                 bar.set_style(
                     ProgressStyle::with_template(
-                        "{msg:30!} {bar:30.cyan/blue} {bytes:>10}/{total_bytes:<10} {binary_bytes_per_sec:>12} {eta:>4}",
+                        "{prefix} {msg:24!} {bar:24.cyan/blue} {bytes:>10}/{total_bytes:<10} {eta:>4}",
                     )
                     .unwrap()
                     .progress_chars("━╸─"),
@@ -444,21 +533,46 @@ impl EventSink for CliEvents {
                     say(bar, line);
                 }
             }
-            Event::Direct { .. } | Event::LinkChanged { .. } => {}
+            Event::Direct { stage, detail, .. } => {
+                if matches!(
+                    stage,
+                    DirectStage::Switched | DirectStage::SwitchedBack | DirectStage::Failed
+                ) {
+                    say(bar, detail);
+                }
+            }
+            Event::DirectConsent {
+                peer_name,
+                minutes,
+                wait_secs,
+                reply,
+            } => self.ask_to_leave(peer_name, minutes, wait_secs, reply),
+            Event::LinkChanged { .. } => {}
         }
     }
 }
 
+/// The route as the progress line starts with it, padded so the bar holds
+/// still as the rate changes; yellow on the direct link.
+fn route_text(kind: Option<RouteKind>, label: &str) -> String {
+    let padded = format!("{label:<30}");
+    match kind {
+        Some(RouteKind::Direct) => console::style(padded).yellow().bold().to_string(),
+        Some(RouteKind::SettingUp | RouteKind::Back) => console::style(padded).yellow().to_string(),
+        _ => padded,
+    }
+}
+
 async fn send(
-    settings: &Settings,
-    overrides: &Overrides,
+    net: &Net<'_>,
     paths: Vec<PathBuf>,
     text: Option<String>,
     code: Option<String>,
     words: Option<u8>,
     qr: bool,
 ) -> anyhow::Result<()> {
-    let opts = settings.options_with(overrides);
+    let settings = net.settings;
+    let opts = net.options(true);
     let mut req = SendRequest::default();
     for p in &paths {
         req.add_path(p)?;
@@ -518,14 +632,14 @@ async fn send(
 }
 
 async fn receive(
-    settings: &Settings,
-    overrides: &Overrides,
+    net: &Net<'_>,
     code: Option<String>,
     out: Option<PathBuf>,
     yes: bool,
     overwrite: bool,
 ) -> anyhow::Result<()> {
-    let opts = settings.options_with(overrides);
+    let settings = net.settings;
+    let opts = net.options(true);
     let code = match code.or_else(|| std::env::var("RUSP_CODE").ok()) {
         Some(c) => c,
         None => prompt("Enter the code: ")?,
@@ -774,11 +888,12 @@ fn confirm(question: &str) -> bool {
 }
 
 async fn send_to(
-    settings: &Settings,
+    net: &Net<'_>,
     to: &str,
     paths: Vec<PathBuf>,
     text: Option<String>,
 ) -> anyhow::Result<()> {
+    let settings = net.settings;
     let mut req = SendRequest::default();
     for p in &paths {
         req.add_path(p)?;
@@ -798,7 +913,7 @@ async fn send_to(
     if device.busy {
         eprintln!("{} looks busy; asking anyway.", device.name);
     }
-    let opts = settings.options();
+    let opts = net.options(false);
     let events = CliEvents::new(false);
     events
         .bar
@@ -830,11 +945,12 @@ async fn send_to(
 }
 
 async fn receive_nearby(
-    settings: &Settings,
+    net: &Net<'_>,
     out: Option<PathBuf>,
     yes: bool,
     overwrite: bool,
 ) -> anyhow::Result<()> {
+    let settings = net.settings;
     if settings.nearby == NearbyMode::Off {
         bail!(
             "receiving from devices nearby is off; turn it on with `rusp config --nearby everyone`"
@@ -845,7 +961,7 @@ async fn receive_nearby(
         out_dir: out_dir.clone(),
         overwrite,
     };
-    let opts = settings.options();
+    let opts = net.options(false);
     let (service, mut requests) = nearby_service(settings)?;
     service
         .set_visible(true)
@@ -1068,6 +1184,24 @@ fn prompt(question: &str) -> anyhow::Result<String> {
     Ok(line.trim().to_string())
 }
 
+/// [`prompt`], giving up after `secs` seconds. A line typed after that is
+/// still read, and dropped.
+fn prompt_within(question: &str, secs: u32) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let question = question.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(prompt(&question));
+    });
+    match rx.recv_timeout(Duration::from_secs(secs.into())) {
+        Ok(answer) => answer.ok(),
+        Err(_) => {
+            eprintln!();
+            eprintln!("No answer: not now.");
+            None
+        }
+    }
+}
+
 async fn relay(listen: Vec<String>, cfg: RelayConfig) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1102,6 +1236,7 @@ struct ConfigChanges {
     download_dir: Option<PathBuf>,
     name: Option<String>,
     nearby: Option<NearbyMode>,
+    direct: Option<bool>,
 }
 
 fn config(
@@ -1116,6 +1251,7 @@ fn config(
         download_dir,
         name,
         nearby,
+        direct,
     } = c;
     let path = path.context("no config directory on this platform")?;
     let changed = net.relay.is_some()
@@ -1124,7 +1260,8 @@ fn config(
         || code.is_some()
         || download_dir.is_some()
         || name.is_some()
-        || nearby.is_some();
+        || nearby.is_some()
+        || direct.is_some();
     if let Some(r) = net.relay {
         settings.relay = Some(r).filter(|r| !r.trim().is_empty());
     }
@@ -1146,6 +1283,9 @@ fn config(
     }
     if let Some(n) = nearby {
         settings.nearby = n;
+    }
+    if let Some(d) = direct {
+        settings.direct = d;
     }
     if changed {
         settings.save(&path)?;
@@ -1176,6 +1316,14 @@ fn config(
             NearbyMode::Everyone => "everyone (asks every time)",
             NearbyMode::Known => "known (only remembered devices)",
             NearbyMode::Off => "off",
+        }
+    );
+    println!(
+        "direct links   {}",
+        if settings.direct {
+            "on (big transfers use a direct Wi-Fi link when faster)"
+        } else {
+            "off (local network or relay only)"
         }
     );
     println!("config file    {}", path.display());
@@ -1289,6 +1437,31 @@ mod tests {
         let both = [("Bob's Phone", [9; 8]), ("Bob's Phone", bob)];
         assert_eq!(pick_device(known.list(), &both, "Bob's Phone").unwrap(), 1);
         assert_eq!(pick_device(known.list(), &both, "bob").unwrap(), 1);
+    }
+
+    #[test]
+    fn direct_connection_is_switched_from_config() {
+        let cli = Cli::try_parse_from(args("rusp config --direct off")).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Config {
+                direct: Some(false),
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(args("rusp config --direct maybe")).is_err());
+    }
+
+    #[test]
+    fn the_route_leads_the_progress_line() {
+        let text = route_text(Some(RouteKind::Lan), "Local network · 6 MB/s");
+        assert_eq!(text.trim_end(), "Local network · 6 MB/s");
+        assert_eq!(text.chars().count(), 30);
+        let direct = route_text(Some(RouteKind::Direct), "Direct link · 5 GHz · 80 MB/s");
+        assert_eq!(
+            console::strip_ansi_codes(&direct).trim_end(),
+            "Direct link · 5 GHz · 80 MB/s"
+        );
     }
 
     #[test]

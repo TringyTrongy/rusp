@@ -189,6 +189,7 @@ sender                         relay / LAN                        receiver
 crates/rusp-core   protocol, crypto, relay (client + server), LAN discovery, transfer engine
 crates/rusp-cli    the `rusp` binary: send / receive / relay / config / tui
 crates/rusp-tui    ratatui terminal UI
+crates/rusp-direct direct Wi-Fi links on Windows, for the app, the CLI and the TUI
 app/               Leptos frontend (Rust → WASM, built by Trunk)
 app/src-tauri      Tauri 2 backend for desktop and Android
 ```

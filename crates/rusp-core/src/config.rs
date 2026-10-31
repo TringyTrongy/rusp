@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::code::CodeStyle;
+use crate::direct::DirectHandle;
 use crate::nearby::NearbyMode;
 use crate::transport::Options;
 
@@ -25,6 +26,10 @@ pub struct Settings {
     pub device_name: Option<String>,
     /// Who can send to this device without a code.
     pub nearby: NearbyMode,
+    /// "Direct connection": move big transfers onto a direct Wi-Fi link
+    /// between the two devices where they can. Off keeps every transfer on
+    /// the local network or the relay.
+    pub direct: bool,
 }
 
 /// One-off overrides from flags or environment variables; never saved.
@@ -46,6 +51,7 @@ impl Default for Settings {
             code_style: CodeStyle::Digits,
             device_name: None,
             nearby: NearbyMode::Everyone,
+            direct: true,
         }
     }
 }
@@ -106,12 +112,23 @@ impl Settings {
         Ok(path)
     }
 
+    /// The options for a transfer, without a direct-link provider; see
+    /// [`with_direct`](Self::with_direct).
     pub fn options(&self) -> Options {
         Options {
             relay: self.relay.clone().filter(|r| !r.trim().is_empty()),
             relay_password: self.relay_password.clone().filter(|p| !p.is_empty()),
             lan: self.lan,
             ..Options::default()
+        }
+    }
+
+    /// `opts` with this device's direct-link `provider`, if "Direct
+    /// connection" is on.
+    pub fn with_direct(&self, opts: Options, provider: Option<&DirectHandle>) -> Options {
+        Options {
+            direct: provider.filter(|_| self.direct).cloned(),
+            ..opts
         }
     }
 
@@ -158,12 +175,14 @@ mod tests {
         assert_eq!(s.relay.as_deref(), Some("r.example:9009"));
         assert!(!s.lan);
         assert_eq!(s.nearby, NearbyMode::Everyone);
+        assert!(s.direct, "direct connection is on unless turned off");
         assert_eq!(s.device_name, None);
         assert!(!s.device_name().is_empty());
 
         let s = Settings {
             device_name: Some("  Den PC\u{202e} ".into()),
             nearby: NearbyMode::Known,
+            direct: false,
             ..s
         };
         s.save(&path).unwrap();
@@ -174,6 +193,28 @@ mod tests {
             std::fs::read_to_string(&path)
                 .unwrap()
                 .contains(r#""nearby": "known""#)
+        );
+    }
+
+    #[test]
+    fn direct_links_go_only_where_turned_on() {
+        use crate::direct::loopback::{LoopbackConfig, LoopbackProvider};
+        let provider = DirectHandle::new(LoopbackProvider::new(LoopbackConfig::default()));
+        let on = Settings::default();
+        assert!(
+            on.with_direct(on.options(), Some(&provider))
+                .direct
+                .is_some()
+        );
+        assert!(on.with_direct(on.options(), None).direct.is_none());
+        let off = Settings {
+            direct: false,
+            ..on
+        };
+        assert!(
+            off.with_direct(off.options(), Some(&provider))
+                .direct
+                .is_none()
         );
     }
 }

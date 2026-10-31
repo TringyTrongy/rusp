@@ -16,6 +16,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 rusp-core = { workspace = true }
+# Direct Wi-Fi links on Windows; empty elsewhere.
+rusp-direct = { workspace = true }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"

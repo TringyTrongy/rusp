@@ -1,5 +1,6 @@
 //! Direct Wi-Fi links between the two devices: the plan the receiver picks,
 //! the credentials the host hands the joiner, and how a failure is reported.
+//! The platform part sits behind [`LinkProvider`].
 //!
 //! Credentials only ever travel inside the encrypted channel. The passphrase
 //! is wiped from memory when dropped and never shows up in `Debug` output.
@@ -20,11 +21,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
 pub use caps::{
-    DirectCaps, FORCE_MIN_REMAINING, HostKind, JoinKind, PeerTrust, Perm, PlanContext, check_plan,
-    consents, select_plan, wanted,
+    DirectCaps, FORCE_MIN_REMAINING, HostKind, JoinKind, LEAVE_MIN_REMAINING, MAX_ATTEMPTS,
+    PeerTrust, Perm, PlanContext, check_plan, consents, joins, minutes_off_wifi, next_plan,
+    select_plan, wanted,
 };
 pub use provider::{
-    BoxFut, DirectHandle, HostedLink, JoinedLink, LinkInfo, LinkProvider, Timeouts,
+    BoxFut, DirectHandle, HostedLink, JoinedLink, LinkInfo, LinkProvider, Owner, Timeouts,
 };
 
 /// One end of the transfer.
@@ -82,6 +84,21 @@ pub struct DirectPlan {
     pub band: Band,
     #[serde(default)]
     pub freq_mhz: Option<u32>,
+    /// Joining takes the joiner off its Wi-Fi network for the rest of the
+    /// transfer, along with the link the transfer started on. The joiner
+    /// asks its user first, and the host waits for the answer before it
+    /// brings its network up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaves: bool,
+}
+
+impl DirectPlan {
+    /// Whether `other` sets the link up the same way: the same side hosts
+    /// the same kind of network, joined the same way.
+    pub fn same_way(&self, other: &DirectPlan) -> bool {
+        (self.host, self.host_kind, self.join_kind)
+            == (other.host, other.host_kind, other.join_kind)
+    }
 }
 
 /// What the joiner needs to reach the host's network and listener.
@@ -95,13 +112,22 @@ pub struct LinkCredentials {
     pub freq_mhz: Option<u32>,
     pub addrs: Vec<IpAddr>,
     pub port: u16,
+    /// The host's Wi-Fi Direct device name, which a joiner that pairs
+    /// ([`JoinKind::P2pPair`]) looks for in peer discovery: a Windows host's
+    /// computer name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    /// The host's Wi-Fi Direct device address, like `16:ac:60:57:35:87`,
+    /// when it knows it. A pairing joiner looks for this first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_addr: Option<String>,
 }
 
 impl LinkCredentials {
     /// Fresh credentials for one attempt. The SSID follows Android's
     /// `DIRECT-xy…` rule and carries no app name; the passphrase is about
-    /// 143 bits of WPA2-PSK. The host fills `addrs` and `port` in once it is
-    /// listening.
+    /// 143 bits of WPA2-PSK. The host fills in the rest once its network is
+    /// up and it is listening.
     pub(crate) fn generate(plan: &DirectPlan) -> LinkCredentials {
         const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
         let mut rng = rand::thread_rng();
@@ -117,6 +143,8 @@ impl LinkCredentials {
             freq_mhz: plan.freq_mhz,
             addrs: Vec::new(),
             port: 0,
+            owner_name: None,
+            owner_addr: None,
         }
     }
 }
@@ -130,6 +158,8 @@ impl fmt::Debug for LinkCredentials {
             .field("freq_mhz", &self.freq_mhz)
             .field("addrs", &self.addrs)
             .field("port", &self.port)
+            .field("owner_name", &self.owner_name)
+            .field("owner_addr", &self.owner_addr)
             .finish()
     }
 }
@@ -181,6 +211,8 @@ mod tests {
             freq_mhz: Some(5745),
             addrs: vec!["192.168.137.1".parse().unwrap()],
             port: 41_000,
+            owner_name: Some("ZEPHDOWS".into()),
+            owner_addr: None,
         };
         let msg = Msg::DirectHostUp {
             generation: 1,

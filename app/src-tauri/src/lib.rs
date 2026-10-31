@@ -3,18 +3,23 @@
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(target_os = "android")]
+mod direct_android;
 mod nearby;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rusp_core::direct::DirectHandle;
+use rusp_core::events::DirectStage;
 use rusp_core::nearby::{Device, NearbyMode, NearbyService, Prober};
+use rusp_core::route::Attempt;
 use rusp_core::transfer::Decision;
 use rusp_core::{
-    Code, CodeStyle, Event, Incoming, Offer, Platform, ReceiveOptions, ReceiveSummary, SendRequest,
-    Settings, Source, Trust, Via,
+    Code, CodeStyle, Event, Incoming, Offer, Options, Platform, ReceiveOptions, ReceiveSummary,
+    Reply, Route, RouteKind, SendRequest, Settings, Source, Trust, Via,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -105,6 +110,42 @@ impl From<&rusp_core::PeerView> for PeerView {
     }
 }
 
+/// Which way the data goes right now, for the chip on the transfer screen.
+#[derive(Serialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct RouteView {
+    kind: RouteKind,
+    /// "Direct link · 5 GHz · 80 MB/s".
+    text: String,
+    /// Why the data is back on the original route, when it is.
+    reason: Option<String>,
+    /// Every attempt at a direct link, for the details sheet.
+    attempts: Vec<Attempt>,
+}
+
+impl RouteView {
+    fn of(route: &Route) -> Option<RouteView> {
+        Some(RouteView {
+            kind: route.kind()?,
+            text: route.label()?,
+            reason: route.reason().map(Into::into),
+            attempts: route.attempts().to_vec(),
+        })
+    }
+}
+
+/// The question whether this device may leave its Wi-Fi for a faster link.
+#[derive(Serialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct ConsentView {
+    /// The other device.
+    peer: String,
+    /// About how long this device would be off its Wi-Fi.
+    minutes: u32,
+    /// When no answer counts as no, in milliseconds since the Unix epoch.
+    ends_at: f64,
+}
+
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 struct Status {
@@ -120,6 +161,10 @@ struct Status {
     message: String,
     /// How the two sides are connected, once they are.
     via: Option<String>,
+    /// The route the data takes, live, once the two sides are connected.
+    route: Option<RouteView>,
+    /// Asking whether this device may leave its Wi-Fi network.
+    consent: Option<ConsentView>,
     offer: Option<OfferView>,
     files: usize,
     total: u64,
@@ -156,6 +201,13 @@ struct SettingsView {
     device_name: String,
     #[serde(default)]
     nearby: NearbyMode,
+    /// "Direct connection".
+    #[serde(default = "on")]
+    direct: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 /// A device in the Nearby list.
@@ -245,9 +297,14 @@ struct Inner {
     status: Status,
     task: Option<tauri::async_runtime::JoinHandle<()>>,
     decision: Option<oneshot::Sender<Decision>>,
+    /// The answer to a question about leaving the Wi-Fi network.
+    consent: Option<Reply>,
     /// Bumped on every new transfer and on cancel, so stale events are ignored.
     generation: u64,
     samples: VecDeque<(Instant, u64)>,
+    route: Route,
+    /// This device's direct-link provider, if the platform has one.
+    direct: Option<DirectHandle>,
     settings: Settings,
     settings_path: Option<PathBuf>,
     download_dir: PathBuf,
@@ -271,6 +328,48 @@ struct Inner {
 }
 
 struct AppState(Mutex<Inner>);
+
+impl Inner {
+    /// The options for a transfer starting now, with the direct-link
+    /// provider while "Direct connection" is on.
+    fn options(&self) -> Options {
+        self.settings
+            .with_direct(self.settings.options(), self.direct.as_ref())
+    }
+
+    /// Start tracking a new transfer: what happens to the old one no longer
+    /// shows. Returns its generation.
+    fn begin(&mut self) -> u64 {
+        self.generation += 1;
+        self.samples.clear();
+        self.route = Route::default();
+        self.consent = None;
+        self.generation
+    }
+}
+
+/// This device's direct-link provider: Android's own, or the desktop one
+/// from `rusp-direct`. `None` where the platform has none.
+fn direct_provider() -> Option<DirectHandle> {
+    #[cfg(target_os = "android")]
+    return direct_android::provider();
+    #[cfg(not(target_os = "android"))]
+    rusp_direct::provider()
+}
+
+/// Put back what a direct link left behind when the app last ended.
+fn direct_recover() {
+    #[cfg(target_os = "android")]
+    direct_android::recover();
+    #[cfg(not(target_os = "android"))]
+    rusp_direct::recover();
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_millis() as f64)
+}
 
 fn snapshot(inner: &Inner) -> Snapshot {
     let s = &inner.settings;
@@ -315,6 +414,7 @@ fn snapshot(inner: &Inner) -> Snapshot {
             code_style: s.code_style,
             device_name: s.device_name.clone().unwrap_or_default(),
             nearby: s.nearby,
+            direct: s.direct,
         },
         mobile: MOBILE,
         devices: inner.devices.iter().map(DeviceView::from).collect(),
@@ -414,6 +514,8 @@ fn update(app: &AppHandle, generation: u64, f: impl FnOnce(&mut Inner)) {
 }
 
 fn apply_event(inner: &mut Inner, ev: Event) {
+    inner.route.on_event(&ev);
+    inner.status.route = RouteView::of(&inner.route);
     let st = &mut inner.status;
     match ev {
         Event::Code { code, changed, .. } => {
@@ -482,6 +584,24 @@ fn apply_event(inner: &mut Inner, ev: Event) {
         }
         Event::FileDone { .. } => st.files_done += 1,
         Event::Finished => {}
+        Event::DirectConsent {
+            peer_name,
+            minutes,
+            wait_secs,
+            reply,
+        } => {
+            inner.consent = Some(reply);
+            st.consent = Some(ConsentView {
+                peer: peer_name,
+                minutes,
+                ends_at: now_ms() + f64::from(wait_secs) * 1000.0,
+            });
+        }
+        // Whatever comes after the question ends it.
+        Event::Direct { stage, .. } if stage != DirectStage::Asking => {
+            inner.consent = None;
+            st.consent = None;
+        }
         Event::Direct { .. } | Event::LinkChanged { .. } => {}
     }
 }
@@ -501,8 +621,12 @@ fn finish(app: &AppHandle, generation: u64, result: rusp_core::Result<Option<Rec
     update(app, generation, |inner| {
         inner.task = None;
         inner.decision = None;
+        inner.consent = None;
+        inner.route.on_event(&Event::Finished);
+        inner.status.route = RouteView::of(&inner.route);
         let st = &mut inner.status;
         st.current = None;
+        st.consent = None;
         match result {
             Ok(None) => {
                 st.phase = Phase::Done;
@@ -924,11 +1048,9 @@ async fn start_send(app: AppHandle, text: Option<String>) -> Result<(), String> 
     }
     #[cfg(target_os = "android")]
     let lock = android::MulticastLock::acquire();
-    let opts = inner.settings.options();
+    let opts = inner.options();
     let style = inner.settings.code_style;
-    inner.generation += 1;
-    let generation = inner.generation;
-    inner.samples.clear();
+    let generation = inner.begin();
     // The code comes with Event::Code, once its room is reserved.
     inner.status = Status {
         phase: Phase::Waiting,
@@ -980,10 +1102,8 @@ async fn start_send_to(
     if nearby::busy(&inner) {
         return Err(RUNNING.into());
     }
-    inner.generation += 1;
-    let generation = inner.generation;
-    let opts = inner.settings.options();
-    inner.samples.clear();
+    let generation = inner.begin();
+    let opts = inner.options();
     inner.target = Some(device.clone());
     inner.status = Status {
         phase: Phase::Waiting,
@@ -1032,10 +1152,8 @@ fn start_receive(app: AppHandle, state: State<AppState>, code: String) -> Result
     let out_dir = inner.download_dir.clone();
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
-    let opts = inner.settings.options();
-    inner.generation += 1;
-    let generation = inner.generation;
-    inner.samples.clear();
+    let opts = inner.options();
+    let generation = inner.begin();
     inner.status = Status {
         phase: Phase::Waiting,
         sending: false,
@@ -1083,11 +1201,25 @@ fn respond(app: AppHandle, state: State<AppState>, accept: bool, remember: bool,
     publish(&app);
 }
 
+/// Answer the question whether this device may leave its Wi-Fi network for
+/// a faster link: "Speed up" or "Not now".
+#[tauri::command]
+fn answer_direct(app: AppHandle, state: State<AppState>, yes: bool) {
+    {
+        let mut inner = state.0.lock().unwrap();
+        if let Some(reply) = inner.consent.take() {
+            reply.answer(yes);
+        }
+        inner.status.consent = None;
+    }
+    publish(&app);
+}
+
 #[tauri::command]
 fn cancel(app: AppHandle, state: State<AppState>) {
     {
         let mut inner = state.0.lock().unwrap();
-        inner.generation += 1;
+        inner.begin();
         if let Some(task) = inner.task.take() {
             task.abort();
         }
@@ -1133,6 +1265,7 @@ fn save_settings(
             device_name: Some(rusp_core::identity::sanitize_name(&settings.device_name))
                 .filter(|n| !n.is_empty()),
             nearby: settings.nearby,
+            direct: settings.direct,
         };
         if !MOBILE {
             new.download_dir = opt(&settings.download_dir).map(PathBuf::from);
@@ -1299,10 +1432,12 @@ pub fn run() {
                 .as_deref()
                 .and_then(|p| p.parent())
                 .map(PathBuf::from);
+            direct_recover();
             app.manage(AppState(Mutex::new(Inner {
                 settings,
                 settings_path,
                 download_dir,
+                direct: direct_provider(),
                 ..Default::default()
             })));
             match dir {
@@ -1325,6 +1460,7 @@ pub fn run() {
             start_send_to,
             start_receive,
             respond,
+            answer_direct,
             cancel,
             dismiss,
             save_settings,
@@ -1484,6 +1620,62 @@ mod tests {
             apply_event(&mut inner, Event::Connected { via });
             assert_eq!(inner.status.via.as_deref(), Some(label));
         }
+    }
+
+    #[test]
+    fn the_route_and_the_question_about_leaving_the_wifi_reach_the_ui() {
+        let mut inner = Inner::default();
+        apply_event(
+            &mut inner,
+            Event::Connected {
+                via: Via::Lan("10.0.0.2:9009".into()),
+            },
+        );
+        let route = inner.status.route.clone().unwrap();
+        assert_eq!(route.kind, RouteKind::Lan);
+        assert_eq!(route.text, "Local network");
+
+        let (reply, mut answer) = Reply::pair();
+        apply_event(
+            &mut inner,
+            Event::DirectConsent {
+                peer_name: "Bob's Phone".into(),
+                minutes: 2,
+                wait_secs: 30,
+                reply,
+            },
+        );
+        let json = serde_json::to_value(snapshot(&inner)).unwrap();
+        assert_eq!(json["status"]["consent"]["peer"], "Bob's Phone");
+        assert_eq!(json["status"]["consent"]["minutes"], 2);
+        assert_eq!(json["status"]["route"]["kind"], "setting_up");
+        assert_eq!(json["status"]["route"]["text"], "Setting up direct link…");
+        assert!(json["status"]["consent"]["endsAt"].as_f64().unwrap() > now_ms());
+
+        inner.consent.take().unwrap().answer(true);
+        assert_eq!(answer.try_recv(), Ok(true));
+
+        // A later step of the attempt takes the question off the screen.
+        inner.status.consent = Some(ConsentView {
+            peer: "x".into(),
+            minutes: 1,
+            ends_at: 0.0,
+        });
+        apply_event(
+            &mut inner,
+            Event::Direct {
+                stage: DirectStage::Failed,
+                detail: String::new(),
+                reason: Some("you chose Not now".into()),
+            },
+        );
+        assert!(inner.status.consent.is_none());
+        let route = inner.status.route.clone().unwrap();
+        assert_eq!(route.kind, RouteKind::Back);
+        assert_eq!(route.reason.as_deref(), Some("you chose Not now"));
+        assert_eq!(route.attempts.len(), 1);
+        let json = serde_json::to_value(&route).unwrap();
+        assert_eq!(json["attempts"][0]["step"], "Waiting for an answer");
     }
 
     #[test]

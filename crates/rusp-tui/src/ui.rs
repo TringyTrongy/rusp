@@ -2,10 +2,10 @@ use std::time::Duration;
 
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Clear, LineGauge, List, ListItem, Paragraph, Wrap};
-use rusp_core::{Code, NearbyMode, PeerView, Trust, format_bytes};
+use rusp_core::{Code, NearbyMode, PeerView, RouteKind, Trust, format_bytes};
 
 use crate::input::TextField;
-use crate::{App, HOME_ITEMS, Screen, SettingsForm, Transfer, plural};
+use crate::{App, Consent, HOME_ITEMS, Screen, SettingsForm, Transfer, plural};
 
 // The departure-board palette shared with the app: board blue, flap charcoal,
 // platform yellow for whatever is live.
@@ -78,7 +78,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         Screen::Transfer(t) => {
             draw_transfer(f, body, t, app.tick);
-            if t.decision.is_some() && t.peer.is_some() {
+            if t.asking().is_some() {
+                "y speed up · n not now"
+            } else if t.decision.is_some() && t.peer.is_some() {
                 "y accept · n decline · r remember · b block"
             } else if t.decision.is_some() {
                 "y accept · n decline"
@@ -104,6 +106,9 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     }
     if let Some(r) = &opts.relay {
         route.push(format!("relay {r}"));
+    }
+    if opts.direct.is_some() {
+        route.push("direct links".into());
     }
     let route = if route.is_empty() {
         "no route configured".into()
@@ -392,6 +397,11 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
             "what devices nearby see; empty = the host name",
         ),
         ("Nearby", None, "who can send to this device without a code"),
+        (
+            "Direct connection",
+            None,
+            "a PC on 2.4 GHz Wi-Fi asks before leaving it, for 250 MB+",
+        ),
     ];
     for (i, (label, field, help)) in entries.iter().enumerate() {
         let selected = form.sel == i;
@@ -417,6 +427,15 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
             None if i == SettingsForm::LAN_ROW => {
                 ((if form.lan { "on" } else { "off" }).to_string(), None)
             }
+            None if i == SettingsForm::DIRECT_ROW => (
+                (if form.direct {
+                    "on (big transfers use a direct Wi-Fi link when faster)"
+                } else {
+                    "off (local network or relay only)"
+                })
+                .to_string(),
+                None,
+            ),
             None if i == SettingsForm::NEARBY_ROW => (
                 match form.nearby {
                     NearbyMode::Everyone => "everyone (asks every time)",
@@ -587,27 +606,42 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
             let _ = name;
         }
         let mut stats = format!(
-            "{} / {} · {} of {}",
+            " · {} / {} · {} of {}",
             format_bytes(t.done),
             format_bytes(t.total),
             t.files_done,
             plural(t.files, "file")
         );
         if t.running() {
-            if let Some(speed) = t.speed() {
-                stats.push_str(&format!(" · {}/s", format_bytes(speed as u64)));
-                if speed > 0.0 {
-                    let eta =
-                        Duration::from_secs_f64(t.total.saturating_sub(t.done) as f64 / speed);
-                    stats.push_str(&format!(" · {} left", fmt_duration(eta)));
-                }
+            if let Some(speed) = t.speed().filter(|s| *s > 0.0) {
+                let eta = Duration::from_secs_f64(t.total.saturating_sub(t.done) as f64 / speed);
+                stats.push_str(&format!(" · {} left", fmt_duration(eta)));
             }
             if let Some((name, _, _)) = &t.current {
                 stats.push_str(&format!(" · {name}"));
             }
         }
+        // The route leads, with its live rate: platform yellow on the direct link.
+        let route = match t.route.label() {
+            Some(route) => route,
+            None => {
+                stats.drain(.." · ".len());
+                String::new()
+            }
+        };
+        let route_style = match t.route.kind() {
+            Some(RouteKind::Direct) => Style::new().bold().fg(ACCENT),
+            Some(RouteKind::SettingUp) => Style::new().fg(ACCENT),
+            Some(RouteKind::Back) => Style::new().fg(WARN),
+            _ => Style::new(),
+        };
+        let width = stats_row.width as usize;
+        let route_w = route.chars().count().min(width);
         f.render_widget(
-            Line::from(fit(&stats, stats_row.width as usize)).fg(MUTED),
+            Line::from(vec![
+                Span::styled(fit(&route, route_w), route_style),
+                Span::styled(fit(&stats, width - route_w), Style::new().fg(MUTED)),
+            ]),
             stats_row,
         );
     }
@@ -655,6 +689,47 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
     if let (Some(offer), true) = (&t.offer, t.decision.is_some()) {
         draw_offer(f, area, offer, t.peer.as_ref(), t.remember);
     }
+    if let Some(c) = t.asking() {
+        draw_consent(f, area, c);
+    }
+}
+
+/// "Speed up this transfer?": this device would leave its Wi-Fi network for
+/// the other device's.
+fn draw_consent(f: &mut Frame, area: Rect, c: &Consent) {
+    let width = 64.min(area.width);
+    let minutes = if c.minutes == 1 {
+        "a minute".to_string()
+    } else {
+        format!("{} minutes", c.minutes)
+    };
+    let left = c
+        .until
+        .saturating_duration_since(std::time::Instant::now())
+        .as_secs()
+        + 1;
+    let text = format!(
+        "Internet on this PC will pause for about {minutes} while it connects directly to {} over 5 GHz.",
+        c.peer
+    );
+    let lines = vec![
+        Line::from("Speed up this transfer?").bold(),
+        Line::from(""),
+        Line::from(text),
+        Line::from(""),
+        Line::from(vec![
+            " y ".bold().fg(Color::Black).bg(ACCENT),
+            " speed up   ".into(),
+            " n ".bold().fg(Color::Black).bg(MUTED),
+            format!(" not now ({left} s)").into(),
+        ]),
+    ];
+    let popup = centered(area, width, 10);
+    f.render_widget(Clear, popup);
+    let block = panel(" Direct link ");
+    let inner = block.inner(popup).inner(Margin::new(1, 1));
+    f.render_widget(block, popup);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }
 
 /// Who a Nearby offer is from, how far to trust it, and the check number.

@@ -15,6 +15,12 @@
 //! - The old link stays open as a standby, pinged both ways. When the direct
 //!   link stalls or breaks, the receiver sends `ResumeAt` on the standby and
 //!   the sender goes back to that point there.
+//! - When the original link breaks first, as it does when a device leaves
+//!   its Wi-Fi network for the direct one, the transfer carries on over the
+//!   direct link once that is ready: the sender says `LinkLost{0}` there if
+//!   it noticed first, and the receiver answers `ResumeAt{0}` with where to
+//!   carry on. The device that left doesn't wait to notice: the control
+//!   side tells its file loop the original is gone as the link is ready.
 //!
 //! Setting links up and watching the standby is the job of a control side
 //! that runs next to the file loops (see `direct::upgrade`); the two talk
@@ -157,6 +163,8 @@ impl Link {
             watch: None,
             expect: None,
             pending: None,
+            upcoming: None,
+            upcoming_broken: false,
         };
         let sink = FrameSink {
             active: Active {
@@ -374,7 +382,7 @@ impl Place {
 /// What the file loops tell the control side.
 pub(crate) enum Report {
     /// A direct-link message that came in with the data.
-    Msg(Msg),
+    Msg(Box<Msg>),
     /// The transfer moved onto a direct link.
     Switched,
     /// The sender moved the transfer back off direct link `generation`, which was
@@ -389,6 +397,11 @@ pub(crate) enum Report {
     FellBack(u32),
     /// The original link stopped answering and was closed.
     StandbyLost,
+    /// The original link broke while the transfer was still on it.
+    OriginalLost,
+    /// The original link broke and the transfer carried on over the direct
+    /// link, with no standby behind it.
+    MovedOn,
 }
 
 /// What the sender's control side tells its file loop.
@@ -447,10 +460,23 @@ struct Live {
     out: Outgoing,
 }
 
+/// Why the original link counts as gone once a device left its network.
+pub(crate) const LEFT: &str = "this device left the network the transfer started on";
+
+/// A direct link the receiver's control side set up, for its file loop.
+pub(crate) struct Handover {
+    pub generation: u32,
+    pub link: Link,
+    /// This device left the network the original link ran on to join this
+    /// one, so the transfer carries on over it at once.
+    pub moved: bool,
+}
+
 /// What the receiver needs once direct links can come along.
 struct Watch {
     /// Links the control side set up, not used until `Migrate` names them.
-    ready: mpsc::UnboundedReceiver<(u32, Link)>,
+    /// `None` once the control side said no more will come.
+    ready: Option<mpsc::UnboundedReceiver<Handover>>,
     report: mpsc::UnboundedSender<Report>,
     timeouts: Timeouts,
 }
@@ -477,22 +503,29 @@ pub(crate) struct FrameSource {
     stall_by: Option<Instant>,
     watch: Option<Watch>,
     expect: Option<Expect>,
-    /// A pickup (`Continue`/`FileStart`/`Done`) that reached the standby before
-    /// the `Migrate` that moves the transfer onto it. Held until the switch,
-    /// with the standby left unread so its following data stays buffered.
-    pending: Option<Msg>,
+    /// A pickup (`Continue`/`FileStart`/`Done`) that reached another link
+    /// before the `Migrate` that moves the transfer onto it, and that link's
+    /// generation. Held until the switch, with that link left unread so its
+    /// following data stays buffered.
+    pending: Option<(u32, Msg)>,
+    /// A direct link the control side handed over while the transfer is on
+    /// the original one. Its first frame is read early, so a sender whose
+    /// original link broke can say so there.
+    upcoming: Option<Live>,
+    /// The upcoming link broke before the transfer moved to it.
+    upcoming_broken: bool,
 }
 
 impl FrameSource {
     /// Let the transfer move to the links the control side sends on `ready`.
     pub(crate) fn watch(
         &mut self,
-        ready: mpsc::UnboundedReceiver<(u32, Link)>,
+        ready: mpsc::UnboundedReceiver<Handover>,
         report: mpsc::UnboundedSender<Report>,
         timeouts: Timeouts,
     ) {
         self.watch = Some(Watch {
-            ready,
+            ready: Some(ready),
             report,
             timeouts,
         });
@@ -526,9 +559,12 @@ impl FrameSource {
     /// use.
     pub(crate) async fn next(&mut self, place: Place) -> Result<Inbound> {
         loop {
-            // A pickup stashed off the standby, now that it has become active.
-            if self.active.generation == 0
-                && let Some(msg) = self.pending.take()
+            // A pickup stashed off another link, now that it has become active.
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|(g, _)| *g == self.active.generation)
+                && let Some((_, msg)) = self.pending.take()
                 && let Some(got) = self.dispatch(place, msg)?
             {
                 return Ok(got);
@@ -558,7 +594,8 @@ impl FrameSource {
                 | Msg::DirectPlan(_)
                 | Msg::DirectHostUp { .. }
                 | Msg::DirectJoined { .. }
-                | Msg::DirectFailed { .. } => self.report(Report::Msg(msg)),
+                | Msg::DirectFailed { .. }
+                | Msg::DirectAgreed { .. } => self.report(Report::Msg(Box::new(msg))),
                 msg => {
                     if let Some(got) = self.dispatch(place, msg)? {
                         return Ok(got);
@@ -598,14 +635,15 @@ impl FrameSource {
     }
 
     /// Wait for the active link's next frame, also looking after the
-    /// standby. `None` when something else happened first.
+    /// standby and any direct link handed over. `None` when something else
+    /// happened first.
     async fn recv(&mut self, place: Place) -> Result<Option<Frame>> {
         // While a pickup waits for its `Migrate` to arrive on the active link,
-        // the standby is left unread so the data behind the pickup stays
-        // buffered until the switch. The active link still carries the stall
-        // deadline, so a `Migrate` that never comes falls back and the pickup
-        // then satisfies the resume.
-        let switching = self.pending.is_some();
+        // the link it came on is left unread so the data behind the pickup
+        // stays buffered until the switch. The active link still carries the
+        // stall deadline, so a `Migrate` that never comes falls back and the
+        // pickup then satisfies the resume.
+        let held = |l: &Option<Live>| matches!((l, &self.pending), (Some(l), Some((g, _))) if l.generation == *g);
         let stall = self.watch.as_ref().map(|w| w.timeouts.stall);
         let deadline = match (self.expect, stall) {
             (Some(Expect::Resume { by }), _) => Some(by),
@@ -614,10 +652,23 @@ impl FrameSource {
             }
             _ => None,
         };
-        if self.standby.is_none() && deadline.is_none() {
-            return self.active.frames.recv().await.map(Some);
+        let on_original = self.active.generation == 0;
+        let take_ready = on_original
+            && self.upcoming.is_none()
+            && self.watch.as_ref().is_some_and(|w| w.ready.is_some());
+        let read_upcoming = on_original
+            && self.upcoming.is_some()
+            && !self.upcoming_broken
+            && !held(&self.upcoming);
+        let read_standby = self.standby.is_some() && !held(&self.standby);
+        if !read_standby && !read_upcoming && !take_ready && deadline.is_none() {
+            return match self.active.frames.recv().await {
+                Err(e) if on_original && self.watch.is_some() => {
+                    self.fall_forward(place, e).await.map(|()| None)
+                }
+                f => f.map(Some),
+            };
         }
-        let read_standby = self.standby.is_some() && !switching;
         let watch_quiet = read_standby;
         let quiet = match &self.watch {
             Some(w) if read_standby => self.standby_seen + w.timeouts.standby,
@@ -633,18 +684,47 @@ impl FrameSource {
                 self.lose_standby();
                 Ok(None)
             }
+            l = recv_ready(&mut self.watch), if take_ready => {
+                match l {
+                    Some(Handover { generation, link, moved }) => {
+                        let (frames, out) = link.into_parts();
+                        self.upcoming = Some(Live { generation, frames, out });
+                        self.upcoming_broken = false;
+                        // The original went with the network this device left,
+                        // even if its reader hasn't noticed.
+                        if moved {
+                            self.fall_forward(place, Error::protocol(LEFT)).await?;
+                        }
+                    }
+                    None => {
+                        if let Some(w) = &mut self.watch {
+                            w.ready = None;
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            f = recv_from(&mut self.upcoming), if read_upcoming => {
+                self.on_upcoming(f, place).await?;
+                Ok(None)
+            }
             f = recv_by(&mut self.active.frames, deadline) => match f {
                 Some(Ok(frame)) => {
                     self.stall_by = None;
                     Ok(Some(frame))
                 }
                 // The direct link stalled or broke: back to the standby.
-                Some(Err(e)) if self.active.generation != 0 => {
+                Some(Err(e)) if !on_original => {
                     self.fall_back(place, e).await?;
                     Ok(None)
                 }
-                None if self.active.generation != 0 => {
+                None if !on_original => {
                     self.fall_back(place, Error::protocol("the direct link stalled")).await?;
+                    Ok(None)
+                }
+                // The original broke: on to a direct link, if one comes.
+                Some(Err(e)) if self.watch.is_some() => {
+                    self.fall_forward(place, e).await?;
                     Ok(None)
                 }
                 Some(Err(e)) => Err(e),
@@ -652,6 +732,41 @@ impl FrameSource {
                     "the other side didn't carry on after the direct link failed",
                 )),
             },
+        }
+    }
+
+    /// The first frame of the direct link handed over: the pickup that
+    /// follows a `Migrate` still on its way, or the sender saying the
+    /// original link broke under it.
+    async fn on_upcoming(&mut self, frame: Result<Frame>, place: Place) -> Result<()> {
+        let Some(generation) = self.upcoming.as_ref().map(|l| l.generation) else {
+            return Ok(());
+        };
+        let frame = match frame {
+            Ok(frame) => frame,
+            // Left as it is: moving to it later fails over at once.
+            Err(_) => {
+                self.upcoming_broken = true;
+                return Ok(());
+            }
+        };
+        if frame.kind() != KIND_MSG {
+            return Err(Error::protocol(
+                "data arrived on a new link before the transfer moved there",
+            ));
+        }
+        let msg = Msg::decode(frame.payload())?;
+        drop(frame);
+        match msg {
+            Msg::Ping => Ok(()),
+            Msg::LinkLost { generation: 0 } => {
+                self.fall_forward(place, Error::protocol("the original link broke"))
+                    .await
+            }
+            msg => {
+                self.pending = Some((generation, msg));
+                Ok(())
+            }
         }
     }
 
@@ -680,8 +795,9 @@ impl FrameSource {
             | Msg::DirectPlan(_)
             | Msg::DirectHostUp { .. }
             | Msg::DirectJoined { .. }
-            | Msg::DirectFailed { .. } => {
-                self.report(Report::Msg(msg));
+            | Msg::DirectFailed { .. }
+            | Msg::DirectAgreed { .. } => {
+                self.report(Report::Msg(Box::new(msg)));
                 Ok(())
             }
             // The sender migrating back sends the pickup on this link before its
@@ -689,7 +805,8 @@ impl FrameSource {
             // switch; [`recv`] then stops reading here so the data behind it
             // stays buffered.
             msg => {
-                self.pending = Some(msg);
+                let generation = self.standby.as_ref().map_or(0, |l| l.generation);
+                self.pending = Some((generation, msg));
                 Ok(())
             }
         }
@@ -730,11 +847,60 @@ impl FrameSource {
         Ok(())
     }
 
+    /// The original link broke while the transfer was on it. Carry on over
+    /// the direct link that is ready, or that the attempt under way brings
+    /// up, and tell the sender where; without one, fail as before.
+    async fn fall_forward(&mut self, place: Place, cause: Error) -> Result<()> {
+        self.report(Report::OriginalLost);
+        let next = match self.upcoming.take() {
+            Some(next) => next,
+            None => match recv_ready(&mut self.watch).await {
+                Some(Handover {
+                    generation, link, ..
+                }) => {
+                    let (frames, out) = link.into_parts();
+                    Live {
+                        generation,
+                        frames,
+                        out,
+                    }
+                }
+                None => return Err(cause),
+            },
+        };
+        let generation = next.generation;
+        // A pickup for a `Migrate` lost with the original is no use now.
+        if self.pending.as_ref().is_some_and(|(g, _)| *g == generation) {
+            self.pending = None;
+        }
+        self.upcoming_broken = false;
+        self.active = next;
+        self.standby = None;
+        self.stall_by = None;
+        let at = place.position();
+        self.active
+            .out
+            .send_msg(&Msg::ResumeAt {
+                generation: 0,
+                index: at.index,
+                offset: at.offset,
+            })
+            .await?;
+        let by = Instant::now()
+            + self
+                .watch
+                .as_ref()
+                .map_or(Duration::ZERO, |w| w.timeouts.resume);
+        self.expect = Some(Expect::Resume { by });
+        self.report(Report::MovedOn);
+        Ok(())
+    }
+
     /// Act on `Migrate{to}` read from the active link.
     fn switch(&mut self, to: u32) -> Result<()> {
-        let Some(watch) = &mut self.watch else {
+        if self.watch.is_none() {
             return Err(Msg::Migrate { to }.unexpected());
-        };
+        }
         if to == 0 {
             if self.active.generation == 0 {
                 return Err(Error::protocol(
@@ -753,22 +919,30 @@ impl FrameSource {
             if self.active.generation != 0 {
                 return Err(Error::protocol("the transfer is already on a direct link"));
             }
-            let link = loop {
-                match watch.ready.try_recv() {
-                    Ok((generation, link)) if generation == to => break link,
-                    Ok(_) => {}
-                    Err(_) => return Err(Error::protocol("moved to a link that isn't ready")),
+            let next = match self.upcoming.take() {
+                Some(l) if l.generation == to => l,
+                other => {
+                    self.upcoming = other;
+                    let ready = self.watch.as_mut().and_then(|w| w.ready.as_mut());
+                    let not_ready = || Error::protocol("moved to a link that isn't ready");
+                    let ready = ready.ok_or_else(not_ready)?;
+                    let link = loop {
+                        match ready.try_recv() {
+                            Ok(h) if h.generation == to => break h.link,
+                            Ok(_) => {}
+                            Err(_) => return Err(not_ready()),
+                        }
+                    };
+                    let (frames, out) = link.into_parts();
+                    Live {
+                        generation: to,
+                        frames,
+                        out,
+                    }
                 }
             };
-            let (frames, out) = link.into_parts();
-            let original = std::mem::replace(
-                &mut self.active,
-                Live {
-                    generation: to,
-                    frames,
-                    out,
-                },
-            );
+            self.upcoming_broken = false;
+            let original = std::mem::replace(&mut self.active, next);
             self.standby = Some(original);
             self.standby_seen = Instant::now();
             self.report(Report::Switched);
@@ -827,6 +1001,15 @@ async fn recv_from(link: &mut Option<Live>) -> Result<Frame> {
     }
 }
 
+/// The next link the control side hands over; `None` once it hands over
+/// no more.
+async fn recv_ready(watch: &mut Option<Watch>) -> Option<Handover> {
+    match watch.as_mut().and_then(|w| w.ready.as_mut()) {
+        Some(ready) => ready.recv().await,
+        None => None,
+    }
+}
+
 /// The next frame, or `None` if `deadline` passes first.
 async fn recv_by(frames: &mut Frames, deadline: Option<Instant>) -> Option<Result<Frame>> {
     match deadline {
@@ -850,6 +1033,9 @@ struct Steer {
     stash: VecDeque<Ctl>,
     /// A direct link to move to at the next chunk.
     ready: Option<(u32, Outgoing)>,
+    /// The link a `Migrate` still waiting to go out moves to. Should the
+    /// original turn out to be gone meanwhile, the transfer carries on there.
+    moving: Option<(u32, Outgoing)>,
     /// Links the transfer already went back from on the receiver's word.
     resumed: Vec<u32>,
     /// A link that broke under the sender, waiting for the receiver's word.
@@ -897,6 +1083,7 @@ impl FrameSink {
             timeouts,
             stash: VecDeque::new(),
             ready: None,
+            moving: None,
             resumed: Vec::new(),
             lost: None,
             back: None,
@@ -998,7 +1185,7 @@ impl FrameSink {
                 error,
             } => {
                 if self.active.generation == 0 {
-                    return Err(error.into());
+                    return self.lose_original(error).await;
                 }
                 self.original = None;
             }
@@ -1022,14 +1209,28 @@ impl FrameSink {
         Ok(())
     }
 
-    /// The receiver gave up on link `generation` and carries on from `at` on the
-    /// original link.
+    /// The receiver gave up on link `generation` and carries on from `at`: on
+    /// the original link, or on the direct one when the original is the link
+    /// it gave up on.
     fn resume_at(&mut self, generation: u32, at: Position) -> std::result::Result<(), Stop> {
+        let agreed = self.agreed;
         let s = self.steer.as_mut().expect("only steered sinks resume");
         if s.resumed.contains(&generation) {
             return Ok(());
         }
-        if self.active.generation == generation {
+        if generation == 0 {
+            if self.active.generation == 0 {
+                let Some((generation, out)) = take_ready(s, agreed) else {
+                    return Err(Error::protocol(
+                        "the original link broke with no other to carry on",
+                    )
+                    .into());
+                };
+                self.active = Active { generation, out };
+                let _ = s.report.send(Report::MovedOn);
+            }
+            self.original = None;
+        } else if self.active.generation == generation {
             let Some(original) = self.original.take() else {
                 return Err(Error::protocol("the original link is gone").into());
             };
@@ -1098,6 +1299,76 @@ impl FrameSink {
         }
     }
 
+    /// The original link broke while the transfer was still on it. A direct
+    /// link that is ready, or that the attempt under way brings up, takes the
+    /// transfer over, and the receiver says where to carry on there. Without
+    /// one the transfer fails as it would have.
+    async fn lose_original(&mut self, error: Error) -> std::result::Result<(), Stop> {
+        let agreed = self.agreed;
+        let s = self.steer.as_mut().expect("only steered sinks lose links");
+        let by = Instant::now() + s.timeouts.upgrade + s.timeouts.consent;
+        let (generation, out) = loop {
+            if let Some(ready) = take_ready(s, agreed) {
+                break ready;
+            }
+            let ev = tokio::select! {
+                ev = s.ctl.recv() => ev,
+                () = sleep_until(by) => None,
+            };
+            match ev {
+                Some(Ctl::Ready { generation, out }) => {
+                    out.agree(agreed);
+                    s.ready = Some((generation, out));
+                }
+                Some(ev @ Ctl::ResumeAt { .. }) => s.stash.push_back(ev),
+                Some(Ctl::Finished) if s.done_sent => {
+                    s.finished = true;
+                    return Ok(());
+                }
+                Some(Ctl::Lost { .. } | Ctl::StandbyLost) => {}
+                Some(Ctl::Failed(e)) => return Err(e.into()),
+                Some(Ctl::Finished) | None => return Err(error.into()),
+            }
+        };
+        self.active = Active { generation, out };
+        self.original = None;
+        s.lost = Some(0);
+        let _ = s.report.send(Report::MovedOn);
+        self.active
+            .out
+            .send_msg(&Msg::LinkLost { generation: 0 })
+            .await?;
+        let by = Instant::now() + s.timeouts.resume;
+        loop {
+            let s = self.steer.as_mut().expect("still steered");
+            let ev = match s.stash.pop_front() {
+                Some(ev) => Some(ev),
+                None => tokio::select! {
+                    ev = s.ctl.recv() => ev,
+                    () = sleep_until(by) => None,
+                },
+            };
+            match ev {
+                Some(Ctl::ResumeAt { generation, at }) => self.resume_at(generation, at)?,
+                Some(Ctl::Finished) if s.done_sent => {
+                    s.finished = true;
+                    return Ok(());
+                }
+                Some(Ctl::Lost { generation, error }) if generation == self.active.generation => {
+                    return Err(error.into());
+                }
+                Some(Ctl::Ready { .. } | Ctl::Lost { .. } | Ctl::StandbyLost) => {}
+                Some(Ctl::Failed(e)) => return Err(e.into()),
+                Some(Ctl::Finished) | None => {
+                    return Err(Error::protocol(
+                        "the receiver didn't carry on after the original link broke",
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+
     async fn maybe_switch(&mut self, at: Position) -> std::result::Result<(), Stop> {
         let now = Instant::now();
         let written = self.active.out.written();
@@ -1120,7 +1391,17 @@ impl FrameSink {
         at: Position,
     ) -> std::result::Result<(), Stop> {
         let migrate = self.active.out.message(&Msg::Migrate { to: generation })?;
-        self.write(migrate).await?;
+        let s = self.steer.as_mut().expect("checked by the caller");
+        s.moving = Some((generation, out.clone()));
+        let wrote = self.write(migrate).await;
+        if let Some(s) = &mut self.steer {
+            s.moving = None;
+        }
+        wrote?;
+        if self.active.generation == generation {
+            // Already carried on over it, with the original gone.
+            return Ok(());
+        }
         let original = std::mem::replace(&mut self.active, Active { generation, out });
         self.original = Some(original.out);
         let s = self.steer.as_mut().expect("checked by the caller");
@@ -1161,13 +1442,12 @@ impl FrameSink {
         self.write(resume).await
     }
 
-    /// Queue a frame on the active link. A direct link that stops taking
-    /// data doesn't hold the transfer up: the write is dropped together with
-    /// the link as soon as the control side says the link is gone.
+    /// Queue a frame on the active link. A link that stops taking data
+    /// doesn't hold the transfer up: the write is dropped together with the
+    /// link as soon as the control side says the link is gone.
     async fn write(&mut self, out: Out) -> std::result::Result<(), Stop> {
         let generation = self.active.generation;
-        let steer = self.steer.as_mut().filter(|_| generation != 0);
-        let Some(steer) = steer else {
+        let Some(steer) = self.steer.as_mut() else {
             return Ok(self.active.out.send(out).await?);
         };
         let ev = {
@@ -1189,6 +1469,26 @@ impl FrameSink {
             }
         };
         self.on_ctl(ev).await
+    }
+}
+
+/// The direct link the control side made ready, whether it waits to be
+/// moved to, is the one a `Migrate` on its way moves to, or is still among
+/// the events held back during a write.
+fn take_ready(s: &mut Steer, agreed: Features) -> Option<(u32, Outgoing)> {
+    if let Some(ready) = s.ready.take().or_else(|| s.moving.take()) {
+        return Some(ready);
+    }
+    let i = s
+        .stash
+        .iter()
+        .position(|ev| matches!(ev, Ctl::Ready { .. }))?;
+    match s.stash.remove(i)? {
+        Ctl::Ready { generation, out } => {
+            out.agree(agreed);
+            Some((generation, out))
+        }
+        _ => None,
     }
 }
 
@@ -1329,7 +1629,12 @@ mod tests {
         let (ready, ready_rx) = mpsc::unbounded_channel();
         let (report, reports) = mpsc::unbounded_channel();
         rx.watch(ready_rx, report, timeouts);
-        assert!(ready.send((1, r1)).is_ok());
+        let handover = Handover {
+            generation: 1,
+            link: r1,
+            moved: false,
+        };
+        assert!(ready.send(handover).is_ok());
         let (original, direct) = (s0.into_parts(), s1.into_parts());
         original.1.agree(Features::SUPPORTED);
         direct.1.agree(Features::SUPPORTED);

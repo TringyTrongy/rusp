@@ -1,6 +1,8 @@
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
+use tokio::sync::oneshot;
 
 use crate::protocol::Platform;
 
@@ -10,7 +12,7 @@ use crate::protocol::Platform;
 pub enum Via {
     Relay(String),
     Lan(String),
-    /// A direct Wi-Fi link, described like "Wi-Fi Direct · 5 GHz".
+    /// A direct Wi-Fi link, described by its band, like "5 GHz".
     Direct(String),
 }
 
@@ -60,6 +62,9 @@ pub struct PeerView {
 #[serde(rename_all = "snake_case")]
 pub enum DirectStage {
     Planning,
+    /// Waiting for a person: this device's user, about leaving its Wi-Fi
+    /// network, or the other device's.
+    Asking,
     Permission,
     Hosting,
     Joining,
@@ -122,12 +127,62 @@ pub enum Event {
     Direct {
         stage: DirectStage,
         detail: String,
+        /// With `Failed` and `SwitchedBack`: why, in a few words.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// A faster direct link needs this device to leave its Wi-Fi network for
+    /// about `minutes`. Ask the user, and answer with `reply`; no answer
+    /// within `wait_secs` counts as no. Asked at most once per transfer, and
+    /// over once another `Direct` event arrives.
+    DirectConsent {
+        /// The other device, as the question names it.
+        peer_name: String,
+        minutes: u32,
+        wait_secs: u32,
+        #[serde(skip)]
+        reply: Reply,
     },
     /// The running transfer moved to another link.
     LinkChanged {
         via: Via,
     },
     Finished,
+}
+
+/// The answer to a question a transfer asks its user. Clones share it and
+/// the first answer counts; once every clone is dropped unanswered, the
+/// answer is no.
+#[derive(Clone)]
+pub struct Reply(Arc<Mutex<Option<oneshot::Sender<bool>>>>);
+
+impl Reply {
+    /// A question to ask, and where its answer arrives.
+    pub fn pair() -> (Reply, oneshot::Receiver<bool>) {
+        let (tx, rx) = oneshot::channel();
+        (Reply(Arc::new(Mutex::new(Some(tx)))), rx)
+    }
+
+    pub fn answer(&self, yes: bool) {
+        if let Some(tx) = self.0.lock().unwrap().take() {
+            let _ = tx.send(yes);
+        }
+    }
+
+    /// Whether the transfer still waits for the answer.
+    pub fn is_open(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
+    }
+}
+
+impl fmt::Debug for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Reply")
+    }
 }
 
 pub trait EventSink: Send + Sync {
@@ -145,4 +200,28 @@ pub struct NoEvents;
 
 impl EventSink for NoEvents {
     fn emit(&self, _: Event) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_counts_once_and_dropping_it_is_no() {
+        let (reply, mut answer) = Reply::pair();
+        let shown = reply.clone();
+        assert!(shown.is_open());
+        shown.answer(true);
+        reply.answer(false);
+        assert_eq!(answer.try_recv(), Ok(true));
+        assert!(!reply.is_open());
+
+        let (reply, mut answer) = Reply::pair();
+        drop(reply);
+        assert!(answer.try_recv().is_err());
+
+        let (reply, answer) = Reply::pair();
+        drop(answer);
+        assert!(!reply.is_open());
+    }
 }

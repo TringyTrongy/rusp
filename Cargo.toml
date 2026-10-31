@@ -4,12 +4,18 @@ members = [
     "crates/rusp-core",
     "crates/rusp-cli",
     "crates/rusp-tui",
+    "crates/rusp-direct",
     "app",
     "app/src-tauri",
 ]
 # `cargo build` at the root builds the terminal tools only; the GUI is built
 # through the Tauri CLI (`cargo tauri build` / `cargo tauri android build`).
-default-members = ["crates/rusp-core", "crates/rusp-cli", "crates/rusp-tui"]
+default-members = [
+    "crates/rusp-core",
+    "crates/rusp-cli",
+    "crates/rusp-tui",
+    "crates/rusp-direct",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +27,7 @@ rust-version = "1.90"
 [workspace.dependencies]
 rusp-core = { path = "crates/rusp-core" }
 rusp-tui = { path = "crates/rusp-tui" }
+rusp-direct = { path = "crates/rusp-direct" }
 tokio = { version = "1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

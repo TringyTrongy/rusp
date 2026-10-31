@@ -5,6 +5,7 @@ use std::future::Future;
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::fs::{File, OpenOptions};
@@ -201,6 +202,8 @@ struct Progress<'a> {
     file_done: u64,
     file_size: u64,
     last: Instant,
+    /// Bytes still to go, for a control side that wants to know.
+    left: Option<&'a AtomicU64>,
 }
 
 impl<'a> Progress<'a> {
@@ -226,6 +229,20 @@ impl<'a> Progress<'a> {
             file_done: 0,
             file_size: 0,
             last: Instant::now(),
+            left: None,
+        }
+    }
+
+    /// Keep `left` at the bytes still to go, starting from `from`.
+    fn tracking(mut self, left: &'a AtomicU64, from: u64) -> Self {
+        left.store(from, Ordering::Relaxed);
+        self.left = Some(left);
+        self
+    }
+
+    fn note_left(&self) {
+        if let Some(left) = self.left {
+            left.store(self.total.saturating_sub(self.done), Ordering::Relaxed);
         }
     }
 
@@ -247,12 +264,14 @@ impl<'a> Progress<'a> {
         self.file_size = size;
         self.file_done = offset;
         self.done = start + offset;
+        self.note_left();
         self.emit();
     }
 
     fn advance(&mut self, n: u64) {
         self.done += n;
         self.file_done += n;
+        self.note_left();
         if self.last.elapsed() >= PROGRESS_EVERY {
             self.emit();
         }
@@ -360,6 +379,7 @@ pub async fn send_session(
     }
     let via = link.via().clone();
     let trust = link.trust();
+    let peer_name = link.peer().map(|p| p.name.clone());
     let answer_within = link.answer_within();
     let (mut src, mut sink, exporter) = link.into_session();
 
@@ -407,6 +427,10 @@ pub async fn send_session(
     let original_out = sink.outgoing();
     let original_frames = src.into_frames();
 
+    let left = AtomicU64::new(0);
+    let resumed: u64 = resume.iter().flatten().map(|r| r.offset).sum();
+    let mut progress = Progress::new(events, req.files.iter().map(|f| f.size))
+        .tracking(&left, req.total_size().saturating_sub(resumed));
     let network = DirectSession::default();
     let up = if direct_on(opts, agreed) {
         Some(Upgrade {
@@ -418,15 +442,17 @@ pub async fn send_session(
             own: own_caps(opts).unwrap_or_default(),
             peer: peer_caps.unwrap_or_default(),
             trust,
+            peer_name,
             original_via: via,
+            left: &left,
             events,
             network: &network,
+            answered: Default::default(),
         })
     } else {
         None
     };
 
-    let mut progress = Progress::new(events, req.files.iter().map(|f| f.size));
     let control = upgrade::run_sender(
         up.as_ref(),
         original_frames,
@@ -782,6 +808,7 @@ where
 {
     let via = link.via().clone();
     let peer = link.peer().cloned();
+    let peer_name = peer.as_ref().map(|p| p.name.clone());
     if let Some(p) = &peer {
         events.emit(Event::Peer(p.clone()));
     }
@@ -843,15 +870,17 @@ where
         tokio::fs::create_dir_all(ropts.out_dir.join(d)).await?;
     }
 
-    let mut progress = Progress::new(events, offer.files.iter().map(|f| f.size));
+    let remaining = offer
+        .files
+        .iter()
+        .zip(&targets)
+        .map(|(f, t)| f.size.saturating_sub(t.resume_offset))
+        .sum();
+    let left = AtomicU64::new(0);
+    let mut progress =
+        Progress::new(events, offer.files.iter().map(|f| f.size)).tracking(&left, remaining);
     if direct_on(opts, agreed) {
         let network = DirectSession::default();
-        let remaining = offer
-            .files
-            .iter()
-            .zip(&targets)
-            .map(|(f, t)| f.size.saturating_sub(t.resume_offset))
-            .sum();
         let up = Upgrade {
             side: Side::Receiver,
             provider: opts.direct.clone().expect("a provider when direct is on"),
@@ -861,15 +890,17 @@ where
             own: own_caps(opts).unwrap_or_default(),
             peer: offer.direct.clone().unwrap_or_default(),
             trust,
+            peer_name: peer_name.clone(),
             original_via: via.clone(),
+            left: &left,
             events,
             network: &network,
+            answered: Default::default(),
         };
         let (ready_tx, ready_rx) = mpsc::unbounded_channel();
         let (report_tx, report_rx) = mpsc::unbounded_channel();
         rx.watch(ready_rx, report_tx, opts.timeouts.clone());
         let start = Start {
-            remaining,
             original_out: tx.outgoing(),
             ready: ready_tx,
             reports: report_rx,

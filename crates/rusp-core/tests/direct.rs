@@ -1,14 +1,13 @@
 //! The direct-link upgrade engine, driven over loopback with faulty streams.
 //!
-//! The only trigger wired up in this stage is "Force direct connection", which
-//! fires once at least 32 MiB remain, so every end-to-end test sends a file a
-//! little over that. The original link is throttled so the much faster direct
-//! link (loopback TCP) wins the race and migration lands well inside the file.
-//! Nothing here needs Wi-Fi.
+//! "Direct connection" sets a link up once at least 32 MiB remain, so every
+//! end-to-end test sends a file a little over that. The original link is
+//! throttled so the much faster direct link (loopback TCP) wins the race and
+//! migration lands well inside the file. Nothing here needs Wi-Fi.
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -17,8 +16,9 @@ use rusp_core::direct::loopback::{
     Fault, FaultyStream, LoopbackConfig, LoopbackProvider, loopback_caps,
 };
 use rusp_core::direct::{
-    Band, DirectCaps, DirectHandle, DirectPlan, HostKind, JoinKind, PeerTrust, Perm, PlanContext,
-    Secret, Side, Stage, Timeouts, check_plan, consents, select_plan, wanted,
+    Band, DirectCaps, DirectHandle, DirectPlan, FORCE_MIN_REMAINING, HostKind, JoinKind,
+    LEAVE_MIN_REMAINING, MAX_ATTEMPTS, PeerTrust, Perm, PlanContext, Secret, Side, Stage, Timeouts,
+    check_plan, consents, next_plan, select_plan, wanted,
 };
 use rusp_core::events::{DirectStage, Event, EventSink, NoEvents};
 use rusp_core::protocol::{KIND_DATA, KIND_MSG, Msg, Platform};
@@ -55,6 +55,7 @@ fn fast_timeouts() -> Timeouts {
         ping: Duration::from_millis(250),
         standby: Duration::from_secs(5),
         speed_check: Duration::from_millis(500),
+        consent: Duration::from_secs(5),
     }
 }
 
@@ -75,6 +76,7 @@ struct Provider {
     networks: Arc<AtomicUsize>,
     teardowns: Arc<AtomicUsize>,
     passphrases: Arc<Mutex<Vec<Secret>>>,
+    plans: Arc<Mutex<Vec<DirectPlan>>>,
 }
 
 impl Provider {
@@ -89,17 +91,25 @@ impl Provider {
     fn passphrases(&self) -> Vec<Secret> {
         self.passphrases.lock().unwrap().clone()
     }
+
+    /// The kinds of network this side was asked to host or join, in order.
+    fn ways(&self) -> Vec<(HostKind, JoinKind)> {
+        let plans = self.plans.lock().unwrap();
+        plans.iter().map(|p| (p.host_kind, p.join_kind)).collect()
+    }
 }
 
 fn provider(config: LoopbackConfig) -> Provider {
     let networks = Arc::clone(&config.networks);
     let teardowns = Arc::clone(&config.teardowns);
     let passphrases = Arc::clone(&config.passphrases);
+    let plans = Arc::clone(&config.plans);
     Provider {
         handle: DirectHandle::new(LoopbackProvider::new(config)),
         networks,
         teardowns,
         passphrases,
+        plans,
     }
 }
 
@@ -199,6 +209,29 @@ impl Rec {
         self.saw(DirectStage::Failed)
     }
 
+    /// Why setting a direct link up failed, each time it did.
+    fn reasons(&self) -> Vec<String> {
+        self.events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Direct {
+                    stage: DirectStage::Failed,
+                    reason,
+                    ..
+                } => reason.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How many times this side's user was asked about leaving the Wi-Fi.
+    fn asked(&self) -> usize {
+        self.events()
+            .iter()
+            .filter(|e| matches!(e, Event::DirectConsent { .. }))
+            .count()
+    }
+
     fn progress(&self) -> Vec<u64> {
         self.events()
             .iter()
@@ -264,13 +297,33 @@ async fn run(
     send_events: &dyn EventSink,
     recv_events: &dyn EventSink,
 ) -> Outcome {
+    let (ls, lr) = links(l0_bps, trust).await;
+    run_over(
+        (ls, lr),
+        bytes,
+        send_opts,
+        recv_opts,
+        send_events,
+        recv_events,
+    )
+    .await
+}
+
+/// Send `bytes` over the original links given.
+async fn run_over(
+    (ls, lr): (Link, Link),
+    bytes: &[u8],
+    send_opts: &Options,
+    recv_opts: &Options,
+    send_events: &dyn EventSink,
+    recv_events: &dyn EventSink,
+) -> Outcome {
     let Files {
         req,
         ropts,
         src,
         dst,
     } = files(bytes);
-    let (ls, lr) = links(l0_bps, trust).await;
     let sending = send_session(ls, req, send_opts, send_events);
     let receiving = receive_session(lr, &ropts, recv_opts, recv_events, |_| async { true });
     let (sent, received) = tokio::join!(sending, receiving);
@@ -755,15 +808,40 @@ async fn cancel_after_falling_back() {
 
 fn caps(platform: Platform, host: &[HostKind], join: &[JoinKind]) -> DirectCaps {
     DirectCaps {
-        v: 1,
         force: false,
-        allow_peer: true,
         host: host.to_vec(),
         join: join.to_vec(),
-        sta_freq_mhz: None,
         perm: Perm::Granted,
-        blocked: None,
-        platform,
+        ..DirectCaps::new(platform)
+    }
+}
+
+/// A phone with "Direct connection" on: it hosts groups, fast-joins other
+/// phones' and pairs with PCs.
+fn phone() -> DirectCaps {
+    DirectCaps {
+        force: true,
+        ..caps(
+            Platform::Android,
+            &[HostKind::WfdGroup],
+            &[JoinKind::P2pJoin, JoinKind::P2pPair],
+        )
+    }
+}
+
+/// A PC with "Direct connection" on, on Wi-Fi in `band` or wired: it hosts a
+/// group phones pair with, and can leave its Wi-Fi to join a phone's group.
+fn pc(band: Option<Band>, wired: bool) -> DirectCaps {
+    DirectCaps {
+        force: true,
+        sta_band: band,
+        wired,
+        can_leave: true,
+        ..caps(
+            Platform::Windows,
+            &[HostKind::WinGroup],
+            &[JoinKind::Station],
+        )
     }
 }
 
@@ -778,42 +856,62 @@ fn ctx(trust: PeerTrust) -> PlanContext {
 
 #[test]
 fn select_plan_table() {
-    let android = || {
-        caps(
-            Platform::Android,
-            &[HostKind::WfdGroup],
-            &[JoinKind::P2pJoin],
-        )
+    let android = || DirectCaps {
+        force: false,
+        ..phone()
     };
-    let windows = || caps(Platform::Windows, &[HostKind::LegacyAp], &[]);
+    let windows = || DirectCaps {
+        force: false,
+        ..pc(Some(Band::FiveGhz), false)
+    };
     let linux_none = || caps(Platform::Linux, &[], &[]);
     let forced = |mut c: DirectCaps| {
         c.force = true;
         c
     };
 
-    // Android (sender) <-> Windows (receiver): only Windows can host and only
-    // Android can join, so the single plan has Windows (the receiver) host.
+    // Android (sender) <-> Windows (receiver), well under what the PC leaves
+    // its Wi-Fi for: the PC (the receiver) hosts and the phone pairs.
     let plans = select_plan(&forced(android()), &windows(), &ctx(PeerTrust::Code));
     assert_eq!(plans.len(), 1);
     assert_eq!(plans[0].host, Side::Receiver);
-    assert_eq!(plans[0].host_kind, HostKind::LegacyAp);
+    assert_eq!(
+        (plans[0].host_kind, plans[0].join_kind),
+        (HostKind::WinGroup, JoinKind::P2pPair)
+    );
+    assert!(!plans[0].leaves);
 
     // Windows (sender) <-> Android (receiver): the PC hosts again, so here
     // the sender does.
     let plans = select_plan(&forced(windows()), &android(), &ctx(PeerTrust::Code));
     assert_eq!(plans.len(), 1);
     assert_eq!(plans[0].host, Side::Sender);
-    assert_eq!(plans[0].host_kind, HostKind::LegacyAp);
+    assert_eq!(plans[0].host_kind, HostKind::WinGroup);
 
-    // Two devices that can both host and join: primary plus the role swap.
+    // Two phones: the receiver hosts, then the role swap, both fast joins.
     let plans = select_plan(&forced(android()), &android(), &ctx(PeerTrust::Code));
     assert_eq!(plans.len(), 2);
     assert_eq!(plans[0].host, Side::Receiver);
     assert_eq!(plans[1].host, Side::Sender);
+    assert!(
+        plans
+            .iter()
+            .all(|p| (p.host_kind, p.join_kind) == (HostKind::WfdGroup, JoinKind::P2pJoin))
+    );
+    // An Android host stays on its router's channel when it is a 5 GHz one
+    // a group can start on, and asks for 5 GHz otherwise.
+    let mut on_44 = android();
+    on_44.sta_freq_mhz = Some(5220);
+    let plans = select_plan(&forced(android()), &on_44, &ctx(PeerTrust::Code));
+    assert_eq!(
+        (plans[0].band, plans[0].freq_mhz),
+        (Band::FiveGhz, Some(5220))
+    );
+    on_44.sta_freq_mhz = Some(5500);
+    let plans = select_plan(&forced(android()), &on_44, &ctx(PeerTrust::Code));
+    assert_eq!((plans[0].band, plans[0].freq_mhz), (Band::FiveGhz, None));
 
-    // Two PCs: neither joins without leaving its network, which this stage
-    // never plans.
+    // Two PCs: neither can join the other's kind of network.
     assert!(select_plan(&forced(windows()), &windows(), &ctx(PeerTrust::Code)).is_empty());
 
     // No host on either side -> no plan.
@@ -885,20 +983,560 @@ fn consent_and_plan_checks() {
         join_kind: JoinKind::P2pJoin,
         band: Band::Auto,
         freq_mhz: None,
+        leaves: false,
     };
     assert!(check_plan(&plan, Side::Receiver, &base, false, PeerTrust::Code).is_ok());
     // The same plan from an untrusted peer with only allow_peer -> policy error.
     assert!(check_plan(&plan, Side::Receiver, &base, false, PeerTrust::Unknown).is_err());
     // A plan that asks this device to host a kind it can't -> error.
     let mut cant = plan.clone();
-    cant.host_kind = HostKind::LegacyAp;
+    cant.host_kind = HostKind::WinGroup;
     assert!(check_plan(&cant, Side::Receiver, &base, false, PeerTrust::Code).is_err());
+    // Kinds that don't go together -> error, whoever could do each half.
+    let mut mixed = plan.clone();
+    mixed.join_kind = JoinKind::P2pPair;
+    assert!(check_plan(&mixed, Side::Sender, &phone(), false, PeerTrust::Code).is_err());
+
+    // A PC on Wi-Fi joins a phone's group only when the plan says it
+    // leaves, so its user is asked; one that can't leave never does. A
+    // wired PC loses nothing and needs no such plan.
+    let station = DirectPlan {
+        host: Side::Sender,
+        join_kind: JoinKind::Station,
+        ..plan.clone()
+    };
+    let leaving = DirectPlan {
+        leaves: true,
+        ..station.clone()
+    };
+    let on_wifi = pc(Some(Band::TwoGhz), false);
+    assert!(check_plan(&station, Side::Receiver, &on_wifi, false, PeerTrust::Code).is_err());
+    assert!(check_plan(&leaving, Side::Receiver, &on_wifi, false, PeerTrust::Code).is_ok());
+    let stays = DirectCaps {
+        can_leave: false,
+        ..on_wifi.clone()
+    };
+    assert!(check_plan(&leaving, Side::Receiver, &stays, false, PeerTrust::Code).is_err());
+    let wired = pc(None, true);
+    assert!(check_plan(&station, Side::Receiver, &wired, false, PeerTrust::Code).is_ok());
 
     // wanted() needs a trigger: neither side forces, nobody asked.
     assert!(!wanted(&base, &base, &ctx(PeerTrust::Code)));
     let mut forced = base.clone();
     forced.force = true;
     assert!(wanted(&forced, &base, &ctx(PeerTrust::Code)));
+}
+
+/// One attempt at a direct link, as the table tests compare them: which side
+/// hosts, the two kinds, and whether the joiner leaves its Wi-Fi.
+type Way = (Side, HostKind, JoinKind, bool);
+
+/// The attempts the coordinator makes for a transfer with `remaining` to go,
+/// and the one that carries the transfer, if any. The joiner's user answers
+/// `agrees` when asked to leave its Wi-Fi; kinds in `fails` fail.
+fn attempts(
+    s: &DirectCaps,
+    r: &DirectCaps,
+    remaining: u64,
+    agrees: bool,
+    fails: &[JoinKind],
+) -> (Vec<Way>, Option<Way>) {
+    let ctx = PlanContext {
+        remaining,
+        ..ctx(PeerTrust::Code)
+    };
+    let mut tried: Vec<DirectPlan> = Vec::new();
+    while let Some(plan) = next_plan(s, r, &ctx, &tried) {
+        assert_eq!(plan.generation as usize, tried.len() + 1);
+        tried.push(plan.clone());
+        let declined = plan.leaves && !agrees;
+        if !declined && !fails.contains(&plan.join_kind) {
+            let ways = tried.iter().map(way).collect();
+            return (ways, Some(way(&plan)));
+        }
+    }
+    (tried.iter().map(way).collect(), None)
+}
+
+fn way(p: &DirectPlan) -> Way {
+    (p.host, p.host_kind, p.join_kind, p.leaves)
+}
+
+/// The user's rules for a phone and a PC, written out as they were decided:
+/// pairing with the PC first, which keeps both devices online; the PC
+/// leaving its Wi-Fi for the phone's 5 GHz group only with 250 MB to go and
+/// its user's yes, first when its own Wi-Fi is on 2.4 GHz and otherwise
+/// once pairing failed; and a wired PC joining first, unasked.
+fn decided(
+    phone_side: Side,
+    band: Option<Band>,
+    wired: bool,
+    remaining: u64,
+    agrees: bool,
+    fails: &[JoinKind],
+) -> (Vec<Way>, Option<Way>) {
+    let pc_side = match phone_side {
+        Side::Sender => Side::Receiver,
+        Side::Receiver => Side::Sender,
+    };
+    let pair = (pc_side, HostKind::WinGroup, JoinKind::P2pPair, false);
+    let join = (phone_side, HostKind::WfdGroup, JoinKind::Station, !wired);
+    if remaining < FORCE_MIN_REMAINING {
+        return (Vec::new(), None);
+    }
+    let may_leave = remaining >= LEAVE_MIN_REMAINING;
+    let order = if wired {
+        vec![join, pair]
+    } else if !may_leave {
+        vec![pair]
+    } else if band == Some(Band::TwoGhz) {
+        vec![join, pair]
+    } else {
+        vec![pair, join]
+    };
+    let mut tried = Vec::new();
+    for w in order.into_iter().take(MAX_ATTEMPTS) {
+        tried.push(w);
+        let declined = w.3 && !agrees;
+        if !declined && !fails.contains(&w.2) {
+            return (tried, Some(w));
+        }
+    }
+    (tried, None)
+}
+
+#[test]
+fn plans_for_a_phone_and_a_pc_follow_its_network() {
+    const MB_: u64 = 1_000_000;
+    let bands = [
+        None,
+        Some(Band::TwoGhz),
+        Some(Band::FiveGhz),
+        Some(Band::SixGhz),
+    ];
+    let failures: [&[JoinKind]; 4] = [
+        &[],
+        &[JoinKind::P2pPair],
+        &[JoinKind::Station],
+        &[JoinKind::P2pPair, JoinKind::Station],
+    ];
+    let mut rows = 0;
+    for phone_side in [Side::Sender, Side::Receiver] {
+        for band in bands {
+            for wired in [false, true] {
+                for remaining in [MB_, 100 * MB_, 249 * MB_, 250 * MB_, 4_000 * MB_] {
+                    for agrees in [true, false] {
+                        for fails in failures {
+                            let pc = pc(if wired { None } else { band }, wired);
+                            let (s, r) = match phone_side {
+                                Side::Sender => (phone(), pc),
+                                Side::Receiver => (pc, phone()),
+                            };
+                            let got = attempts(&s, &r, remaining, agrees, fails);
+                            let want = decided(phone_side, band, wired, remaining, agrees, fails);
+                            assert_eq!(
+                                got, want,
+                                "phone {phone_side:?}, PC on {band:?} wired {wired}, \
+                                 {remaining} B left, agrees {agrees}, {fails:?} fail"
+                            );
+                            rows += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 2 * 4 * 2 * 5 * 2 * 4);
+
+    // A few rows spelled out. A PC on 2.4 GHz with a big transfer is asked
+    // first; its user says no, so it hosts instead.
+    let (tried, used) = attempts(
+        &phone(),
+        &pc(Some(Band::TwoGhz), false),
+        LEAVE_MIN_REMAINING,
+        false,
+        &[],
+    );
+    assert_eq!(
+        tried,
+        [
+            (Side::Sender, HostKind::WfdGroup, JoinKind::Station, true),
+            (Side::Receiver, HostKind::WinGroup, JoinKind::P2pPair, false),
+        ]
+    );
+    assert_eq!(used, Some(tried[1]));
+    // A wired PC joins the phone's group without asking, from 32 MiB.
+    let (tried, _) = attempts(&pc(None, true), &phone(), 40 << 20, false, &[]);
+    assert_eq!(
+        tried,
+        [(Side::Receiver, HostKind::WfdGroup, JoinKind::Station, false)]
+    );
+    // A PC on 5 GHz pairs; leaving comes only after pairing failed.
+    let (tried, used) = attempts(
+        &phone(),
+        &pc(Some(Band::FiveGhz), false),
+        LEAVE_MIN_REMAINING,
+        true,
+        &[JoinKind::P2pPair],
+    );
+    assert_eq!(tried.len(), 2);
+    assert_eq!(
+        used,
+        Some((Side::Sender, HostKind::WfdGroup, JoinKind::Station, true))
+    );
+}
+
+#[test]
+fn plans_for_other_pairs() {
+    let big = 4_000_000_000;
+    let linux = || caps(Platform::Linux, &[], &[]);
+    let mac = || DirectCaps::default();
+    // Two phones: the receiver hosts; if that fails, the sender does. Never
+    // a third try.
+    let (tried, used) = attempts(&phone(), &phone(), big, true, &[]);
+    assert_eq!(
+        used,
+        Some((Side::Receiver, HostKind::WfdGroup, JoinKind::P2pJoin, false))
+    );
+    assert_eq!(tried.len(), 1);
+    let (tried, used) = attempts(&phone(), &phone(), big, true, &[JoinKind::P2pJoin]);
+    assert_eq!(
+        tried,
+        [
+            (Side::Receiver, HostKind::WfdGroup, JoinKind::P2pJoin, false),
+            (Side::Sender, HostKind::WfdGroup, JoinKind::P2pJoin, false),
+        ]
+    );
+    assert_eq!(used, None);
+    // Anything else gets nothing.
+    for band in [None, Some(Band::TwoGhz), Some(Band::FiveGhz)] {
+        for wired in [false, true] {
+            let pc = || pc(band, wired);
+            for (s, r) in [
+                (pc(), pc()),
+                (pc(), linux()),
+                (phone(), linux()),
+                (linux(), phone()),
+                (mac(), pc()),
+                (linux(), linux()),
+            ] {
+                assert_eq!(attempts(&s, &r, big, true, &[]), (Vec::new(), None));
+            }
+        }
+    }
+    // A PC that can't leave its Wi-Fi only ever pairs, whatever its band.
+    let stays = DirectCaps {
+        can_leave: false,
+        ..pc(Some(Band::TwoGhz), false)
+    };
+    let (tried, _) = attempts(&phone(), &stays, big, true, &[JoinKind::P2pPair]);
+    assert_eq!(
+        tried,
+        [(Side::Receiver, HostKind::WinGroup, JoinKind::P2pPair, false)]
+    );
+    // A PC that can't host leaves or nothing.
+    let no_host = DirectCaps {
+        host: Vec::new(),
+        ..pc(Some(Band::FiveGhz), false)
+    };
+    assert_eq!(attempts(&phone(), &no_host, 100_000_000, true, &[]).0, []);
+    let (tried, _) = attempts(&phone(), &no_host, big, false, &[]);
+    assert_eq!(
+        tried,
+        [(Side::Sender, HostKind::WfdGroup, JoinKind::Station, true)]
+    );
+    // A device that says it leaves for less is taken at its word.
+    let eager = DirectCaps {
+        leave_min: 1 << 20,
+        ..pc(Some(Band::TwoGhz), false)
+    };
+    let (tried, _) = attempts(&eager, &phone(), 40 << 20, true, &[]);
+    assert_eq!(
+        tried,
+        [(Side::Receiver, HostKind::WfdGroup, JoinKind::Station, true)]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9b. A PC leaving its Wi-Fi for the phone's network
+// ---------------------------------------------------------------------------
+
+/// Records events, and answers when asked about leaving the Wi-Fi: `None`
+/// leaves the question unanswered.
+#[derive(Clone)]
+struct Answers {
+    rec: Rec,
+    answer: Option<bool>,
+}
+
+impl Answers {
+    fn new(answer: Option<bool>) -> Answers {
+        Answers {
+            rec: Rec::default(),
+            answer,
+        }
+    }
+}
+
+impl EventSink for Answers {
+    fn emit(&self, event: Event) {
+        if let (Event::DirectConsent { reply, .. }, Some(yes)) = (&event, self.answer) {
+            reply.answer(yes);
+        }
+        self.rec.emit(event);
+    }
+}
+
+/// How the PC in an end-to-end test is set up.
+struct Pc {
+    band: Band,
+    wired: bool,
+    /// Its user's answer when asked to leave the Wi-Fi.
+    answer: Option<bool>,
+    /// Hosting fails, so pairing does.
+    host_fails: bool,
+    /// It can't host at all.
+    no_host: bool,
+    /// Its side of the original link goes quiet when it leaves, instead of
+    /// failing, so only the engine's own word moves the transfer.
+    quiet: bool,
+}
+
+impl Pc {
+    fn on(band: Band, answer: Option<bool>) -> Pc {
+        Pc {
+            band,
+            wired: false,
+            answer,
+            host_fails: false,
+            no_host: false,
+            quiet: false,
+        }
+    }
+}
+
+/// What a phone-and-PC transfer did.
+struct Moved {
+    out: Outcome,
+    pc: Provider,
+    phone: Provider,
+    pc_events: Rec,
+    phone_events: Rec,
+    /// The PC left the network of the original link.
+    cut: bool,
+}
+
+/// Send a file between a phone and a PC, one way or the other, over an
+/// original link that breaks when the PC leaves its Wi-Fi: on the PC's side
+/// with an error (or quietly), on the phone's by going quiet.
+async fn phone_and_pc(pc_sends: bool, setup: Pc, timeouts: Timeouts) -> Moved {
+    let bytes = data(BIG, 20);
+    let cut = Arc::new(AtomicBool::new(false));
+    let mut pc_config = config();
+    pc_config.caps = DirectCaps {
+        host: if setup.no_host {
+            Vec::new()
+        } else {
+            vec![HostKind::WinGroup]
+        },
+        join: vec![JoinKind::Station],
+        sta_band: (!setup.wired).then_some(setup.band),
+        wired: setup.wired,
+        can_leave: true,
+        // Small enough for a test-sized transfer.
+        leave_min: 16 * MB,
+        perm: Perm::Granted,
+        ..DirectCaps::new(Platform::Windows)
+    };
+    if setup.host_fails {
+        pc_config.host_fail = Some("Wi-Fi Direct is busy".into());
+    }
+    pc_config.leaving_cuts = Some(Arc::clone(&cut));
+    let pc = provider(pc_config);
+    let phone = provider(config());
+
+    // The sender's side of the original link is throttled as usual.
+    let (a, b) = tokio::io::duplex(1 << 20);
+    let side = |pc_side: bool, throttle_bps| Fault {
+        throttle_bps,
+        cut: Arc::clone(&cut),
+        cut_stalls: !pc_side || setup.quiet,
+        ..Fault::default()
+    };
+    let a = FaultyStream::new(a, side(pc_sends, Some(L0)));
+    let b = FaultyStream::new(b, side(!pc_sends, None));
+    let code = Code::parse("1234-alpha-bravo-charlie").unwrap();
+    let c2 = code.clone();
+    let r = tokio::spawn(async move { SecureChannel::handshake(b, &c2, Role::Receiver).await });
+    let s = SecureChannel::handshake(a, &code, Role::Sender)
+        .await
+        .unwrap();
+    let r = r.await.unwrap().unwrap();
+    let links = (
+        Link::new(s, Via::Lan("sender".into())).with_trust(PeerTrust::Code),
+        Link::new(r, Via::Lan("receiver".into())).with_trust(PeerTrust::Code),
+    );
+
+    let pc_events = Answers::new(setup.answer);
+    let phone_events = Answers::new(Some(true));
+    let (pc_opts, phone_opts) = (opts(&pc, timeouts.clone()), opts(&phone, timeouts));
+    let out = tokio::time::timeout(Duration::from_secs(60), async {
+        if pc_sends {
+            run_over(
+                links,
+                &bytes,
+                &pc_opts,
+                &phone_opts,
+                &pc_events,
+                &phone_events,
+            )
+            .await
+        } else {
+            run_over(
+                links,
+                &bytes,
+                &phone_opts,
+                &pc_opts,
+                &phone_events,
+                &pc_events,
+            )
+            .await
+        }
+    })
+    .await
+    .expect("the transfer hung");
+    out.arrived_matches(&bytes);
+    // Give the guards a moment once the sessions are done.
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(pc.teardowns(), pc.networks(), "PC teardowns");
+    assert_eq!(phone.teardowns(), phone.networks(), "phone teardowns");
+    Moved {
+        out,
+        pc,
+        phone,
+        pc_events: pc_events.rec,
+        phone_events: phone_events.rec,
+        cut: cut.load(Ordering::SeqCst),
+    }
+}
+
+const STATION: (HostKind, JoinKind) = (HostKind::WfdGroup, JoinKind::Station);
+const PAIR: (HostKind, JoinKind) = (HostKind::WinGroup, JoinKind::P2pPair);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pc_whose_user_agrees_leaves_its_wifi_and_the_transfer_follows() {
+    // On 2.4 GHz Wi-Fi the PC is asked first. Both ways round, so the PC is
+    // the coordinator once and the joiner the coordinator asks once.
+    for pc_sends in [false, true] {
+        let m = phone_and_pc(pc_sends, Pc::on(Band::TwoGhz, Some(true)), fast_timeouts()).await;
+        assert!(m.cut, "the PC never left its network");
+        assert_eq!(m.pc_events.asked(), 1, "asked once");
+        assert_eq!(m.phone_events.asked(), 0);
+        assert_eq!(m.pc.ways(), [STATION]);
+        assert_eq!(m.phone.ways(), [STATION]);
+        for events in [&m.pc_events, &m.phone_events] {
+            assert!(events.switched(), "pc sends {pc_sends}: never moved");
+            assert!(!events.switched_back() && !events.failed());
+        }
+        drop(m.out);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pc_that_leaves_quietly_still_takes_the_transfer_along() {
+    // Neither side's original link reports anything when the PC leaves; the
+    // PC's own knowledge that it left moves the transfer.
+    for pc_sends in [false, true] {
+        let setup = Pc {
+            quiet: true,
+            ..Pc::on(Band::TwoGhz, Some(true))
+        };
+        let m = phone_and_pc(pc_sends, setup, fast_timeouts()).await;
+        assert!(m.cut);
+        assert!(m.pc_events.switched() && m.phone_events.switched());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn not_now_pairs_instead() {
+    for pc_sends in [false, true] {
+        let m = phone_and_pc(pc_sends, Pc::on(Band::TwoGhz, Some(false)), fast_timeouts()).await;
+        assert!(!m.cut, "the PC left after its user said no");
+        assert_eq!(m.pc_events.asked(), 1);
+        // Asked to leave and said no, then hosted for the phone to pair.
+        assert_eq!(m.pc.ways(), [PAIR]);
+        assert_eq!(m.phone.ways(), [PAIR]);
+        assert!(m.pc_events.switched() && m.phone_events.switched());
+        assert_eq!(m.pc_events.reasons(), ["you chose Not now"]);
+        assert_eq!(
+            m.phone_events.reasons(),
+            ["the other device's user chose Not now"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_answering_counts_as_not_now() {
+    let timeouts = Timeouts {
+        consent: Duration::from_millis(300),
+        ..fast_timeouts()
+    };
+    let m = phone_and_pc(false, Pc::on(Band::TwoGhz, None), timeouts).await;
+    assert!(!m.cut);
+    assert_eq!(m.pc_events.asked(), 1);
+    assert_eq!(m.pc.ways(), [PAIR]);
+    assert!(m.pc_events.switched());
+    assert_eq!(m.pc_events.reasons(), ["nobody answered in time"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn not_now_with_nothing_else_stays_on_the_original_link() {
+    let setup = Pc {
+        no_host: true,
+        ..Pc::on(Band::FiveGhz, Some(false))
+    };
+    let m = phone_and_pc(true, setup, fast_timeouts()).await;
+    assert!(!m.cut);
+    assert_eq!(m.pc_events.asked(), 1);
+    assert_eq!((m.pc.networks(), m.phone.networks()), (0, 0));
+    assert!(!m.pc_events.switched() && !m.phone_events.switched());
+    assert!(m.phone_events.failed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_comes_after_pairing_failed() {
+    // On 5 GHz Wi-Fi the PC pairs first. It can't host, so the next try has
+    // it leave its Wi-Fi, which its user agrees to.
+    for pc_sends in [false, true] {
+        let setup = Pc {
+            host_fails: true,
+            ..Pc::on(Band::FiveGhz, Some(true))
+        };
+        let m = phone_and_pc(pc_sends, setup, fast_timeouts()).await;
+        assert!(m.cut);
+        assert_eq!(m.pc_events.asked(), 1);
+        assert_eq!(m.pc.ways(), [PAIR, STATION]);
+        assert_eq!(m.phone.ways(), [STATION]);
+        assert_eq!(m.pc.networks(), 1, "only the join came up");
+        assert!(m.pc_events.switched() && m.phone_events.switched());
+        assert!(m.pc_events.failed(), "the pairing failure is reported");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wired_pc_joins_without_asking_and_keeps_the_original_link() {
+    for pc_sends in [false, true] {
+        let setup = Pc {
+            wired: true,
+            ..Pc::on(Band::FiveGhz, None)
+        };
+        let m = phone_and_pc(pc_sends, setup, fast_timeouts()).await;
+        assert!(!m.cut, "a wired PC has no Wi-Fi network to leave");
+        assert_eq!(m.pc_events.asked(), 0);
+        assert_eq!(m.pc.ways(), [STATION]);
+        assert!(m.pc_events.switched() && m.phone_events.switched());
+        assert!(!m.pc_events.saw(DirectStage::Asking));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -976,10 +1614,11 @@ async fn a_plan_against_my_settings_is_refused_and_the_transfer_goes_on() {
                     let plan = Msg::DirectPlan(DirectPlan {
                         generation: 1,
                         host: Side::Receiver,
-                        host_kind: HostKind::LegacyAp,
+                        host_kind: HostKind::WfdGroup,
                         join_kind: JoinKind::P2pJoin,
                         band: Band::Auto,
                         freq_mhz: None,
+                        leaves: false,
                     });
                     raw.send_msg(&accept).await.unwrap();
                     raw.send_msg(&plan).await.unwrap();
@@ -1070,14 +1709,18 @@ async fn no_output_leaks_the_passphrase() {
     let bytes = data(BIG, 10);
     let mut shown = Vec::new();
     let mut passphrases = Vec::new();
-    // A full upgrade, then one whose joiner fails after it got the credentials.
+    // A full upgrade, then one whose joiners fail after they got the
+    // credentials, in both roles.
     for join_fail in [None, Some("no network to join".to_string())] {
         let joins = join_fail.is_none();
         let s = provider(LoopbackConfig {
+            join_fail: join_fail.clone(),
+            ..config()
+        });
+        let r = provider(LoopbackConfig {
             join_fail,
             ..config()
         });
-        let r = provider(config());
         let (send_events, recv_events) = (Rec::default(), Rec::default());
         let out = transfer(
             Some(L0),
@@ -1100,8 +1743,9 @@ async fn no_output_leaks_the_passphrase() {
     let logged = log.text();
     assert!(logged.contains("no network to join"), "nothing was logged");
     shown.push(logged);
-    // Both runs handed a passphrase to the host and to the joiner.
-    assert_eq!(passphrases.len(), 4);
+    // Each attempt handed a passphrase to the host and to the joiner: one
+    // in the first run, the plan and its role swap in the second.
+    assert_eq!(passphrases.len(), 6);
     for pass in &passphrases {
         assert_eq!(pass.expose().len(), 24);
         for text in &shown {
@@ -1120,6 +1764,8 @@ async fn no_output_leaks_the_passphrase() {
         freq_mhz: Some(5180),
         addrs: vec!["127.0.0.1".parse().unwrap()],
         port: 40_000,
+        owner_name: Some("ZEPHDOWS".into()),
+        owner_addr: None,
     };
     let msg = Msg::DirectHostUp {
         generation: 1,

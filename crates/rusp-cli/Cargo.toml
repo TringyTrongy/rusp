@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 rusp-core = { workspace = true }
 rusp-tui = { workspace = true }
+rusp-direct = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 anyhow = { workspace = true }
 tracing = { workspace = true }

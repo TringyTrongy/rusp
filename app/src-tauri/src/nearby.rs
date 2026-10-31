@@ -115,9 +115,7 @@ fn take(app: &AppHandle, request: Request) {
             drop(request);
             return;
         }
-        inner.generation += 1;
-        let generation = inner.generation;
-        inner.samples.clear();
+        let generation = inner.begin();
         inner.status = Status {
             phase: Phase::Waiting,
             sending: false,
@@ -134,7 +132,7 @@ fn take(app: &AppHandle, request: Request) {
             out_dir,
             overwrite: false,
         };
-        let opts = inner.settings.options();
+        let opts = inner.options();
         let app2 = app.clone();
         inner.task = Some(tauri::async_runtime::spawn(async move {
             let sink_app = app2.clone();

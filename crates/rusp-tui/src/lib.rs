@@ -16,11 +16,13 @@ use ratatui::crossterm::event::{
     KeyEventKind, KeyModifiers,
 };
 use ratatui::crossterm::execute;
+use rusp_core::direct::DirectHandle;
+use rusp_core::events::DirectStage;
 use rusp_core::nearby::{NearbyConfig, Request, SimpleSlot};
 use rusp_core::transfer::Decision;
 use rusp_core::{
     Code, CodeStyle, Event, Incoming, NearbyMode, NearbyService, Offer, Overrides, PeerView,
-    Platform, ReceiveOptions, ReceiveSummary, SendRequest, Settings, Trust,
+    Platform, ReceiveOptions, ReceiveSummary, Reply, Route, SendRequest, Settings, Trust,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -30,11 +32,13 @@ use input::TextField;
 
 pub use rusp_core;
 
-/// Start the TUI. Blocks until the user quits.
+/// Start the TUI. Blocks until the user quits. `direct` is this device's
+/// direct-link provider, used while "Direct connection" is on.
 pub async fn run(
     settings: Settings,
     settings_path: Option<PathBuf>,
     overrides: Overrides,
+    direct: Option<DirectHandle>,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
     spawn_input_thread(tx.clone());
@@ -42,6 +46,7 @@ pub async fn run(
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let mut app = App::new(settings, settings_path, overrides, tx);
+    app.direct = direct;
     let result = app.run(&mut terminal, rx).await;
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
@@ -106,6 +111,7 @@ pub(crate) struct SettingsForm {
     pub codes: CodeStyle,
     pub name: TextField,
     pub nearby: NearbyMode,
+    pub direct: bool,
     pub sel: usize,
     pub editing: bool,
     pub message: Option<String>,
@@ -127,10 +133,11 @@ const CODE_STYLES: [CodeStyle; 8] = [
 const NEARBY_MODES: [NearbyMode; 3] = [NearbyMode::Everyone, NearbyMode::Known, NearbyMode::Off];
 
 impl SettingsForm {
-    pub const ROWS: usize = 7;
+    pub const ROWS: usize = 8;
     pub const LAN_ROW: usize = 2;
     pub const CODES_ROW: usize = 4;
     pub const NEARBY_ROW: usize = 6;
+    pub const DIRECT_ROW: usize = 7;
 
     fn new(s: &Settings) -> Self {
         Self {
@@ -141,6 +148,7 @@ impl SettingsForm {
             codes: s.code_style,
             name: TextField::new(s.device_name.clone().unwrap_or_default()),
             nearby: s.nearby,
+            direct: s.direct,
             sel: 0,
             editing: false,
             message: None,
@@ -188,8 +196,21 @@ impl SettingsForm {
             device_name: Some(rusp_core::identity::sanitize_name(&self.name.value))
                 .filter(|n| !n.is_empty()),
             nearby: self.nearby,
+            direct: self.direct,
         }
     }
+}
+
+/// The question whether this device may leave its Wi-Fi network for a
+/// faster direct link.
+pub(crate) struct Consent {
+    /// The other device.
+    pub peer: String,
+    /// About how long this device would be off its Wi-Fi.
+    pub minutes: u32,
+    /// No answer by then counts as no.
+    pub until: Instant,
+    reply: Reply,
 }
 
 pub(crate) struct Transfer {
@@ -213,6 +234,9 @@ pub(crate) struct Transfer {
     pub out_dir: PathBuf,
     pub started: Option<Instant>,
     pub elapsed: Option<Duration>,
+    /// The way the data goes, for the progress line.
+    pub route: Route,
+    pub consent: Option<Consent>,
     samples: VecDeque<(Instant, u64)>,
     task: Option<JoinHandle<()>>,
 }
@@ -238,8 +262,22 @@ impl Transfer {
             out_dir,
             started: None,
             elapsed: None,
+            route: Route::default(),
+            consent: None,
             samples: VecDeque::new(),
             task: None,
+        }
+    }
+
+    /// The question about leaving the Wi-Fi, while it is still open.
+    pub fn asking(&self) -> Option<&Consent> {
+        self.consent.as_ref().filter(|c| c.until > Instant::now())
+    }
+
+    /// Answer the question about leaving the Wi-Fi: Speed up or Not now.
+    fn answer_consent(&mut self, yes: bool) {
+        if let Some(c) = self.consent.take() {
+            c.reply.answer(yes);
         }
     }
 
@@ -256,6 +294,7 @@ impl Transfer {
     }
 
     fn on_event(&mut self, ev: Event) {
+        self.route.on_event(&ev);
         match ev {
             Event::Code { code, changed, .. } => {
                 self.code = code;
@@ -327,7 +366,33 @@ impl Transfer {
             Event::FileDone { .. } => self.files_done += 1,
             Event::Finished => {}
             Event::Peer(p) => self.peer = Some(p),
-            Event::Direct { .. } | Event::LinkChanged { .. } => {}
+            Event::DirectConsent {
+                peer_name,
+                minutes,
+                wait_secs,
+                reply,
+            } => {
+                self.consent = Some(Consent {
+                    peer: peer_name,
+                    minutes,
+                    until: Instant::now() + Duration::from_secs(wait_secs.into()),
+                    reply,
+                });
+            }
+            Event::Direct { stage, detail, .. } => {
+                // Whatever comes after the question ends it.
+                if stage != DirectStage::Asking {
+                    self.consent = None;
+                }
+                match stage {
+                    DirectStage::Failed | DirectStage::SwitchedBack => {
+                        self.log.push((true, detail))
+                    }
+                    DirectStage::Switched => self.log.push((false, detail)),
+                    _ => {}
+                }
+            }
+            Event::LinkChanged { .. } => {}
         }
     }
 
@@ -356,6 +421,8 @@ pub(crate) struct App {
     pub flash: Option<String>,
     /// Visible to devices nearby, while the Receive screen is open.
     pub nearby: Option<(NearbyService, JoinHandle<()>)>,
+    /// This device's direct-link provider, if it has one.
+    direct: Option<DirectHandle>,
     quit: bool,
 }
 
@@ -375,6 +442,7 @@ impl App {
             tick: 0,
             flash: None,
             nearby: None,
+            direct: None,
             quit: false,
         }
     }
@@ -425,7 +493,8 @@ impl App {
     }
 
     pub fn options(&self) -> rusp_core::Options {
-        self.settings.options_with(&self.overrides)
+        let opts = self.settings.options_with(&self.overrides);
+        self.settings.with_direct(opts, self.direct.as_ref())
     }
 
     async fn run(
@@ -688,6 +757,11 @@ impl App {
                         {
                             form.lan = !form.lan
                         }
+                        KeyCode::Enter | KeyCode::Char(' ')
+                            if form.sel == SettingsForm::DIRECT_ROW =>
+                        {
+                            form.direct = !form.direct
+                        }
                         KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right
                             if form.sel == SettingsForm::CODES_ROW =>
                         {
@@ -723,7 +797,17 @@ impl App {
             }
 
             Screen::Transfer(t) => {
-                if t.decision.is_some() {
+                if t.asking().is_some() {
+                    match k.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                            t.answer_consent(true)
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                            t.answer_consent(false)
+                        }
+                        _ => {}
+                    }
+                } else if t.decision.is_some() {
                     let nearby = t.peer.is_some();
                     match k.code {
                         KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -1115,6 +1199,77 @@ mod snapshots {
         // The next key is the finished screen's, not a late answer.
         a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(a.screen, Screen::Home { .. }));
+    }
+
+    #[test]
+    fn the_route_shows_and_leaving_the_wifi_is_asked_first() {
+        let mut a = app();
+        let mut t = Transfer::new(false, "482-913".into(), PathBuf::from("/home/me/Downloads"));
+        t.on_event(Event::Connected {
+            via: Via::Lan("192.168.1.20:51234".into()),
+        });
+        t.on_event(Event::Started {
+            files: 1,
+            total: 900 << 20,
+        });
+        t.on_event(Event::FileStarted {
+            index: 0,
+            path: "film.mkv".into(),
+            size: 900 << 20,
+            offset: 0,
+        });
+        let (reply, mut answer) = Reply::pair();
+        t.on_event(Event::Direct {
+            stage: DirectStage::Asking,
+            detail: String::new(),
+            reason: None,
+        });
+        assert_eq!(t.route.label().as_deref(), Some("Setting up direct link…"));
+        t.on_event(Event::DirectConsent {
+            peer_name: "Viswe's Phone".into(),
+            minutes: 1,
+            wait_secs: 30,
+            reply,
+        });
+        a.screen = Screen::Transfer(Box::new(t));
+        let shown = render(&mut a);
+        assert!(shown.contains("Speed up this transfer?"), "{shown}");
+        assert!(shown.contains("Viswe's Phone"), "{shown}");
+        println!("{shown}");
+
+        a.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(answer.try_recv(), Ok(true));
+        let Screen::Transfer(t) = &mut a.screen else {
+            panic!("left the transfer screen")
+        };
+        assert!(t.asking().is_none());
+        t.on_event(Event::LinkChanged {
+            via: Via::Direct("5 GHz".into()),
+        });
+        t.on_event(Event::Direct {
+            stage: DirectStage::Switched,
+            detail: "Switched to the direct link (5 GHz)".into(),
+            reason: None,
+        });
+        let shown = render(&mut a);
+        assert!(shown.contains("Direct link · 5 GHz"), "{shown}");
+        println!("{shown}");
+    }
+
+    #[test]
+    fn direct_row_toggles_and_saves() {
+        let mut form = SettingsForm::new(&Settings::default());
+        assert!(form.direct, "on unless turned off");
+        let mut a = app();
+        form.sel = SettingsForm::DIRECT_ROW;
+        a.screen = Screen::Settings(form);
+        a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let Screen::Settings(form) = &a.screen else {
+            panic!("left the settings")
+        };
+        assert!(!form.to_settings().direct);
+        let shown = render(&mut a);
+        assert!(shown.contains("Direct connection"), "{shown}");
     }
 
     #[test]

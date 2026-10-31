@@ -4610,6 +4610,7 @@ dependencies = [
  "ndk-context",
  "percent-encoding",
  "rusp-core",
+ "rusp-direct",
  "serde",
  "serde_json",
  "tauri",
@@ -4631,6 +4632,7 @@ dependencies = [
  "console",
  "indicatif",
  "rusp-core",
+ "rusp-direct",
  "rusp-tui",
  "tokio",
  "tracing",
@@ -4662,6 +4664,13 @@ dependencies = [
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "rusp-direct"
+version = "0.1.0"
+dependencies = [
+ "rusp-core",
 ]
 
 [[package]]
