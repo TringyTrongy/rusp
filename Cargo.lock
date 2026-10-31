@@ -4671,6 +4671,14 @@ name = "rusp-direct"
 version = "0.1.0"
 dependencies = [
  "rusp-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "windows",
+ "windows-future",
+ "zeroize",
 ]
 
 [[package]]

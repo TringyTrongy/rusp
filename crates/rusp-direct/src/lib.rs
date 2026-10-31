@@ -16,8 +16,9 @@ use rusp_core::direct::DirectHandle;
 
 #[cfg(windows)]
 mod windows;
+// `self::`, since the `windows` crate goes by the same name.
 #[cfg(windows)]
-use windows as platform;
+use self::windows as platform;
 
 #[cfg(not(windows))]
 mod platform {
@@ -31,9 +32,8 @@ mod platform {
 }
 
 /// This device's direct-link provider, or `None` where it has none: on a
-/// platform other than Windows, or a PC without a Wi-Fi adapter that does
-/// Wi-Fi Direct. Made once at start and shared by every transfer; a
-/// frontend hands it to a transfer through
+/// platform other than Windows, or a PC without Wi-Fi. Made once at start
+/// and shared by every transfer; a frontend hands it to a transfer through
 /// [`Settings::with_direct`](rusp_core::Settings::with_direct), which leaves
 /// it out while "Direct connection" is off.
 pub fn provider() -> Option<DirectHandle> {

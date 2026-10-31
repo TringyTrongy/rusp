@@ -8,3 +8,34 @@ rust-version.workspace = true
 
 [dependencies]
 rusp-core = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+zeroize = "1"
+# Wi-Fi Direct hosting through WinRT, and joining a network as a plain
+# client through the Native Wifi API.
+windows = { version = "0.62", features = [
+    "Devices_Enumeration",
+    "Devices_WiFiDirect",
+    "Foundation",
+    "Foundation_Collections",
+    "Networking",
+    "Networking_Connectivity",
+    "Networking_NetworkOperators",
+    "Security_Credentials",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinSock",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+# WinRT async operations, which `windows` uses but doesn't re-export.
+windows-future = "0.3"
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"
