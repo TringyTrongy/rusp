@@ -674,7 +674,7 @@ fn request_notification_permission(
     Ok(())
 }
 
-fn system_service<'a>(
+pub(crate) fn system_service<'a>(
     env: &mut JNIEnv<'a>,
     ctx: &JObject,
     name: &str,
@@ -690,7 +690,7 @@ fn system_service<'a>(
 }
 
 /// `Build.VERSION.SDK_INT`
-fn sdk(env: &mut JNIEnv) -> jni::errors::Result<i32> {
+pub(crate) fn sdk(env: &mut JNIEnv) -> jni::errors::Result<i32> {
     static SDK: OnceLock<i32> = OnceLock::new();
     if let Some(sdk) = SDK.get() {
         return Ok(*sdk);
@@ -704,7 +704,7 @@ fn sdk(env: &mut JNIEnv) -> jni::errors::Result<i32> {
 /// Run `f` on this thread with the application context. Unlike `with_webview`
 /// this runs right away, so start, updates and stop stay in order, and it
 /// still works if the activity is gone (Android may destroy it mid-transfer).
-fn with_env<T>(
+pub(crate) fn with_env<T>(
     what: &str,
     f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<T>,
 ) -> Option<T> {

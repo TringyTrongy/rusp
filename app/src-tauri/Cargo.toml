@@ -42,3 +42,7 @@ jni = "0.21"
 # The JVM and application context, set up by Tauri; lets the transfer service
 # be driven from any thread, even after the activity is gone.
 ndk-context = "0.1"
+# The phone's address on a Wi-Fi Direct group.
+if-addrs = "0.13"
+# Direct links wait on Wi-Fi Direct's answers.
+tokio = { workspace = true, features = ["time"] }

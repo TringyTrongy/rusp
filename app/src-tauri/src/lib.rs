@@ -1432,6 +1432,8 @@ pub fn run() {
                 .as_deref()
                 .and_then(|p| p.parent())
                 .map(PathBuf::from);
+            #[cfg(target_os = "android")]
+            direct_android::attach(handle);
             direct_recover();
             app.manage(AppState(Mutex::new(Inner {
                 settings,
