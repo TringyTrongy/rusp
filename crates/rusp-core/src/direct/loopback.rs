@@ -4,12 +4,12 @@
 //! [`LoopbackProvider`] "hosts" and "joins" every kind of network with
 //! whatever delays and failures a test asks for, and hands out `127.0.0.1`
 //! so the real [`link`](super::link) code dials over loopback. It counts the
-//! networks it brought up and tore down, and keeps the plans and passphrases
-//! it was handed so tests can look for them where they must never appear. A
-//! join that would take the device off its Wi-Fi can cut the original link,
-//! as leaving the network would. [`FaultyStream`] wraps either a direct link
-//! or the original link to throttle it, stall it without closing, kill it,
-//! or cut it on cue.
+//! networks it brought up and tore down, and keeps what it was handed: the
+//! plans and passphrases, so tests can look for them where they must never
+//! appear, and the credentials of every join. A join that would take the
+//! device off its Wi-Fi can cut the original link, as leaving the network
+//! would. [`FaultyStream`] wraps either a direct link or the original link
+//! to throttle it, stall it without closing, kill it, or cut it on cue.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -67,10 +67,15 @@ pub struct LoopbackConfig {
     pub passphrases: Arc<Mutex<Vec<Secret>>>,
     /// Every plan handed to `host` or `join`.
     pub plans: Arc<Mutex<Vec<DirectPlan>>>,
+    /// The credentials every `join` was handed.
+    pub joins: Arc<Mutex<Vec<LinkCredentials>>>,
     /// Set by a join that takes the device off its Wi-Fi network; give it
     /// the [`Fault::cut`] of the original link's streams.
     pub leaving_cuts: Option<Arc<AtomicBool>>,
     pub kind: String,
+    /// Where every network comes up.
+    pub band: Band,
+    pub freq_mhz: Option<u32>,
 }
 
 impl Default for LoopbackConfig {
@@ -86,8 +91,11 @@ impl Default for LoopbackConfig {
             teardowns: Arc::default(),
             passphrases: Arc::default(),
             plans: Arc::default(),
+            joins: Arc::default(),
             leaving_cuts: None,
             kind: "Loopback".into(),
+            band: Band::FiveGhz,
+            freq_mhz: Some(5180),
         }
     }
 }
@@ -124,8 +132,8 @@ impl LoopbackProvider {
     fn info(&self) -> LinkInfo {
         LinkInfo {
             kind: self.0.kind.clone(),
-            band: Band::FiveGhz,
-            freq_mhz: Some(5180),
+            band: self.0.band,
+            freq_mhz: self.0.freq_mhz,
         }
     }
 
@@ -189,6 +197,7 @@ impl LinkProvider for LoopbackProvider {
         creds: &LinkCredentials,
     ) -> BoxFut<'_, Result<Box<dyn JoinedLink>>> {
         self.handed(plan, creds);
+        self.0.joins.lock().unwrap().push(creds.clone());
         let mut fail = self.0.join_fail.clone();
         if plan.join_kind == JoinKind::P2pPair && creds.owner_name.is_none() {
             fail = Some("the host didn't say how to find it".into());

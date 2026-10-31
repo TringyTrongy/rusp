@@ -17,8 +17,8 @@ use rusp_core::direct::loopback::{
 };
 use rusp_core::direct::{
     Band, DirectCaps, DirectHandle, DirectPlan, FORCE_MIN_REMAINING, HostKind, JoinKind,
-    LEAVE_MIN_REMAINING, MAX_ATTEMPTS, PeerTrust, Perm, PlanContext, Secret, Side, Stage, Timeouts,
-    check_plan, consents, next_plan, select_plan, wanted,
+    LEAVE_MIN_REMAINING, LinkCredentials, MAX_ATTEMPTS, PeerTrust, Perm, PlanContext, Secret, Side,
+    Stage, Timeouts, check_plan, consents, next_plan, select_plan, wanted,
 };
 use rusp_core::events::{DirectStage, Event, EventSink, NoEvents};
 use rusp_core::protocol::{KIND_DATA, KIND_MSG, Msg, Platform};
@@ -77,6 +77,7 @@ struct Provider {
     teardowns: Arc<AtomicUsize>,
     passphrases: Arc<Mutex<Vec<Secret>>>,
     plans: Arc<Mutex<Vec<DirectPlan>>>,
+    joins: Arc<Mutex<Vec<LinkCredentials>>>,
 }
 
 impl Provider {
@@ -97,6 +98,12 @@ impl Provider {
         let plans = self.plans.lock().unwrap();
         plans.iter().map(|p| (p.host_kind, p.join_kind)).collect()
     }
+
+    /// Where this side was told to look for each network it joined.
+    fn hints(&self) -> Vec<(Band, Option<u32>)> {
+        let joins = self.joins.lock().unwrap();
+        joins.iter().map(|c| (c.band, c.freq_mhz)).collect()
+    }
 }
 
 fn provider(config: LoopbackConfig) -> Provider {
@@ -104,12 +111,14 @@ fn provider(config: LoopbackConfig) -> Provider {
     let teardowns = Arc::clone(&config.teardowns);
     let passphrases = Arc::clone(&config.passphrases);
     let plans = Arc::clone(&config.plans);
+    let joins = Arc::clone(&config.joins);
     Provider {
         handle: DirectHandle::new(LoopbackProvider::new(config)),
         networks,
         teardowns,
         passphrases,
         plans,
+        joins,
     }
 }
 
@@ -976,6 +985,7 @@ fn consent_and_plan_checks() {
     assert!(consents(&forced, false, PeerTrust::Unknown));
 
     // A plan this device can carry out and consents to passes.
+    let big = LEAVE_MIN_REMAINING;
     let plan = DirectPlan {
         generation: 1,
         host: Side::Receiver,
@@ -985,17 +995,17 @@ fn consent_and_plan_checks() {
         freq_mhz: None,
         leaves: false,
     };
-    assert!(check_plan(&plan, Side::Receiver, &base, false, PeerTrust::Code).is_ok());
+    assert!(check_plan(&plan, Side::Receiver, &base, false, PeerTrust::Code, big).is_ok());
     // The same plan from an untrusted peer with only allow_peer -> policy error.
-    assert!(check_plan(&plan, Side::Receiver, &base, false, PeerTrust::Unknown).is_err());
+    assert!(check_plan(&plan, Side::Receiver, &base, false, PeerTrust::Unknown, big).is_err());
     // A plan that asks this device to host a kind it can't -> error.
     let mut cant = plan.clone();
     cant.host_kind = HostKind::WinGroup;
-    assert!(check_plan(&cant, Side::Receiver, &base, false, PeerTrust::Code).is_err());
+    assert!(check_plan(&cant, Side::Receiver, &base, false, PeerTrust::Code, big).is_err());
     // Kinds that don't go together -> error, whoever could do each half.
     let mut mixed = plan.clone();
     mixed.join_kind = JoinKind::P2pPair;
-    assert!(check_plan(&mixed, Side::Sender, &phone(), false, PeerTrust::Code).is_err());
+    assert!(check_plan(&mixed, Side::Sender, &phone(), false, PeerTrust::Code, big).is_err());
 
     // A PC on Wi-Fi joins a phone's group only when the plan says it
     // leaves, so its user is asked; one that can't leave never does. A
@@ -1010,15 +1020,71 @@ fn consent_and_plan_checks() {
         ..station.clone()
     };
     let on_wifi = pc(Some(Band::TwoGhz), false);
-    assert!(check_plan(&station, Side::Receiver, &on_wifi, false, PeerTrust::Code).is_err());
-    assert!(check_plan(&leaving, Side::Receiver, &on_wifi, false, PeerTrust::Code).is_ok());
+    assert!(
+        check_plan(
+            &station,
+            Side::Receiver,
+            &on_wifi,
+            false,
+            PeerTrust::Code,
+            big
+        )
+        .is_err()
+    );
+    assert!(
+        check_plan(
+            &leaving,
+            Side::Receiver,
+            &on_wifi,
+            false,
+            PeerTrust::Code,
+            big
+        )
+        .is_ok()
+    );
     let stays = DirectCaps {
         can_leave: false,
         ..on_wifi.clone()
     };
-    assert!(check_plan(&leaving, Side::Receiver, &stays, false, PeerTrust::Code).is_err());
+    assert!(
+        check_plan(
+            &leaving,
+            Side::Receiver,
+            &stays,
+            false,
+            PeerTrust::Code,
+            big
+        )
+        .is_err()
+    );
     let wired = pc(None, true);
-    assert!(check_plan(&station, Side::Receiver, &wired, false, PeerTrust::Code).is_ok());
+    assert!(
+        check_plan(
+            &station,
+            Side::Receiver,
+            &wired,
+            false,
+            PeerTrust::Code,
+            big
+        )
+        .is_ok()
+    );
+    // A PC never leaves for less than it said it would, whatever the
+    // coordinator decided; a wired PC joins for anything.
+    let small = on_wifi.leave_min - 1;
+    let refused = check_plan(
+        &leaving,
+        Side::Receiver,
+        &on_wifi,
+        false,
+        PeerTrust::Code,
+        small,
+    );
+    assert_eq!(
+        refused.unwrap_err(),
+        "this device only leaves its Wi-Fi with at least 250 MB left to send"
+    );
+    assert!(check_plan(&station, Side::Receiver, &wired, false, PeerTrust::Code, 0).is_ok());
 
     // wanted() needs a trigger: neither side forces, nobody asked.
     assert!(!wanted(&base, &base, &ctx(PeerTrust::Code)));
@@ -1300,6 +1366,8 @@ struct Pc {
     /// Its side of the original link goes quiet when it leaves, instead of
     /// failing, so only the engine's own word moves the transfer.
     quiet: bool,
+    /// The phone's group comes up on 2.4 GHz, whatever the plan asked for.
+    phone_on_24: bool,
 }
 
 impl Pc {
@@ -1311,6 +1379,7 @@ impl Pc {
             host_fails: false,
             no_host: false,
             quiet: false,
+            phone_on_24: false,
         }
     }
 }
@@ -1353,7 +1422,12 @@ async fn phone_and_pc(pc_sends: bool, setup: Pc, timeouts: Timeouts) -> Moved {
     }
     pc_config.leaving_cuts = Some(Arc::clone(&cut));
     let pc = provider(pc_config);
-    let phone = provider(config());
+    let mut phone_config = config();
+    if setup.phone_on_24 {
+        phone_config.band = Band::TwoGhz;
+        phone_config.freq_mhz = Some(2437);
+    }
+    let phone = provider(phone_config);
 
     // The sender's side of the original link is throttled as usual.
     let (a, b) = tokio::io::duplex(1 << 20);
@@ -1521,6 +1595,44 @@ async fn leaving_comes_after_pairing_failed() {
         assert!(m.pc_events.switched() && m.phone_events.switched());
         assert!(m.pc_events.failed(), "the pairing failure is reported");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pc_never_leaves_its_wifi_for_a_24_ghz_group() {
+    // The phone's group could only start on 2.4 GHz, no faster than the
+    // PC's own Wi-Fi: the PC stays, after its user agreed, and hosts for the
+    // phone to pair instead.
+    for pc_sends in [false, true] {
+        let setup = Pc {
+            phone_on_24: true,
+            ..Pc::on(Band::TwoGhz, Some(true))
+        };
+        let m = phone_and_pc(pc_sends, setup, fast_timeouts()).await;
+        assert!(!m.cut, "the PC left for a 2.4 GHz group");
+        assert_eq!(m.pc_events.asked(), 1);
+        assert_eq!(m.phone.ways(), [STATION, PAIR]);
+        assert_eq!(m.pc.ways(), [PAIR], "the PC was told to join");
+        assert!(m.pc_events.switched() && m.phone_events.switched());
+        assert_eq!(
+            m.phone_events.reasons(),
+            ["the direct network could only start on 2.4 GHz"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joiner_looks_where_the_group_came_up() {
+    // The plan asked for 5 GHz and the group came up on 2.4 GHz, which a
+    // wired PC loses nothing by joining. It is told where the group is.
+    let setup = Pc {
+        wired: true,
+        phone_on_24: true,
+        ..Pc::on(Band::FiveGhz, None)
+    };
+    let m = phone_and_pc(false, setup, fast_timeouts()).await;
+    assert_eq!(m.pc.ways(), [STATION]);
+    assert_eq!(m.pc.hints(), [(Band::TwoGhz, Some(2437))]);
+    assert!(m.pc_events.switched());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1757,7 +1869,7 @@ async fn no_output_leaks_the_passphrase() {
     }
 
     // A set of credentials never prints its passphrase, in any message.
-    let creds = rusp_core::direct::LinkCredentials {
+    let creds = LinkCredentials {
         ssid: "DIRECT-ab12345678".into(),
         passphrase: Secret::new("TopSecretPass0123456789x".into()),
         band: Band::FiveGhz,

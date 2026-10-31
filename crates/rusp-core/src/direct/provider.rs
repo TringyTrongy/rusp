@@ -35,7 +35,7 @@
 //! |---|---|
 //! | The plan goes against this device's rules, or its user said no to leaving its Wi-Fi or didn't answer | `Policy` |
 //! | [`request_permission`](LinkProvider::request_permission) didn't end with the permission granted | `Permission` |
-//! | [`host`](LinkProvider::host) failed, or took longer than [`Timeouts::host`] | `Host` |
+//! | [`host`](LinkProvider::host) failed, took longer than [`Timeouts::host`], or came up on 2.4 GHz for a joiner that leaves its Wi-Fi | `Host` |
 //! | [`join`](LinkProvider::join) failed, or took longer than [`Timeouts::join`] | `Join` |
 //! | The addresses overlap another network on the device, listening failed, or no connection authenticated within [`Timeouts::link`] | `Link` |
 
@@ -76,8 +76,11 @@ pub trait LinkProvider: Send + Sync {
     ///
     /// - [`HostKind::WfdGroup`]: a group named `creds.ssid` and secured with
     ///   `creds.passphrase`, on `plan.freq_mhz` if given, else on
-    ///   `plan.band`, else on any band, and never persistent. Its local
-    ///   address is the group owner's.
+    ///   `plan.band`, else on any band, and never persistent. Not on any
+    ///   band when the plan names one and the joiner
+    ///   [leaves](DirectPlan::leaves) its network for the link: the engine
+    ///   won't use such a link on 2.4 GHz. Its local address is the group
+    ///   owner's.
     /// - [`HostKind::WinGroup`]: an autonomous group owner that accepts
     ///   every device that pairs with it until it is closed, without asking
     ///   anyone. [`HostedLink::owner`] names it the way peer discovery shows
@@ -85,7 +88,8 @@ pub trait LinkProvider: Send + Sync {
     ///   connected. `creds` may also serve as its legacy network.
     ///
     /// The link's [`info`](HostedLink::info) gives the band and channel the
-    /// network came up on, when the platform tells.
+    /// network came up on, when the platform tells; the joiner is sent
+    /// those instead of the plan's.
     ///
     /// [`HostKind::WfdGroup`]: super::HostKind::WfdGroup
     /// [`HostKind::WinGroup`]: super::HostKind::WinGroup

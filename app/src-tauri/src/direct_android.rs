@@ -15,11 +15,13 @@
 //!   `checkSelfPermission` once the prompt has given the focus back. A
 //!   refusal holds until the app starts again.
 //! - Hosting: `createGroup` with a `WifiP2pConfig.Builder` network name and
-//!   passphrase from the credentials, on the plan's frequency or else 5 GHz,
-//!   then any band if that won't start, persistent mode off. It resolves
-//!   once the group is up under that name and the phone has its address on
-//!   it, with the group's frequency in its info. A marker naming the group
-//!   is written before `createGroup`, for [`recover`].
+//!   passphrase from the credentials, on the plan's frequency, then on
+//!   5 GHz, then on any band if neither starts, persistent mode off. A group
+//!   a PC leaves its Wi-Fi for never goes to any band: its user was told
+//!   5 GHz. It resolves once the group is up under that name and the phone
+//!   has its address on it, with the group's frequency in its info. A
+//!   marker naming the group is written before `createGroup`, for
+//!   [`recover`].
 //! - Joining: `P2pJoin` connects with the same kind of config, looking on
 //!   the host's channel or band first and then everywhere; `P2pPair`
 //!   discovers peers until the credentials' owner shows up, by device
@@ -49,7 +51,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,7 +65,7 @@ use rusp_core::direct::{
 use rusp_core::{Error, Platform, Result};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
 use super::android::{sdk, system_service, with_env};
@@ -87,7 +89,7 @@ const BUSY_RETRIES: u32 = 3;
 /// How often a group coming up, or peers showing up, are looked for.
 const POLL: Duration = Duration::from_millis(300);
 /// A group asked for on the plan's channel or band gets this long to come
-/// up before it is asked for on any.
+/// up before it is asked for more widely.
 const HOST_PREFERRED: Duration = Duration::from_secs(5);
 /// A joiner looks for the group on the host's channel or band this long
 /// before it looks on all of them: the host may have had to start
@@ -109,7 +111,7 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 /// link up, taking one down, and the recovery at start. Android runs one
 /// group at a time, and a teardown running into the next attempt could
 /// cancel it.
-static OP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static OP: LazyLock<Arc<tokio::sync::Mutex<()>>> = LazyLock::new(Default::default);
 
 /// Hand over the app, for the permission prompt. Called once at start.
 pub(crate) fn attach(app: &AppHandle) {
@@ -221,14 +223,11 @@ impl LinkProvider for AndroidDirect {
         plan: &DirectPlan,
         creds: LinkCredentials,
     ) -> BoxFut<'_, Result<Box<dyn HostedLink>>> {
-        let channel = Channel::of(plan.freq_mhz, plan.band);
+        let tries = Channel::for_host(plan);
         Box::pin(async move {
-            // Dropped after `undo`, so a cancelled attempt's cleanup runs
-            // before the next attempt starts.
-            let _op = OP.lock().await;
-            let mut undo = Undo(None);
-            match host_group(&creds, channel, &mut undo).await {
-                Ok(up) => Ok(Box::new(Link { undo, up }) as Box<dyn HostedLink>),
+            let mut undo = Undo::begin().await;
+            match host_group(&creds, &tries, &mut undo).await {
+                Ok(up) => Ok(Box::new(undo.link(up)) as Box<dyn HostedLink>),
                 Err(e) => {
                     undo.run().await;
                     Err(e)
@@ -245,8 +244,7 @@ impl LinkProvider for AndroidDirect {
         let kind = plan.join_kind;
         let creds = creds.clone();
         Box::pin(async move {
-            let _op = OP.lock().await;
-            let mut undo = Undo(None);
+            let mut undo = Undo::begin().await;
             let joined = match kind {
                 JoinKind::P2pJoin => join_group(&creds, &mut undo).await,
                 JoinKind::P2pPair => pair(&creds, &mut undo).await,
@@ -255,7 +253,7 @@ impl LinkProvider for AndroidDirect {
                 )),
             };
             match joined {
-                Ok(up) => Ok(Box::new(Link { undo, up }) as Box<dyn JoinedLink>),
+                Ok(up) => Ok(Box::new(undo.link(up)) as Box<dyn JoinedLink>),
                 Err(e) => {
                     undo.run().await;
                     Err(e)
@@ -344,7 +342,7 @@ impl JoinedLink for Link {
     }
 }
 
-async fn host_group(creds: &LinkCredentials, channel: Channel, undo: &mut Undo) -> Result<Up> {
+async fn host_group(creds: &LinkCredentials, tries: &[Channel], undo: &mut Undo) -> Result<Up> {
     idle().await?;
     if let Err(e) = write_marker(&creds.ssid) {
         tracing::warn!("could not write the direct-link marker: {e}");
@@ -358,7 +356,7 @@ async fn host_group(creds: &LinkCredentials, channel: Channel, undo: &mut Undo) 
     let up = bring_up(
         "createGroup",
         creds,
-        channel,
+        tries,
         HOST_PREFERRED,
         "couldn't start a Wi-Fi Direct group",
         undo,
@@ -373,7 +371,7 @@ async fn join_group(creds: &LinkCredentials, undo: &mut Undo) -> Result<Up> {
     let up = bring_up(
         "connect",
         creds,
-        Channel::of(creds.freq_mhz, creds.band),
+        &Channel::for_join(creds),
         JOIN_HINTED,
         "couldn't join the other phone's Wi-Fi Direct group",
         undo,
@@ -384,20 +382,16 @@ async fn join_group(creds: &LinkCredentials, undo: &mut Undo) -> Result<Up> {
 }
 
 /// Ask for the group in the credentials with `method` (`createGroup` or
-/// `connect`) on `channel`, and if it isn't up there within `first`, on any
-/// channel.
+/// `connect`) on each of `tries` in turn, until it is up. Each but the last
+/// gets `first` to come up.
 async fn bring_up(
     method: &'static str,
     creds: &LinkCredentials,
-    channel: Channel,
+    tries: &[Channel],
     first: Duration,
     failed: &str,
     undo: &mut Undo,
 ) -> Result<Up> {
-    let mut tries = vec![channel];
-    if channel != Channel::Auto {
-        tries.push(Channel::Auto);
-    }
     for (i, &channel) in tries.iter().enumerate() {
         let last = i + 1 == tries.len();
         let config = Config::Group {
@@ -417,7 +411,7 @@ async fn bring_up(
         if let Some(up) = wait_up(Some(creds.ssid.as_str()), within, undo).await {
             return Ok(up);
         }
-        tracing::debug!(?channel, "no Wi-Fi Direct group there; trying any channel");
+        tracing::debug!(?channel, "no Wi-Fi Direct group there; trying further");
         // Call it off before asking again, leaving the marker.
         let off = Steps {
             group: Some(creds.ssid.clone()),
@@ -644,24 +638,48 @@ struct Steps {
 }
 
 /// Takes down what its [`Steps`] say: through [`close`](Self::close), or
-/// else when dropped, from a thread of its own.
-struct Undo(Option<Steps>);
+/// else when dropped, from a thread of its own. While its attempt runs it
+/// holds [`OP`], and an attempt dropped halfway hands it to that thread, so
+/// its teardown is done before the next attempt starts.
+struct Undo {
+    steps: Option<Steps>,
+    op: Option<OwnedMutexGuard<()>>,
+}
 
 impl Undo {
-    fn steps(&mut self) -> &mut Steps {
-        self.0.get_or_insert_default()
+    /// For an attempt, once nothing else is changing Wi-Fi Direct.
+    async fn begin() -> Undo {
+        Undo {
+            steps: None,
+            op: Some(Arc::clone(&OP).lock_owned().await),
+        }
     }
 
-    /// Take it all down now, for an attempt that failed while it holds
-    /// [`OP`].
+    fn steps(&mut self) -> &mut Steps {
+        self.steps.get_or_insert_default()
+    }
+
+    /// The attempt is up: let others change Wi-Fi Direct until the link is
+    /// taken down.
+    fn link(mut self, up: Up) -> Link {
+        self.op = None;
+        Link { undo: self, up }
+    }
+
+    /// Take it all down now, for an attempt that failed.
     async fn run(mut self) {
-        if let Some(steps) = self.0.take() {
-            let _ = tauri::async_runtime::spawn_blocking(move || take_down(steps)).await;
+        let op = self.op.take();
+        if let Some(steps) = self.steps.take() {
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                take_down(steps);
+                drop(op);
+            })
+            .await;
         }
     }
 
     fn close(mut self) -> BoxFut<'static, ()> {
-        let steps = self.0.take();
+        let steps = self.steps.take();
         Box::pin(async move {
             if let Some(steps) = steps {
                 let _ = tauri::async_runtime::spawn_blocking(move || take_down_alone(steps)).await;
@@ -672,8 +690,12 @@ impl Undo {
 
 impl Drop for Undo {
     fn drop(&mut self) {
-        if let Some(steps) = self.0.take() {
-            thread::spawn(move || take_down_alone(steps));
+        if let Some(steps) = self.steps.take() {
+            let op = self.op.take();
+            thread::spawn(move || match op {
+                Some(_op) => take_down(steps),
+                None => take_down_alone(steps),
+            });
         }
     }
 }
@@ -1032,6 +1054,33 @@ impl Channel {
             (None, Band::FiveGhz) => Channel::Band(2),
             _ => Channel::Auto,
         }
+    }
+
+    /// Where to host the group of `plan`, in turn: on its channel, on its
+    /// band, then on any. Not on any when a PC leaves its Wi-Fi for the
+    /// group: its user was told 5 GHz, and the engine won't use it on
+    /// 2.4 GHz.
+    fn for_host(plan: &DirectPlan) -> Vec<Channel> {
+        let mut tries: Vec<Channel> = plan.freq_mhz.map(Channel::Freq).into_iter().collect();
+        let band = Channel::of(None, plan.band);
+        if band != Channel::Auto {
+            tries.push(band);
+        }
+        if !plan.leaves || tries.is_empty() {
+            tries.push(Channel::Auto);
+        }
+        tries
+    }
+
+    /// Where to look for the host's group, in turn: where the host said it
+    /// is, then everywhere.
+    fn for_join(creds: &LinkCredentials) -> Vec<Channel> {
+        let hint = Channel::of(creds.freq_mhz, creds.band);
+        let mut tries = vec![hint];
+        if hint != Channel::Auto {
+            tries.push(Channel::Auto);
+        }
+        tries
     }
 }
 

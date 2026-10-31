@@ -52,10 +52,11 @@ const LEAVE_SWITCH_SECS: f64 = 10.0;
 pub enum HostKind {
     /// Android: `WifiP2pManager.createGroup` with a `WifiP2pConfig.Builder`
     /// network name and passphrase from the credentials, on the plan's
-    /// frequency or band (5 GHz, or any band if that fails), with persistent
-    /// mode off. Other Android devices fast-join it with
-    /// [`JoinKind::P2pJoin`], and plain Wi-Fi clients such as a PC join it
-    /// like an access point with [`JoinKind::Station`].
+    /// frequency or band (5 GHz, then any band if that fails, unless the
+    /// joiner leaves its Wi-Fi for it), with persistent mode off. Other
+    /// Android devices fast-join it with [`JoinKind::P2pJoin`], and plain
+    /// Wi-Fi clients such as a PC join it like an access point with
+    /// [`JoinKind::Station`].
     WfdGroup,
     /// Windows: a `WiFiDirectAdvertisementPublisher` as autonomous group
     /// owner, with a `WiFiDirectConnectionListener` that pairs devices
@@ -357,14 +358,15 @@ fn frequency(kind: HostKind, host: &DirectCaps) -> (Band, Option<u32>) {
     }
 }
 
-/// Check a plan the coordinator sent against this device's own rules.
-/// `Err` says why it goes against them.
+/// Check a plan the coordinator sent against this device's own rules, with
+/// `remaining` bytes still to send. `Err` says why it goes against them.
 pub fn check_plan(
     plan: &DirectPlan,
     me: Side,
     own: &DirectCaps,
     asked: bool,
     trust: PeerTrust,
+    remaining: u64,
 ) -> Result<(), String> {
     if !consents(own, asked, trust) {
         return Err(if trust.trusted() {
@@ -390,6 +392,12 @@ pub fn check_plan(
             }
             if !plan.leaves {
                 return Err("this device only leaves its Wi-Fi when its user agrees".into());
+            }
+            if remaining < own.leave_min {
+                return Err(format!(
+                    "this device only leaves its Wi-Fi with at least {} MB left to send",
+                    own.leave_min.div_ceil(1_000_000)
+                ));
             }
         }
     }

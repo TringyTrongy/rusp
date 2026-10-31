@@ -47,7 +47,9 @@ use super::caps::{
 };
 use super::link::{self, Channel, LinkKeys, Listeners};
 use super::provider::{BoxFut, DirectHandle, HostedLink, JoinedLink, LinkInfo, Timeouts};
-use super::{DirectCaps, DirectPlan, JoinKind, LinkCredentials, PeerTrust, Perm, Side, Stage};
+use super::{
+    Band, DirectCaps, DirectPlan, JoinKind, LinkCredentials, PeerTrust, Perm, Side, Stage,
+};
 use crate::crypto::{Frame, Frames, Role};
 use crate::error::{Error, Result};
 use crate::events::{DirectStage, Event, EventSink, Reply, Via};
@@ -403,11 +405,27 @@ impl Upgrade<'_> {
                 .map_err(|e| Failure::ours(Stage::Host, e.to_string()))?;
             let (local, info, owner) = (hosted.local_ips(), hosted.info(), hosted.owner());
             self.network.hold(generation, Net::Hosted(hosted)).await;
+            // The joiner's user was told 5 GHz, and a 2.4 GHz link is no
+            // faster than the network they would leave.
+            if plan.leaves && info.band == Band::TwoGhz {
+                return Err(Failure::ours(
+                    Stage::Host,
+                    "the direct network could only start on 2.4 GHz",
+                ));
+            }
             let listeners = listen(&local).await?;
             let (owner_name, owner_addr) = owner.map_or((None, None), |o| (Some(o.name), o.addr));
+            // Where the network came up, when the platform says, rather than
+            // where the plan asked for it: the joiner looks there first.
+            let (band, freq_mhz) = match (info.band, info.freq_mhz) {
+                (Band::Auto, None) => (creds.band, creds.freq_mhz),
+                known => known,
+            };
             let up = Msg::DirectHostUp {
                 generation,
                 creds: LinkCredentials {
+                    band,
+                    freq_mhz,
                     addrs: local.clone(),
                     port: listeners.port(),
                     owner_name,
@@ -891,7 +909,9 @@ pub(crate) async fn run_sender(
                             let refusal = if attempts >= MAX_ATTEMPTS {
                                 Some("too many attempts".to_string())
                             } else {
-                                check_plan(&plan, Side::Sender, &up.own, false, up.trust).err()
+                                let left = up.left.load(Ordering::Relaxed);
+                                check_plan(&plan, Side::Sender, &up.own, false, up.trust, left)
+                                    .err()
                             };
                             if let Some(reason) = refusal {
                                 if let Some(o) = &original_out {
