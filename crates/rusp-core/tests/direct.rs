@@ -41,6 +41,15 @@ type Channel<S> = SecureChannel<ReadHalf<S>, WriteHalf<S>>;
 // Harness
 // ---------------------------------------------------------------------------
 
+/// A place among the end-to-end transfers running at once. Their timing
+/// assumes an unoptimised cipher with a few cores to itself; more at once
+/// starve each other and throw it off.
+async fn turn() -> tokio::sync::SemaphorePermit<'static> {
+    static TURNS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    let turns = TURNS.get_or_init(|| tokio::sync::Semaphore::new(4));
+    turns.acquire().await.expect("never closed")
+}
+
 fn fast_timeouts() -> Timeouts {
     Timeouts {
         host: Duration::from_secs(2),
@@ -371,6 +380,7 @@ async fn transfer(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn migrates_mid_file_and_keeps_the_bytes() {
+    let _turn = turn().await;
     let bytes = data(BIG, 1);
     let s = provider(config());
     let r = provider(config());
@@ -407,6 +417,7 @@ async fn migrates_mid_file_and_keeps_the_bytes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_killed_direct_link_resumes_on_the_original() {
+    let _turn = turn().await;
     let bytes = data(BIG, 2);
     // The receiver's direct link dies after half a megabyte, past the switch.
     let mut rc = config();
@@ -440,6 +451,7 @@ async fn a_killed_direct_link_resumes_on_the_original() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_direct_link_falls_back() {
+    let _turn = turn().await;
     // The receiver's direct link goes quiet without ever closing, while the
     // original keeps carrying pings far more often than the stall window.
     let bytes = data(BIG, 3);
@@ -470,6 +482,7 @@ async fn a_stalled_direct_link_falls_back() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_steady_slow_direct_link_does_not_fall_back() {
+    let _turn = turn().await;
     // Slow but steady: a frame every ~16 ms, far inside the 700 ms stall
     // window, so it never counts as stalled. (Time the receiver spends
     // between frames, such as on a slow disk, is covered in session.rs.) The
@@ -513,6 +526,7 @@ async fn a_steady_slow_direct_link_does_not_fall_back() {
 // ---------------------------------------------------------------------------
 
 async fn fails_but_completes(make: impl Fn() -> LoopbackConfig) {
+    let _turn = turn().await;
     let bytes = data(BIG, 5);
     let s = provider(make());
     let r = provider(make());
@@ -573,6 +587,7 @@ async fn a_link_handshake_failure_keeps_the_transfer_on_l0() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slower_direct_link_migrates_back() {
+    let _turn = turn().await;
     let bytes = data(BIG, 6);
     // The direct link is throttled far below the original, a margin wide enough
     // that the speed check fires even on a heavily loaded CI where measured
@@ -629,6 +644,7 @@ async fn a_slower_direct_link_migrates_back() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quick_transfer_tears_a_half_built_link_down() {
+    let _turn = turn().await;
     // The host network comes up at once, but the joiner never does; the
     // un-throttled transfer finishes on L0 first, and the half-built network
     // is torn down.
@@ -664,6 +680,7 @@ async fn a_quick_transfer_tears_a_half_built_link_down() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn success_tears_down_exactly_once() {
+    let _turn = turn().await;
     let bytes = data(BIG, 8);
     let s = provider(config());
     let r = provider(config());
@@ -690,6 +707,7 @@ async fn cancel_at(
     timeouts: Timeouts,
     point: impl Fn(&Rec, &Rec) -> bool,
 ) -> (usize, usize) {
+    let _turn = turn().await;
     let s = provider(sc);
     let r = provider(rc);
     let Files {
@@ -1399,6 +1417,7 @@ struct Moved {
 /// original link that breaks when the PC leaves its Wi-Fi: on the PC's side
 /// with an error (or quietly), on the phone's by going quiet.
 async fn phone_and_pc(pc_sends: bool, setup: Pc, timeouts: Timeouts) -> Moved {
+    let _turn = turn().await;
     let bytes = data(BIG, 20);
     let cut = Arc::new(AtomicBool::new(false));
     let mut pc_config = config();
@@ -1653,6 +1672,7 @@ async fn a_wired_pc_joins_without_asking_and_keeps_the_original_link() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_peer_needs_my_own_force() {
+    let _turn = turn().await;
     // The sender forces a direct link, but the receiver only lets trusted
     // devices set one up, and this peer was never remembered.
     let bytes = data(BIG, 12);
@@ -1817,6 +1837,7 @@ impl tracing::Subscriber for Log {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_output_leaks_the_passphrase() {
+    let _turn = turn().await;
     let log = Log::get();
     let bytes = data(BIG, 10);
     let mut shown = Vec::new();
@@ -1905,6 +1926,7 @@ async fn a_v1_peer_gets_no_direct_or_migrate_messages() {
         "error",
     ];
 
+    let _turn = turn().await;
     let bytes = data(BIG, 11);
     let Files { req, src: _src, .. } = files(&bytes);
 
