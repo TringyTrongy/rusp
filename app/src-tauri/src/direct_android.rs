@@ -27,13 +27,21 @@
 //!   discovers peers until the credentials' owner shows up, by device
 //!   address or else name, then connects to its device address with
 //!   push-button WPS and group owner intent 0, not persistent where Android
-//!   allows. Both resolve once the phone has an IPv4 address on the group's
-//!   interface.
-//! - Teardown removes only a group this app made, checked by its network
-//!   name, and calls off a group or connection still forming. `BUSY`
-//!   answers to `createGroup`, `connect` and `discoverPeers` are retried a
-//!   few times, a second apart, before failing as "Wi-Fi Direct is busy
-//!   (Quick Share or another app may be using it)".
+//!   allows. Discovery that fails, or finds nothing for a few seconds, is
+//!   stopped and started again until the engine gives up. Both resolve once
+//!   the phone has an IPv4 address on the group's interface.
+//! - Every attempt starts clean: any discovery is stopped and any
+//!   connection still forming called off, since what an earlier attempt
+//!   left behind holds up the radio's scans.
+//! - Teardown, at whatever stage the attempt got to, stops discovery,
+//!   calls off a connection still forming, and removes the group once it
+//!   formed or if it shows up shortly after: only a group this app made,
+//!   checked by its network name, or for a pairing, the one that came up
+//!   since it began. A connection called off makes Android search again by
+//!   itself, so that is stopped too. `BUSY` answers to `createGroup`,
+//!   `connect` and `discoverPeers` are retried a few times, a second apart,
+//!   before failing as "Wi-Fi Direct is busy (Quick Share or another app
+//!   may be using it)".
 //!
 //! `WifiP2pManager` answers only through listener interfaces, so
 //! `DirectLink.kt` has small listener classes that hand every callback to
@@ -89,6 +97,14 @@ const ANSWER: Duration = Duration::from_secs(3);
 const BUSY_RETRIES: u32 = 3;
 /// How often a group coming up, or peers showing up, are looked for.
 const POLL: Duration = Duration::from_millis(300);
+/// A pairing joiner that hasn't found the host by then starts discovery
+/// over: one stuck behind an earlier attempt finds nothing however long it
+/// runs.
+const LOOK_AGAIN: Duration = Duration::from_secs(6);
+/// A group asked for may still come up this long after the request was
+/// called off, and Android starts searching again about this soon after a
+/// connection fails to form.
+const SETTLE: Duration = Duration::from_secs(1);
 /// A group asked for on the plan's channel or band gets this long to come
 /// up before it is asked for more widely.
 const HOST_PREFERRED: Duration = Duration::from_secs(5);
@@ -346,6 +362,7 @@ impl JoinedLink for Link {
 }
 
 async fn host_group(creds: &LinkCredentials, tries: &[Channel], undo: &mut Undo) -> Result<Up> {
+    fresh().await;
     idle().await?;
     if let Err(e) = write_marker(&creds.ssid) {
         tracing::warn!("could not write the direct-link marker: {e}");
@@ -370,6 +387,7 @@ async fn host_group(creds: &LinkCredentials, tries: &[Channel], undo: &mut Undo)
 }
 
 async fn join_group(creds: &LinkCredentials, undo: &mut Undo) -> Result<Up> {
+    fresh().await;
     idle().await?;
     let up = bring_up(
         "connect",
@@ -402,14 +420,21 @@ async fn bring_up(
             passphrase: creds.passphrase.expose(),
             channel,
         };
-        match act(method, Some(&config)).await {
-            Ok(()) => {}
-            Err(reason) if last || reason == Some(BUSY) => return Err(refused(reason, failed)),
-            Err(_) => continue,
-        }
+        // Marked before asking: an attempt dropped while it waits for the
+        // answer still calls the group off.
         let steps = undo.steps();
         steps.group = Some(creds.ssid.clone());
         steps.connecting = true;
+        match act(method, Some(&config)).await {
+            Ok(()) => {}
+            Err(reason) => {
+                undo.steps().connecting = false;
+                if last || reason == Some(BUSY) {
+                    return Err(refused(reason, failed));
+                }
+                continue;
+            }
+        }
         let within = (!last).then_some(first);
         if let Some(up) = wait_up(Some(creds.ssid.as_str()), within, undo).await {
             return Ok(up);
@@ -448,32 +473,24 @@ async fn pair(creds: &LinkCredentials, undo: &mut Undo) -> Result<Up> {
             "turn on Location to pair over Wi-Fi Direct".into(),
         ));
     }
+    fresh().await;
     idle().await?;
-    act("discoverPeers", None).await.map_err(|reason| {
-        refused(
-            reason,
-            "couldn't look for the other device over Wi-Fi Direct",
-        )
-    })?;
-    undo.steps().discovering = true;
-    let (addr, by) = loop {
-        if let Some(found) = find(&peers().await, creds) {
-            break found;
-        }
-        sleep(POLL).await;
-    };
+    let (addr, by) = look_for(creds, undo).await?;
     tracing::debug!(%addr, ?by, "found the other device among Wi-Fi Direct peers");
-    act("connect", Some(&Config::Pair { addr: &addr }))
-        .await
-        .map_err(|reason| {
-            refused(
-                reason,
-                "couldn't pair with the other device over Wi-Fi Direct",
-            )
-        })?;
-    undo.steps().connecting = true;
     // The group's name isn't known in advance; whichever comes up is the
     // PC's, since none was up before.
+    let steps = undo.steps();
+    steps.any_group = true;
+    steps.connecting = true;
+    if let Err(reason) = act("connect", Some(&Config::Pair { addr: &addr })).await {
+        let steps = undo.steps();
+        steps.any_group = false;
+        steps.connecting = false;
+        return Err(refused(
+            reason,
+            "couldn't pair with the other device over Wi-Fi Direct",
+        ));
+    }
     let up = wait_up(None, None, undo).await.ok_or_else(|| {
         Error::Input("couldn't pair with the other device over Wi-Fi Direct".into())
     })?;
@@ -495,6 +512,51 @@ async fn idle() -> Result<()> {
     }
 }
 
+/// Stop any discovery and call off any connection still forming, so an
+/// attempt starts clean. `BUSY` only means there was nothing to stop.
+async fn fresh() {
+    call("stopPeerDiscovery", None).await;
+    call("cancelConnect", None).await;
+}
+
+/// Discover peers until the host shows up, starting discovery over when it
+/// fails or finds nothing for [`LOOK_AGAIN`]. The engine bounds the wait.
+async fn look_for(creds: &LinkCredentials, undo: &mut Undo) -> Result<(String, FoundBy)> {
+    let mut round = 0u32;
+    loop {
+        round += 1;
+        // Marked before asking, like a connection.
+        undo.steps().discovering = true;
+        match act("discoverPeers", None).await {
+            Ok(()) => {
+                let until = Instant::now() + LOOK_AGAIN;
+                while Instant::now() < until {
+                    if let Some(found) = find(&peers().await, creds) {
+                        return Ok(found);
+                    }
+                    sleep(POLL).await;
+                }
+                tracing::debug!(round, "the other device didn't show up; looking again");
+            }
+            Err(reason @ Some(UNSUPPORTED)) => {
+                return Err(refused(
+                    reason,
+                    "couldn't look for the other device over Wi-Fi Direct",
+                ));
+            }
+            Err(reason) => {
+                tracing::debug!(
+                    round,
+                    answer = said(reason),
+                    "discovery didn't start; trying again"
+                );
+                sleep(POLL).await;
+            }
+        }
+        call("stopPeerDiscovery", None).await;
+    }
+}
+
 /// Wait until a group is up and this phone has an IPv4 address on it: the
 /// group named `name`, or without one, whichever comes up. Gives up after
 /// `within`, if given and the group hasn't shown up by then; the engine
@@ -502,8 +564,22 @@ async fn idle() -> Result<()> {
 async fn wait_up(name: Option<&str>, within: Option<Duration>, undo: &mut Undo) -> Option<Up> {
     let start = Instant::now();
     let mut seen = false;
+    // What requestGroupInfo said last, to log only changes.
+    let mut last: Option<Option<String>> = None;
     loop {
-        if let Some(Some(group)) = group().await
+        let reported = group().await;
+        let now = reported
+            .as_ref()
+            .map(|g| g.as_ref().map(|g| g.name.clone()));
+        if now != last {
+            tracing::debug!(
+                group = ?now,
+                ms = start.elapsed().as_millis() as u64,
+                "requestGroupInfo"
+            );
+            last = now;
+        }
+        if let Some(Some(group)) = reported
             && name.is_none_or(|name| name == group.name)
         {
             if !seen {
@@ -650,12 +726,17 @@ fn group_blocking() -> Option<Option<Group>> {
 // Taking links down
 // ---------------------------------------------------------------------------
 
-/// What a link has set up so far, so that it all comes down.
+/// What a link has set up so far, so that it all comes down. Each is set
+/// before the request it stands for, so an attempt dropped while it waits
+/// for the answer still undoes it.
 #[derive(Default)]
 struct Steps {
     /// The group by its network name, once known. Only a group by this name
     /// is ever removed.
     group: Option<String>,
+    /// Pairing: the group's name isn't known until it is up, and whichever
+    /// comes up is this attempt's.
+    any_group: bool,
     /// A group or a connection was asked for and may still be forming.
     connecting: bool,
     /// Peer discovery is running.
@@ -741,27 +822,58 @@ fn take_down_alone(steps: Steps) {
 }
 
 /// Stop what `steps` started, and remove the group they name if it is the
-/// current one. Blocks, since it also runs where nothing async does.
+/// current one or comes up shortly. Blocks, since it also runs where
+/// nothing async does, and returns once Wi-Fi Direct answered every call.
 fn take_down(steps: Steps) {
+    let start = Instant::now();
     if steps.discovering {
         act_blocking("stopPeerDiscovery");
     }
     // Answers BUSY when nothing is forming.
-    if steps.connecting {
+    let called_off = steps.connecting && act_blocking("cancelConnect") == Some(ACCEPTED);
+    let gone = remove_group(&steps, steps.connecting && !called_off);
+    if called_off {
+        // A connection that failed to form sets Android searching again by
+        // itself, which holds up the next attempt's scans.
+        thread::sleep(SETTLE);
+        act_blocking("stopPeerDiscovery");
         act_blocking("cancelConnect");
     }
-    let Some(name) = steps.group else {
-        return;
-    };
-    let gone = match group_blocking() {
-        Some(Some(group)) if group.name == name => remove_blocking(),
-        // None, or another app's.
-        Some(_) => true,
-        None => false,
-    };
     // A group that may still be up keeps its marker, for the next start.
-    if steps.marker && gone {
-        clear_marker(&name);
+    if let Some(name) = &steps.group
+        && steps.marker
+        && gone
+    {
+        clear_marker(name);
+    }
+    tracing::debug!(
+        group = ?steps.group,
+        called_off,
+        gone,
+        ms = start.elapsed().as_millis() as u64,
+        "took Wi-Fi Direct down"
+    );
+}
+
+/// Remove this attempt's group if it is up, after waiting up to [`SETTLE`]
+/// for one that may still be `forming`. `false` when it may still be up.
+fn remove_group(steps: &Steps, forming: bool) -> bool {
+    if steps.group.is_none() && !steps.any_group {
+        return true;
+    }
+    let by = Instant::now() + if forming { SETTLE } else { Duration::ZERO };
+    loop {
+        match group_blocking() {
+            Some(Some(group)) if steps.group.as_ref().is_none_or(|name| *name == group.name) => {
+                tracing::debug!(name = %group.name, "removing the Wi-Fi Direct group");
+                return remove_blocking();
+            }
+            // Another app's.
+            Some(Some(_)) => return true,
+            Some(None) if Instant::now() < by => thread::sleep(POLL),
+            Some(None) => return true,
+            None => return false,
+        }
     }
 }
 
@@ -1146,21 +1258,7 @@ async fn act(
 ) -> std::result::Result<(), Option<i32>> {
     let mut retries = 0;
     loop {
-        let started = Instant::now();
-        let Some(mut listener) = start(method, config) else {
-            tracing::debug!(method, "Wi-Fi Direct call failed");
-            return Err(None);
-        };
-        let answer = listener.next(ANSWER).await.map(|event| event.code);
-        tracing::debug!(
-            method,
-            config = %config.map(Config::describe).unwrap_or_default(),
-            answer = said(answer),
-            code = ?answer,
-            ms = started.elapsed().as_millis() as u64,
-            "Wi-Fi Direct call"
-        );
-        match answer {
+        match call(method, config).await {
             Some(ACCEPTED) => return Ok(()),
             Some(BUSY) if retries < BUSY_RETRIES => {
                 retries += 1;
@@ -1171,20 +1269,35 @@ async fn act(
     }
 }
 
-/// [`act`] once, for teardown: the answer, if any.
+/// Run `method` once: the answer, or `None` when there was none.
+async fn call(method: &'static str, config: Option<&Config<'_>>) -> Option<i32> {
+    let started = Instant::now();
+    let answer = match start(method, config) {
+        Some(mut listener) => listener.next(ANSWER).await.map(|event| event.code),
+        None => None,
+    };
+    logged(method, config, answer, started);
+    answer
+}
+
+/// [`call`] for teardown, which blocks.
 fn act_blocking(method: &'static str) -> Option<i32> {
     let started = Instant::now();
-    let answer = start(method, None)?
-        .next_blocking(ANSWER)
-        .map(|event| event.code);
+    let answer = start(method, None).and_then(|mut l| l.next_blocking(ANSWER).map(|e| e.code));
+    logged(method, None, answer, started);
+    answer
+}
+
+/// Log a call, its answer and how long that took.
+fn logged(method: &str, config: Option<&Config<'_>>, answer: Option<i32>, started: Instant) {
     tracing::debug!(
         method,
+        config = %config.map(Config::describe).unwrap_or_default(),
         answer = said(answer),
         code = ?answer,
         ms = started.elapsed().as_millis() as u64,
         "Wi-Fi Direct call"
     );
-    answer
 }
 
 /// An `ActionListener` answer, for the log.

@@ -264,17 +264,27 @@ fn aborted(error: Option<WiFiDirectError>) -> &'static str {
 }
 
 /// Take connection requests until the group comes down, keeping each
-/// device that connected.
+/// device that connected. Aborted when the group comes down: whatever
+/// pairing or connecting is under way is cancelled then (see [`within`]).
 async fn admit_all(
     mut incoming: mpsc::UnboundedReceiver<WiFiDirectConnectionRequest>,
     devices: Arc<Mutex<Vec<WiFiDirectDevice>>>,
 ) {
     while let Some(request) = incoming.recv().await {
-        match admit(&request).await {
+        let request = Closing(request);
+        match admit(&request.0).await {
             Ok(device) => devices.lock().unwrap().push(device),
             Err(e) => tracing::debug!("a Wi-Fi Direct device couldn't connect: {e}"),
         }
-        let _ = request.Close();
+    }
+}
+
+/// A connection request, closed once it is dealt with or given up on.
+struct Closing(WiFiDirectConnectionRequest);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
     }
 }
 
@@ -295,7 +305,7 @@ async fn admit(request: &WiFiDirectConnectionRequest) -> windows::core::Result<W
     match connect(&id).await {
         Err(e) if paired => {
             // A pairing left from a session where the two had the other
-            // roles: start it over.
+            // roles, or from an attempt cancelled halfway: start it over.
             tracing::debug!("connecting a paired Wi-Fi Direct device failed ({e}); pairing again");
             let _ = within(PAIR_LIMIT, pairing.UnpairAsync()?).await;
             pair(&pairing).await?;
@@ -331,6 +341,10 @@ async fn pair(pairing: &DeviceInformationPairing) -> windows::core::Result<()> {
             args.ok()?.Accept()
         },
     ))?;
+    // Removed however pairing ends, the group coming down included.
+    let _handler = Unregister(|| {
+        let _ = custom.RemovePairingRequested(token);
+    });
     let paired = WiFiDirectConnectionParameters::new().and_then(|params| {
         params.SetGroupOwnerIntent(15)?;
         let settings: IDevicePairingSettings = params.cast()?;
@@ -344,7 +358,6 @@ async fn pair(pairing: &DeviceInformationPairing) -> windows::core::Result<()> {
         Ok(op) => within(PAIR_LIMIT, op).await,
         Err(e) => Err(e),
     };
-    let _ = custom.RemovePairingRequested(token);
     match result.and_then(|r| r.Status()) {
         Ok(status) => tracing::debug!(?status, "Wi-Fi Direct pairing"),
         Err(e) => tracing::debug!("Wi-Fi Direct pairing failed: {e}"),
@@ -352,18 +365,42 @@ async fn pair(pairing: &DeviceInformationPairing) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Await a WinRT operation for at most `limit`, cancelling it after that.
+/// Runs its closure when dropped.
+struct Unregister<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Unregister<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Await a WinRT operation for at most `limit`. It is cancelled after
+/// that, or when the wait is dropped first, as when the group comes down
+/// in the middle of pairing: left running, it could leave the device half
+/// paired.
 async fn within<T: RuntimeType + 'static>(
     limit: Duration,
     op: IAsyncOperation<T>,
 ) -> windows::core::Result<T> {
+    let mut pending = Pending(&op, true);
     match timeout(limit, op.clone()).await {
-        Ok(result) => result,
-        Err(_) => {
-            let _ = op.Cancel();
-            Err(windows::core::Error::from_hresult(
-                ERROR_TIMEOUT.to_hresult(),
-            ))
+        Ok(result) => {
+            pending.1 = false;
+            result
+        }
+        Err(_) => Err(windows::core::Error::from_hresult(
+            ERROR_TIMEOUT.to_hresult(),
+        )),
+    }
+}
+
+/// A WinRT operation, cancelled when dropped while it still runs.
+struct Pending<'a, T: RuntimeType + 'static>(&'a IAsyncOperation<T>, bool);
+
+impl<T: RuntimeType + 'static> Drop for Pending<'_, T> {
+    fn drop(&mut self) {
+        if self.1 {
+            let _ = self.0.Cancel();
         }
     }
 }
