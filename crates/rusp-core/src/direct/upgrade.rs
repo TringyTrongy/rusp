@@ -193,6 +193,8 @@ impl Inbox {
 struct Mailbox {
     generation: u32,
     tx: mpsc::Sender<Msg>,
+    /// The other side's `DirectFailed` for this attempt, once posted.
+    failed: Option<Msg>,
 }
 
 impl Mailbox {
@@ -203,12 +205,26 @@ impl Mailbox {
             rx,
             early: VecDeque::new(),
         };
-        (Mailbox { generation, tx }, inbox)
+        let mailbox = Mailbox {
+            generation,
+            tx,
+            failed: None,
+        };
+        (mailbox, inbox)
+    }
+
+    /// Why the other side gave up on this attempt, if it said so: for a new
+    /// plan that replaces the attempt before it has read that. `peer` names
+    /// the other device.
+    fn given_up(&self, peer: &str) -> Option<Failure> {
+        self.failed
+            .as_ref()
+            .and_then(|m| gave_up(m, self.generation, peer))
     }
 
     /// Hand `m` on, cut down to what an attempt uses, if it is about this
     /// attempt and there is room for it.
-    fn post(&self, mut m: Msg) {
+    fn post(&mut self, mut m: Msg) {
         match &mut m {
             Msg::DirectHostUp { generation, creds } if *generation == self.generation => {
                 creds.addrs.truncate(link::CANDIDATES);
@@ -235,6 +251,9 @@ impl Mailbox {
             } if *generation == self.generation => *reason = peer_reason(reason),
             Msg::DirectAgreed { generation } if *generation == self.generation => {}
             _ => return,
+        }
+        if matches!(m, Msg::DirectFailed { .. }) {
+            self.failed = Some(m.clone());
         }
         let _ = self.tx.try_send(m);
     }
@@ -1122,8 +1141,24 @@ pub(crate) async fn run_sender(
                                 "following the receiver's direct plan"
                             );
                             // A new plan replaces one still being set up.
-                            attempt = None;
+                            let replaced = attempt.take().is_some();
                             up.network.close(None).await;
+                            // The receiver's word on why it gave up on that one
+                            // can come in just before the new plan, too late for
+                            // the attempt to read it: say why here instead.
+                            if replaced
+                                && let Some(old) = &mailbox
+                                && let Some(f) = old.given_up(&up.peer_label())
+                            {
+                                tracing::info!(
+                                    generation = old.generation,
+                                    stage = ?f.stage,
+                                    theirs = true,
+                                    "no direct link: {}",
+                                    f.reason
+                                );
+                                up.unavailable(&f.reason);
+                            }
                             attempts += 1;
                             if attempts == 1 {
                                 up.emit(DirectStage::Planning, "Setting up a direct link");
@@ -1139,7 +1174,7 @@ pub(crate) async fn run_sender(
                         | Msg::DirectJoined { .. }
                         | Msg::DirectFailed { .. }
                         | Msg::DirectAgreed { .. })) => {
-                            if let Some(mailbox) = &mailbox {
+                            if let Some(mailbox) = &mut mailbox {
                                 mailbox.post(m);
                             }
                         }
@@ -1376,7 +1411,7 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
                     | Msg::DirectJoined { .. }
                     | Msg::DirectFailed { .. }
                     | Msg::DirectAgreed { .. }) => {
-                        if let Some(mailbox) = &mailbox {
+                        if let Some(mailbox) = &mut mailbox {
                             mailbox.post(m);
                         }
                     }
@@ -1485,7 +1520,7 @@ mod tests {
             stage: Stage::Link,
             reason,
         };
-        let (posts, mut inbox) = Mailbox::new(2);
+        let (mut posts, mut inbox) = Mailbox::new(2);
         posts.post(failed(1, "an earlier attempt".into()));
         posts.post(Msg::Ping);
         for _ in 0..100 {
@@ -1516,13 +1551,21 @@ mod tests {
             inbox.keep(m);
         }
         assert_eq!(inbox.early.len(), INBOX);
+        assert!(
+            posts.given_up("ZEPHDOWS").is_none(),
+            "not about this attempt"
+        );
 
-        let (posts, mut inbox) = Mailbox::new(1);
+        let (mut posts, mut inbox) = Mailbox::new(1);
         posts.post(failed(1, "x".repeat(1 << 20)));
         let Ok(Msg::DirectFailed { reason, .. }) = inbox.rx.try_recv() else {
             panic!("the failure was dropped")
         };
         assert!(reason.chars().count() <= REASON_MAX + 1);
+        // Kept, cut down, for a plan that replaces the attempt.
+        let kept = posts.given_up("ZEPHDOWS").expect("the failure is kept");
+        assert!(kept.theirs);
+        assert!(kept.reason.chars().count() <= "the other device: ".len() + REASON_MAX + 1);
     }
 
     #[test]
@@ -1568,7 +1611,7 @@ mod tests {
 
     #[test]
     fn a_host_name_that_cant_be_one_is_dropped() {
-        let (posts, mut inbox) = Mailbox::new(1);
+        let (mut posts, mut inbox) = Mailbox::new(1);
         let creds = LinkCredentials {
             ssid: "DIRECT-ab12345678".into(),
             passphrase: super::super::Secret::new("p".repeat(24)),
