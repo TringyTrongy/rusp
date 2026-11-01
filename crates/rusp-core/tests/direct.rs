@@ -1582,7 +1582,7 @@ async fn not_now_pairs_instead() {
         assert_eq!(m.pc_events.reasons(), ["you chose Not now"]);
         assert_eq!(
             m.phone_events.reasons(),
-            ["the other device's user chose Not now"]
+            ["the other computer chose Not now"]
         );
     }
 }
@@ -1599,6 +1599,10 @@ async fn nobody_answering_counts_as_not_now() {
     assert_eq!(m.pc.ways(), [PAIR]);
     assert!(m.pc_events.switched());
     assert_eq!(m.pc_events.reasons(), ["nobody answered in time"]);
+    assert_eq!(
+        m.phone_events.reasons(),
+        ["no answer on the other computer"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

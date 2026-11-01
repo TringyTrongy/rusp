@@ -66,9 +66,12 @@ const NAME_MAX: usize = 64;
 /// Messages from the other side an attempt holds at most. A step waits for
 /// one at a time, so anything past this is a peer misbehaving.
 const INBOX: usize = 4;
-/// What a joiner tells the host when its user didn't agree to leave its
-/// Wi-Fi, or didn't answer.
+/// What a joiner tells the host when its user chose Not now about leaving
+/// its Wi-Fi. Builds from before [`UNANSWERED`] also say it when nobody
+/// answered.
 const DECLINED: &str = "declined";
+/// What a joiner tells the host when nobody answered in time.
+const UNANSWERED: &str = "unanswered";
 
 enum Net {
     Hosted(Box<dyn HostedLink>),
@@ -158,10 +161,15 @@ impl Failure {
         }
     }
 
-    /// This device's user didn't agree to leave its Wi-Fi.
-    fn declined(reason: &str) -> Failure {
+    /// This device's user didn't agree to leave its Wi-Fi: `said` no, or
+    /// nobody answered.
+    fn declined(said: Option<bool>) -> Failure {
+        let (reason, told) = match said {
+            Some(_) => ("you chose Not now", DECLINED),
+            None => ("nobody answered in time", UNANSWERED),
+        };
         Failure {
-            told: Some(DECLINED),
+            told: Some(told),
             ..Failure::ours(Stage::Policy, reason)
         }
     }
@@ -250,8 +258,9 @@ pub(crate) struct Upgrade<'a> {
     pub left: &'a AtomicU64,
     pub events: &'a dyn EventSink,
     pub network: &'a DirectSession,
-    /// What this device's user said to leaving its Wi-Fi, once asked.
-    pub answered: std::sync::Mutex<Option<bool>>,
+    /// What this device's user said to leaving its Wi-Fi, once asked:
+    /// `Some(None)` when nobody answered.
+    pub answered: std::sync::Mutex<Option<Option<bool>>>,
 }
 
 type Attempt<'u> =
@@ -439,7 +448,18 @@ impl Upgrade<'_> {
                 };
                 let wait = self.timeouts.consent + self.timeouts.link;
                 self.wait(Stage::Policy, wait, generation, inbox, deadline, agreed)
-                    .await?;
+                    .await
+                    .map_err(|f| {
+                        // Not even the joiner saying nobody answered got here.
+                        if !f.theirs && f.reason == timed_out(Stage::Policy) {
+                            Failure::ours(
+                                Stage::Policy,
+                                format!("no answer on {}", self.peer_label()),
+                            )
+                        } else {
+                            f
+                        }
+                    })?;
                 tracing::info!(
                     generation,
                     "the other device's user agreed to leave its Wi-Fi"
@@ -687,11 +707,11 @@ impl Upgrade<'_> {
             return Ok(());
         }
         let earlier = *self.answered.lock().unwrap();
-        if let Some(yes) = earlier {
-            tracing::debug!(generation, yes, "leaving the Wi-Fi was answered earlier");
+        if let Some(said) = earlier {
+            tracing::debug!(generation, ?said, "leaving the Wi-Fi was asked earlier");
         }
         let said = match earlier {
-            Some(yes) => Some(yes),
+            Some(said) => said,
             None => {
                 let (reply, answer) = Reply::pair();
                 let wait = self.timeouts.consent;
@@ -729,7 +749,7 @@ impl Upgrade<'_> {
                     Err(f) if !f.theirs => None,
                     Err(f) => {
                         tracing::info!(generation, "gave up asking: {}", f.reason);
-                        *self.answered.lock().unwrap() = Some(false);
+                        *self.answered.lock().unwrap() = Some(None);
                         return Err(f);
                     }
                 };
@@ -739,7 +759,7 @@ impl Upgrade<'_> {
                         tracing::info!(generation, "asked to leave the Wi-Fi: no answer in time")
                     }
                 }
-                *self.answered.lock().unwrap() = Some(said == Some(true));
+                *self.answered.lock().unwrap() = Some(said);
                 said
             }
         };
@@ -751,8 +771,7 @@ impl Upgrade<'_> {
                 );
                 Ok(())
             }
-            Some(false) => Err(Failure::declined("you chose Not now")),
-            None => Err(Failure::declined("nobody answered in time")),
+            said => Err(Failure::declined(said)),
         }
     }
 
@@ -776,7 +795,7 @@ impl Upgrade<'_> {
                 }
                 m = inbox.rx.recv() => match m {
                     Some(m) => {
-                        if let Some(f) = gave_up(&m, generation) {
+                        if let Some(f) = gave_up(&m, generation, &self.peer_label()) {
                             return Err(f);
                         }
                         inbox.keep(m);
@@ -808,7 +827,7 @@ impl Upgrade<'_> {
                 Ok(None) => return Err(Failure::ours(stage, "the transfer ended")),
                 Err(_) => return Err(Failure::ours(stage, timed_out(stage))),
             };
-            if let Some(f) = gave_up(&m, generation) {
+            if let Some(f) = gave_up(&m, generation, &self.peer_label()) {
                 return Err(f);
             }
             match want(&m) {
@@ -847,8 +866,9 @@ fn link_failure(e: Error) -> Failure {
     Failure::ours(Stage::Link, e.to_string())
 }
 
-/// The other side's `DirectFailed` for attempt `generation`, if that is what `m` is.
-fn gave_up(m: &Msg, generation: u32) -> Option<Failure> {
+/// The other side's `DirectFailed` for attempt `generation`, if that is
+/// what `m` is. `peer` names the other device.
+fn gave_up(m: &Msg, generation: u32, peer: &str) -> Option<Failure> {
     match m {
         Msg::DirectFailed {
             generation: g,
@@ -856,10 +876,10 @@ fn gave_up(m: &Msg, generation: u32) -> Option<Failure> {
             reason,
         } if *g == generation => Some(Failure {
             stage: *stage,
-            reason: if *stage == Stage::Policy && reason == DECLINED {
-                "the other device's user chose Not now".into()
-            } else {
-                format!("the other device: {reason}")
+            reason: match (*stage, reason.as_str()) {
+                (Stage::Policy, DECLINED) => format!("{peer} chose Not now"),
+                (Stage::Policy, UNANSWERED) => format!("no answer on {peer}"),
+                _ => format!("the other device: {reason}"),
             },
             told: None,
             theirs: true,
@@ -1510,6 +1530,47 @@ mod tests {
             panic!("the failure was dropped")
         };
         assert!(reason.chars().count() <= REASON_MAX + 1);
+    }
+
+    #[test]
+    fn not_now_and_no_answer_read_apart() {
+        let failed = |stage, reason: &str| Msg::DirectFailed {
+            generation: 3,
+            stage,
+            reason: reason.into(),
+        };
+        let reason = |m: Msg| gave_up(&m, 3, "ZEPHDOWS").map(|f| f.reason);
+        assert_eq!(
+            reason(failed(Stage::Policy, DECLINED)).as_deref(),
+            Some("ZEPHDOWS chose Not now")
+        );
+        assert_eq!(
+            reason(failed(Stage::Policy, UNANSWERED)).as_deref(),
+            Some("no answer on ZEPHDOWS")
+        );
+        assert_eq!(
+            reason(failed(Stage::Join, UNANSWERED)).as_deref(),
+            Some("the other device: unanswered")
+        );
+        assert_eq!(reason(Msg::DirectAgreed { generation: 3 }), None);
+        let other = Msg::DirectFailed {
+            generation: 2,
+            stage: Stage::Policy,
+            reason: DECLINED.into(),
+        };
+        assert_eq!(reason(other), None);
+
+        // What this side shows, and what it tells the other.
+        let no = Failure::declined(Some(false));
+        assert_eq!(
+            (no.reason.as_str(), no.told),
+            ("you chose Not now", Some(DECLINED))
+        );
+        let none = Failure::declined(None);
+        assert_eq!(
+            (none.reason.as_str(), none.told),
+            ("nobody answered in time", Some(UNANSWERED))
+        );
     }
 
     #[test]
