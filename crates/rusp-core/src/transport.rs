@@ -8,6 +8,7 @@
 //! sender hangs up without starting the key exchange, which would spend the
 //! code, and draws another.
 
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -21,10 +22,10 @@ use crate::direct::{DirectHandle, Timeouts};
 use crate::error::{Error, Result};
 use crate::events::{Event, EventSink, Via};
 use crate::relay::Reservation;
-use crate::util::normalize_relay;
+use crate::util::{Redacted, normalize_relay};
 use crate::{lan, relay};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Options {
     /// `host:port` of a relay. `None` = local network only.
     pub relay: Option<String>,
@@ -55,6 +56,21 @@ impl Default for Options {
             direct: None,
             timeouts: Timeouts::default(),
         }
+    }
+}
+
+impl fmt::Debug for Options {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Options")
+            .field("relay", &self.relay)
+            .field("relay_password", &Redacted(&self.relay_password))
+            .field("lan", &self.lan)
+            .field("discovery_port", &self.discovery_port)
+            .field("lan_search", &self.lan_search)
+            .field("peer_timeout", &self.peer_timeout)
+            .field("direct", &self.direct)
+            .field("timeouts", &self.timeouts)
+            .finish()
     }
 }
 

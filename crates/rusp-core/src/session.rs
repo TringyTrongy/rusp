@@ -813,6 +813,7 @@ impl FrameSource {
     }
 
     fn lose_standby(&mut self) {
+        tracing::info!("the original link stopped answering on standby");
         self.standby = None;
         self.report(Report::StandbyLost);
     }
@@ -829,6 +830,12 @@ impl FrameSource {
         drop(dead);
         self.stall_by = None;
         let at = place.position();
+        tracing::info!(
+            generation,
+            index = at.index,
+            offset = at.offset,
+            "the direct link failed ({cause}); carrying on over the original link"
+        );
         self.active
             .out
             .send_msg(&Msg::ResumeAt {
@@ -851,6 +858,7 @@ impl FrameSource {
     /// the direct link that is ready, or that the attempt under way brings
     /// up, and tell the sender where; without one, fail as before.
     async fn fall_forward(&mut self, place: Place, cause: Error) -> Result<()> {
+        tracing::info!("the original link broke ({cause}); looking for a direct link to carry on");
         self.report(Report::OriginalLost);
         let next = match self.upcoming.take() {
             Some(next) => next,
@@ -865,7 +873,10 @@ impl FrameSource {
                         out,
                     }
                 }
-                None => return Err(cause),
+                None => {
+                    tracing::info!("no direct link to carry on over");
+                    return Err(cause);
+                }
             },
         };
         let generation = next.generation;
@@ -878,6 +889,12 @@ impl FrameSource {
         self.standby = None;
         self.stall_by = None;
         let at = place.position();
+        tracing::info!(
+            generation,
+            index = at.index,
+            offset = at.offset,
+            "carrying on over the direct link"
+        );
         self.active
             .out
             .send_msg(&Msg::ResumeAt {
@@ -901,6 +918,11 @@ impl FrameSource {
         if self.watch.is_none() {
             return Err(Msg::Migrate { to }.unexpected());
         }
+        tracing::debug!(
+            from = self.active.generation,
+            to,
+            "the sender moves the transfer"
+        );
         if to == 0 {
             if self.active.generation == 0 {
                 return Err(Error::protocol(
@@ -1218,6 +1240,12 @@ impl FrameSink {
         if s.resumed.contains(&generation) {
             return Ok(());
         }
+        tracing::debug!(
+            generation,
+            index = at.index,
+            offset = at.offset,
+            "the receiver carries on from here"
+        );
         if generation == 0 {
             if self.active.generation == 0 {
                 let Some((generation, out)) = take_ready(s, agreed) else {
@@ -1260,6 +1288,7 @@ impl FrameSink {
     /// original link, and wait for where to carry on.
     async fn link_lost(&mut self, error: Error) -> std::result::Result<(), Stop> {
         let generation = self.active.generation;
+        tracing::info!(generation, "writing to the direct link failed: {error}");
         let Some(original) = self.original.take() else {
             return Err(error.into());
         };
@@ -1304,6 +1333,7 @@ impl FrameSink {
     /// transfer over, and the receiver says where to carry on there. Without
     /// one the transfer fails as it would have.
     async fn lose_original(&mut self, error: Error) -> std::result::Result<(), Stop> {
+        tracing::info!("the original link broke ({error}); waiting for a direct link to carry on");
         let agreed = self.agreed;
         let s = self.steer.as_mut().expect("only steered sinks lose links");
         let by = Instant::now() + s.timeouts.upgrade + s.timeouts.consent;
@@ -1330,6 +1360,7 @@ impl FrameSink {
                 Some(Ctl::Finished) | None => return Err(error.into()),
             }
         };
+        tracing::info!(generation, "carrying on over the direct link");
         self.active = Active { generation, out };
         self.original = None;
         s.lost = Some(0);
@@ -1390,6 +1421,12 @@ impl FrameSink {
         out: Outgoing,
         at: Position,
     ) -> std::result::Result<(), Stop> {
+        tracing::info!(
+            generation,
+            index = at.index,
+            offset = at.offset,
+            "moving the transfer onto the direct link"
+        );
         let migrate = self.active.out.message(&Msg::Migrate { to: generation })?;
         let s = self.steer.as_mut().expect("checked by the caller");
         s.moving = Some((generation, out.clone()));
@@ -1417,6 +1454,12 @@ impl FrameSink {
     /// The direct link turned out slower than the original: go back to it.
     async fn migrate_back(&mut self, at: Position) -> std::result::Result<(), Stop> {
         let generation = self.active.generation;
+        tracing::info!(
+            generation,
+            index = at.index,
+            offset = at.offset,
+            "moving the transfer back onto the original link"
+        );
         let migrate = self.active.out.message(&Msg::Migrate { to: 0 })?;
         self.write(migrate).await?;
         let Some(original) = self.original.take() else {
@@ -1536,7 +1579,10 @@ impl Speed {
             (Some((t0, b0)), Some((t1, b1))) if t1.duration_since(*t0) >= self.window / 2 => {
                 (b1 - b0) as f64 / t1.duration_since(*t0).as_secs_f64()
             }
-            _ => return,
+            _ => {
+                tracing::debug!("too little history for a speed check");
+                return;
+            }
         };
         self.switched = Some((now, written, rate));
         self.samples.clear();
@@ -1549,6 +1595,11 @@ impl Speed {
             return false;
         };
         let direct = (written - w) as f64 / now.duration_since(t).as_secs_f64();
+        tracing::info!(
+            direct_bps = direct as u64,
+            original_bps = before as u64,
+            "speed check"
+        );
         direct < before * SLOWER
     }
 

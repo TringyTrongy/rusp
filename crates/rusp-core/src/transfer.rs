@@ -429,6 +429,14 @@ pub async fn send_session(
 
     let left = AtomicU64::new(0);
     let resumed: u64 = resume.iter().flatten().map(|r| r.offset).sum();
+    tracing::info!(
+        features = ?agreed,
+        direct = direct_on(opts, agreed),
+        files = req.files.len(),
+        bytes = req.total_size(),
+        resumed,
+        "the receiver accepted"
+    );
     let mut progress = Progress::new(events, req.files.iter().map(|f| f.size))
         .tracking(&left, req.total_size().saturating_sub(resumed));
     let network = DirectSession::default();
@@ -866,6 +874,13 @@ where
     .await?;
     tx.flush().await?;
     tx.agree(agreed);
+    tracing::info!(
+        features = ?agreed,
+        direct = direct_on(opts, agreed),
+        files = offer.files.len(),
+        bytes = offer.total_size(),
+        "accepted the offer"
+    );
     for d in &rel.1 {
         tokio::fs::create_dir_all(ropts.out_dir.join(d)).await?;
     }

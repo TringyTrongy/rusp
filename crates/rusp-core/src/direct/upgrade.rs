@@ -84,8 +84,8 @@ pub(crate) struct DirectSession(Mutex<Option<(u32, Net)>>);
 impl DirectSession {
     async fn hold(&self, generation: u32, net: Net) {
         let old = self.0.lock().await.replace((generation, net));
-        if let Some((_, old)) = old {
-            close_net(old).await;
+        if let Some((generation, old)) = old {
+            close_net(generation, old).await;
         }
     }
 
@@ -105,20 +105,36 @@ impl DirectSession {
                 _ => None,
             }
         };
-        if let Some((_, net)) = net {
-            close_net(net).await;
+        if let Some((generation, net)) = net {
+            close_net(generation, net).await;
         }
     }
 }
 
-async fn close_net(net: Net) {
-    let closing = match net {
-        Net::Hosted(h) => h.close(),
-        Net::Joined(j) => j.close(),
+async fn close_net(generation: u32, net: Net) {
+    let started = Instant::now();
+    let (closing, kind) = match net {
+        Net::Hosted(h) => (h.close(), "hosted"),
+        Net::Joined(j) => (j.close(), "joined"),
     };
-    if timeout(CLOSE_LIMIT, closing).await.is_err() {
-        tracing::debug!("the direct network took too long to come down");
+    match timeout(CLOSE_LIMIT, closing).await {
+        Ok(()) => tracing::debug!(
+            generation,
+            kind,
+            ms = ms(started),
+            "the direct network came down"
+        ),
+        Err(_) => tracing::info!(
+            generation,
+            kind,
+            "the direct network took too long to come down"
+        ),
     }
+}
+
+/// Milliseconds since `start`, for the log.
+fn ms(start: Instant) -> u64 {
+    start.elapsed().as_millis() as u64
 }
 
 /// Why an attempt failed.
@@ -303,8 +319,30 @@ impl Upgrade<'_> {
             receiver_asked: false,
         };
         let next = next_plan(&self.peer, &self.own, &ctx, tried);
-        if next.is_none() && tried.is_empty() && wanted(&self.peer, &self.own, &ctx) {
-            self.unavailable(&why_not(&self.peer, &self.own));
+        match &next {
+            Some(plan) => tracing::info!(
+                generation = plan.generation,
+                host = ?plan.host,
+                host_kind = ?plan.host_kind,
+                join_kind = ?plan.join_kind,
+                band = ?plan.band,
+                freq_mhz = ?plan.freq_mhz,
+                leaves = plan.leaves,
+                remaining = ctx.remaining,
+                sender_asked,
+                tried = tried.len(),
+                "direct plan chosen"
+            ),
+            None if tried.is_empty() && wanted(&self.peer, &self.own, &ctx) => {
+                let why = why_not(&self.peer, &self.own);
+                tracing::info!("no direct plan: {why}");
+                self.unavailable(&why);
+            }
+            None => tracing::debug!(
+                tried = tried.len(),
+                remaining = ctx.remaining,
+                "no other direct plan"
+            ),
         }
         next
     }
@@ -333,7 +371,13 @@ impl Upgrade<'_> {
             // The original link may have gone with a network this device left.
             let _ = timeout(self.timeouts.link, original.send_msg(&told)).await;
         }
-        tracing::debug!(generation, stage = ?failure.stage, "no direct link: {}", failure.reason);
+        tracing::info!(
+            generation,
+            stage = ?failure.stage,
+            theirs = failure.theirs,
+            "no direct link: {}",
+            failure.reason
+        );
         self.unavailable(&failure.reason);
         (generation, Err(failure.stage))
     }
@@ -347,6 +391,14 @@ impl Upgrade<'_> {
     ) -> std::result::Result<Established, Failure> {
         let generation = plan.generation;
         let hosting = plan.host == self.side;
+        tracing::info!(
+            generation,
+            hosting,
+            host_kind = ?plan.host_kind,
+            join_kind = ?plan.join_kind,
+            leaves = plan.leaves,
+            "setting up a direct link"
+        );
         if self.own.perm == Perm::Askable {
             self.emit(
                 DirectStage::Permission,
@@ -356,6 +408,7 @@ impl Upgrade<'_> {
             let perm = self
                 .step(Stage::Permission, None, generation, inbox, deadline, ask)
                 .await?;
+            tracing::info!(generation, ?perm, "asked for the Wi-Fi Direct permission");
             if !matches!(perm, Perm::Granted | Perm::NotNeeded) {
                 return Err(Failure::ours(
                     Stage::Permission,
@@ -376,6 +429,10 @@ impl Upgrade<'_> {
                 let wait = self.timeouts.consent + self.timeouts.link;
                 self.wait(Stage::Policy, wait, generation, inbox, deadline, agreed)
                     .await?;
+                tracing::info!(
+                    generation,
+                    "the other device's user agreed to leave its Wi-Fi"
+                );
             } else {
                 self.agree(generation, inbox, deadline).await?;
                 original
@@ -391,6 +448,8 @@ impl Upgrade<'_> {
         let (local, info, listeners, peers, connect_within) = if hosting {
             self.emit(DirectStage::Hosting, "Starting a Wi-Fi Direct network");
             let creds = LinkCredentials::generate(plan);
+            let started = Instant::now();
+            tracing::info!(generation, kind = ?plan.host_kind, "starting the direct network");
             let host = self.provider.0.host(plan, creds.clone());
             let hosted = self
                 .step(
@@ -414,6 +473,16 @@ impl Upgrade<'_> {
                 ));
             }
             let listeners = listen(&local).await?;
+            tracing::info!(
+                generation,
+                ips = ?local,
+                band = ?info.band,
+                freq_mhz = ?info.freq_mhz,
+                owner = ?owner,
+                port = listeners.port(),
+                ms = ms(started),
+                "the direct network is up"
+            );
             let (owner_name, owner_addr) = owner.map_or((None, None), |o| (Some(o.name), o.addr));
             // Where the network came up, when the platform says, rather than
             // where the plan asked for it: the joiner looks there first.
@@ -455,6 +524,7 @@ impl Upgrade<'_> {
                         },
                     )
                     .await?;
+                tracing::debug!(generation, ips = ?addrs, port, "the joiner is on the network");
                 for ip in self.network.peer_ips().await {
                     if !addrs.contains(&ip) {
                         addrs.push(ip);
@@ -488,6 +558,17 @@ impl Upgrade<'_> {
                     _ => "Joining the other device's Wi-Fi Direct network",
                 },
             );
+            let started = Instant::now();
+            tracing::info!(
+                generation,
+                kind = ?plan.join_kind,
+                ssid = %creds.ssid,
+                band = ?creds.band,
+                freq_mhz = ?creds.freq_mhz,
+                owner_name = ?creds.owner_name,
+                owner_addr = ?creds.owner_addr,
+                "joining the direct network"
+            );
             let join = self.provider.0.join(plan, &creds);
             let joined = self
                 .step(
@@ -501,6 +582,14 @@ impl Upgrade<'_> {
                 .await?
                 .map_err(|e| Failure::ours(Stage::Join, e.to_string()))?;
             let (local, info) = (joined.local_ips(), joined.info());
+            tracing::info!(
+                generation,
+                ips = ?local,
+                band = ?info.band,
+                freq_mhz = ?info.freq_mhz,
+                ms = ms(started),
+                "joined the direct network"
+            );
             self.network.hold(generation, Net::Joined(joined)).await;
             let listeners = listen(&local).await?;
             if !joiner_dials {
@@ -519,6 +608,8 @@ impl Upgrade<'_> {
         };
 
         self.emit(DirectStage::Connecting, "Connecting over the direct link");
+        let started = Instant::now();
+        tracing::debug!(generation, peers = ?peers, "connecting over the direct network");
         let role = match self.side {
             Side::Sender => Role::Sender,
             Side::Receiver => Role::Receiver,
@@ -544,6 +635,11 @@ impl Upgrade<'_> {
             )
             .await?
             .map_err(link_failure)?;
+        tracing::info!(
+            generation,
+            ms = ms(started),
+            "the direct link authenticated"
+        );
         Ok(Established {
             ch,
             info,
@@ -561,21 +657,32 @@ impl Upgrade<'_> {
         deadline: Instant,
     ) -> std::result::Result<(), Failure> {
         if self.own.wired {
+            tracing::debug!(generation, "not asking: this device's Wi-Fi is idle");
             return Ok(());
         }
         let earlier = *self.answered.lock().unwrap();
+        if let Some(yes) = earlier {
+            tracing::debug!(generation, yes, "leaving the Wi-Fi was answered earlier");
+        }
         let said = match earlier {
             Some(yes) => Some(yes),
             None => {
                 let (reply, answer) = Reply::pair();
                 let wait = self.timeouts.consent;
+                let minutes = minutes_off_wifi(self.left.load(Ordering::Relaxed));
+                tracing::info!(
+                    generation,
+                    minutes,
+                    wait_secs = wait.as_secs(),
+                    "asking to leave the Wi-Fi"
+                );
                 self.emit(
                     DirectStage::Asking,
                     "Asking whether this device may leave its Wi-Fi for a faster link",
                 );
                 self.events.emit(Event::DirectConsent {
                     peer_name: self.peer_label(),
-                    minutes: minutes_off_wifi(self.left.load(Ordering::Relaxed)),
+                    minutes,
                     wait_secs: wait.as_secs_f64().ceil() as u32,
                     reply,
                 });
@@ -595,10 +702,17 @@ impl Upgrade<'_> {
                     Ok(Err(_)) => None,
                     Err(f) if !f.theirs => None,
                     Err(f) => {
+                        tracing::info!(generation, "gave up asking: {}", f.reason);
                         *self.answered.lock().unwrap() = Some(false);
                         return Err(f);
                     }
                 };
+                match said {
+                    Some(yes) => tracing::info!(generation, yes, "asked to leave the Wi-Fi"),
+                    None => {
+                        tracing::info!(generation, "asked to leave the Wi-Fi: no answer in time")
+                    }
+                }
                 *self.answered.lock().unwrap() = Some(said == Some(true));
                 said
             }
@@ -841,6 +955,9 @@ pub(crate) async fn run_sender(
     let mut stranded: Option<Error> = None;
     // The link the speed check left: flushed, then its network torn down.
     let mut leaving: Option<(u32, BoxFut<'static, ()>)> = None;
+    if let Some(up) = up {
+        tracing::debug!(own = ?up.own, peer = ?up.peer, "direct-link capabilities");
+    }
 
     loop {
         let alive = original.is_some();
@@ -850,6 +967,7 @@ pub(crate) async fn run_sender(
             biased;
             r = reports.recv() => match r {
                 Some(Report::Switched) => {
+                    tracing::info!("the transfer moved onto the direct link");
                     on_direct = true;
                     standby_seen = Instant::now();
                     next_ping = standby_seen + timeouts.ping;
@@ -858,6 +976,7 @@ pub(crate) async fn run_sender(
                     }
                 }
                 Some(Report::MovedOn) => {
+                    tracing::info!("the transfer carries on over the direct link alone");
                     on_direct = true;
                     original = None;
                     original_out = None;
@@ -866,6 +985,10 @@ pub(crate) async fn run_sender(
                     }
                 }
                 Some(Report::SwitchedBack { generation, out }) => {
+                    tracing::info!(
+                        generation,
+                        "back on the original link: the direct link was slower"
+                    );
                     on_direct = false;
                     if let Some(up) = up {
                         back_events(events, &up.original_via, true);
@@ -879,6 +1002,10 @@ pub(crate) async fn run_sender(
                     })));
                 }
                 Some(Report::FellBack(generation)) => {
+                    tracing::info!(
+                        generation,
+                        "back on the original link: the direct link stopped working"
+                    );
                     on_direct = false;
                     direct = None;
                     if let Some(up) = up {
@@ -914,6 +1041,10 @@ pub(crate) async fn run_sender(
                                     .err()
                             };
                             if let Some(reason) = refusal {
+                                tracing::info!(
+                                    generation,
+                                    "refused the receiver's direct plan: {reason}"
+                                );
                                 if let Some(o) = &original_out {
                                     let _ = o.send_msg(&Msg::DirectFailed {
                                         generation,
@@ -924,6 +1055,16 @@ pub(crate) async fn run_sender(
                                 up.unavailable(&reason);
                                 continue;
                             }
+                            tracing::info!(
+                                generation,
+                                host = ?plan.host,
+                                host_kind = ?plan.host_kind,
+                                join_kind = ?plan.join_kind,
+                                band = ?plan.band,
+                                freq_mhz = ?plan.freq_mhz,
+                                leaves = plan.leaves,
+                                "following the receiver's direct plan"
+                            );
                             // A new plan replaces one still being set up.
                             attempt = None;
                             up.network.close(None).await;
@@ -960,6 +1101,11 @@ pub(crate) async fn run_sender(
                     }
                 }
                 Err(error) => {
+                    tracing::info!(
+                        on_direct,
+                        setting_up = attempt.is_some(),
+                        "the original link broke: {error}"
+                    );
                     original = None;
                     if on_direct {
                         original_out = None;
@@ -1000,6 +1146,7 @@ pub(crate) async fn run_sender(
                         }
                     },
                     Err(error) => {
+                        tracing::info!(generation, "the direct link closed: {error}");
                         direct = None;
                         if leaving.as_ref().is_some_and(|(g, _)| *g == generation) {
                             // The receiver closed the link it moved away from.
@@ -1029,6 +1176,11 @@ pub(crate) async fn run_sender(
                             let _ = ctl.send(Ctl::Lost { generation: 0, error });
                         }
                         let via = Via::Direct(est.info.to_string());
+                        tracing::info!(
+                            generation,
+                            left = est.left,
+                            "the direct link is ready: {via}"
+                        );
                         let link = Link::new(est.ch, via.clone());
                         let (frames, out) = link.into_parts();
                         out.agree(agreed);
@@ -1050,6 +1202,7 @@ pub(crate) async fn run_sender(
                 }
             }
             () = until(quiet_at) => {
+                tracing::info!("the original link stopped answering");
                 original = None;
                 original_out = None;
                 let _ = ctl.send(Ctl::StandbyLost);
@@ -1120,6 +1273,7 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
     let mut direct_via: Option<Via> = None;
     let mut on_direct = false;
     let mut next_ping = Instant::now();
+    tracing::debug!(own = ?up.own, peer = ?up.peer, "direct-link capabilities");
 
     loop {
         if look
@@ -1146,6 +1300,7 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
             r = reports.recv() => match r {
                 Some(Report::Msg(m)) => match *m {
                     Msg::DirectAsk if tried.is_empty() && !sender_asked => {
+                        tracing::info!("the sender asked to speed the transfer up");
                         sender_asked = true;
                         look = true;
                     }
@@ -1159,7 +1314,12 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
                     }
                     _ => {}
                 },
-                Some(Report::Switched | Report::MovedOn) => {
+                Some(r @ (Report::Switched | Report::MovedOn)) => {
+                    if matches!(r, Report::MovedOn) {
+                        tracing::info!("the transfer carries on over the direct link alone");
+                    } else {
+                        tracing::info!("the transfer moved onto the direct link");
+                    }
                     on_direct = true;
                     next_ping = Instant::now() + up.timeouts.ping;
                     if let Some(via) = &direct_via {
@@ -1167,20 +1327,30 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
                     }
                 }
                 Some(Report::SwitchedBack { generation, .. }) => {
+                    tracing::info!(
+                        generation,
+                        "back on the original link: the direct link was slower"
+                    );
                     on_direct = false;
                     up.network.close(Some(generation)).await;
                     back_events(up.events, &up.original_via, true);
                 }
                 Some(Report::FellBack(generation)) => {
+                    tracing::info!(
+                        generation,
+                        "back on the original link: the direct link stopped working"
+                    );
                     on_direct = false;
                     up.network.close(Some(generation)).await;
                     back_events(up.events, &up.original_via, false);
                 }
                 Some(Report::StandbyLost) => {
+                    tracing::info!("the original link stopped answering");
                     original_out = None;
                     standby_lost_event(up.events);
                 }
                 Some(Report::OriginalLost) => {
+                    tracing::info!(setting_up = attempt.is_some(), "the original link broke");
                     original_out = None;
                     if attempt.is_none() {
                         ready = None;
@@ -1194,6 +1364,11 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
                 match r {
                     (generation, Ok(est)) => {
                         let via = Via::Direct(est.info.to_string());
+                        tracing::info!(
+                            generation,
+                            left = est.left,
+                            "the direct link is ready: {via}"
+                        );
                         let link = Link::new(est.ch, via.clone());
                         let out = link.outgoing().clone();
                         out.agree(up.agreed);

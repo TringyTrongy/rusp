@@ -1,6 +1,19 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+
+/// A password as `Debug` shows it: whether there is one, never what it is.
+pub(crate) struct Redacted<'a>(pub &'a Option<String>);
+
+impl fmt::Debug for Redacted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0 {
+            Some(_) => "Some(<redacted>)",
+            None => "None",
+        })
+    }
+}
 
 const RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",

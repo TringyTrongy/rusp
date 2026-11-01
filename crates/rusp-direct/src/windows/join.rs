@@ -91,8 +91,17 @@ pub(super) fn join(creds: LinkCredentials) -> BoxFut<'static, Result<Box<dyn Joi
             Zeroizing::new(profile.encode_utf16().chain([0]).collect());
         let start = Instant::now();
         let mut last: Option<Instant> = None;
+        tracing::info!(
+            ssid = %creds.ssid,
+            freq_mhz = ?creds.freq_mhz,
+            "joining the other device's Wi-Fi network"
+        );
         let local = loop {
             if last.is_none_or(|t| t.elapsed() >= RETRY_AFTER && stuck(&wlan, &guid, &creds.ssid)) {
+                tracing::debug!(
+                    retry = last.is_some(),
+                    "connecting to the other device's Wi-Fi network"
+                );
                 wlan.scan(&guid, &creds.ssid);
                 wlan.connect_temporary(&guid, &profile, &creds.ssid)
                     .map_err(|e| {
@@ -119,7 +128,12 @@ pub(super) fn join(creds: LinkCredentials) -> BoxFut<'static, Result<Box<dyn Joi
             band: freq_mhz.map_or(creds.band, wlan::band),
             freq_mhz,
         };
-        tracing::debug!(%local, ?info, "joined the other device's Wi-Fi network");
+        tracing::info!(
+            %local,
+            ?info,
+            ms = start.elapsed().as_millis() as u64,
+            "joined the other device's Wi-Fi network"
+        );
         Ok(Box::new(Station { leave, local, info }) as Box<dyn JoinedLink>)
     })
 }
@@ -322,8 +336,16 @@ impl Leave {
             return;
         }
         if self.switched {
+            let started = std::time::Instant::now();
             match Wlan::open() {
-                Ok(wlan) => go_back(&wlan, &self.marker, true),
+                Ok(wlan) => {
+                    go_back(&wlan, &self.marker, true);
+                    tracing::info!(
+                        previous = ?self.marker.previous,
+                        ms = started.elapsed().as_millis() as u64,
+                        "left the other device's Wi-Fi network"
+                    );
+                }
                 Err(e) => {
                     // The marker stays for the next start.
                     tracing::debug!(guid = ?self.guid, "can't put the Wi-Fi network back: {e}");

@@ -77,6 +77,7 @@ const LOST: jint = 4;
 /// `ActionListener`: the request was accepted. Anything else is the reason
 /// it wasn't.
 const ACCEPTED: i32 = -1;
+const ERROR: i32 = 0;
 const UNSUPPORTED: i32 = 1;
 const BUSY: i32 = 2;
 /// `PeerListListener`: the list is complete.
@@ -269,9 +270,11 @@ impl LinkProvider for AndroidDirect {
             }
             // Not shown (Rusp isn't on screen): ask again next time.
             let Some(activity) = prompt().await else {
+                tracing::info!("the Wi-Fi Direct permission prompt couldn't show");
                 return Perm::Denied;
             };
             let perm = answer(&activity).await;
+            tracing::info!(?perm, "the Wi-Fi Direct permission prompt was answered");
             if perm != Perm::Granted {
                 REFUSED.store(true, Ordering::Relaxed);
             }
@@ -362,7 +365,7 @@ async fn host_group(creds: &LinkCredentials, tries: &[Channel], undo: &mut Undo)
         undo,
     )
     .await?;
-    tracing::debug!(ip = %up.ip, freq = ?up.freq, "hosting a Wi-Fi Direct group");
+    tracing::info!(ip = %up.ip, freq = ?up.freq, "hosting a Wi-Fi Direct group");
     Ok(up)
 }
 
@@ -377,7 +380,7 @@ async fn join_group(creds: &LinkCredentials, undo: &mut Undo) -> Result<Up> {
         undo,
     )
     .await?;
-    tracing::debug!(ip = %up.ip, freq = ?up.freq, "joined a Wi-Fi Direct group");
+    tracing::info!(ip = %up.ip, freq = ?up.freq, "joined a Wi-Fi Direct group");
     Ok(up)
 }
 
@@ -453,12 +456,13 @@ async fn pair(creds: &LinkCredentials, undo: &mut Undo) -> Result<Up> {
         )
     })?;
     undo.steps().discovering = true;
-    let addr = loop {
-        if let Some(addr) = find(&peers().await, creds) {
-            break addr;
+    let (addr, by) = loop {
+        if let Some(found) = find(&peers().await, creds) {
+            break found;
         }
         sleep(POLL).await;
     };
+    tracing::debug!(%addr, ?by, "found the other device among Wi-Fi Direct peers");
     act("connect", Some(&Config::Pair { addr: &addr }))
         .await
         .map_err(|reason| {
@@ -477,7 +481,7 @@ async fn pair(creds: &LinkCredentials, undo: &mut Undo) -> Result<Up> {
     if act("stopPeerDiscovery", None).await.is_ok() {
         undo.steps().discovering = false;
     }
-    tracing::debug!(ip = %up.ip, freq = ?up.freq, "paired over Wi-Fi Direct");
+    tracing::info!(ip = %up.ip, freq = ?up.freq, ?by, "paired over Wi-Fi Direct");
     Ok(up)
 }
 
@@ -502,6 +506,15 @@ async fn wait_up(name: Option<&str>, within: Option<Duration>, undo: &mut Undo) 
         if let Some(Some(group)) = group().await
             && name.is_none_or(|name| name == group.name)
         {
+            if !seen {
+                tracing::debug!(
+                    name = %group.name,
+                    iface = ?group.iface,
+                    freq = ?group.freq,
+                    ms = start.elapsed().as_millis() as u64,
+                    "the Wi-Fi Direct group is up"
+                );
+            }
             // From here on, this is the group to take down.
             seen = true;
             undo.steps().group = Some(group.name.clone());
@@ -540,20 +553,29 @@ struct Peer {
     addr: String,
 }
 
+/// How the host was told apart from the other peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoundBy {
+    Address,
+    Name,
+}
+
 /// The host's device address among `peers`: found by its address when the
 /// credentials give one, else by its name.
-fn find(peers: &[Peer], creds: &LinkCredentials) -> Option<String> {
+fn find(peers: &[Peer], creds: &LinkCredentials) -> Option<(String, FoundBy)> {
     let by_addr = creds
         .owner_addr
         .as_deref()
-        .and_then(|addr| peers.iter().find(|p| p.addr.eq_ignore_ascii_case(addr)));
+        .and_then(|addr| peers.iter().find(|p| p.addr.eq_ignore_ascii_case(addr)))
+        .map(|p| (p.addr.clone(), FoundBy::Address));
     let by_name = || {
         creds
             .owner_name
             .as_deref()
             .and_then(|name| peers.iter().find(|p| p.name.eq_ignore_ascii_case(name)))
+            .map(|p| (p.addr.clone(), FoundBy::Name))
     };
-    by_addr.or_else(by_name).map(|p| p.addr.clone())
+    by_addr.or_else(by_name)
 }
 
 async fn peers() -> Vec<Peer> {
@@ -569,14 +591,19 @@ async fn peers() -> Vec<Peer> {
         return Vec::new();
     };
     let mut peers = Vec::new();
+    // With `WifiP2pDevice.status`: 0 connected, 1 invited, 2 failed, 3
+    // available, 4 unavailable.
+    let mut seen = Vec::new();
     while let Some(event) = listener.next(ANSWER).await {
         if event.code == END_OF_PEERS {
             break;
         }
         if let (Some(name), Some(addr)) = (event.a, event.b) {
+            seen.push(format!("{name} {addr} status {}", event.code));
             peers.push(Peer { name, addr });
         }
     }
+    tracing::debug!(peers = ?seen, "requestPeers");
     peers
 }
 
@@ -649,9 +676,16 @@ struct Undo {
 impl Undo {
     /// For an attempt, once nothing else is changing Wi-Fi Direct.
     async fn begin() -> Undo {
+        let op = match Arc::clone(&OP).try_lock_owned() {
+            Ok(op) => op,
+            Err(_) => {
+                tracing::debug!("waiting for an earlier Wi-Fi Direct change to finish");
+                Arc::clone(&OP).lock_owned().await
+            }
+        };
         Undo {
             steps: None,
-            op: Some(Arc::clone(&OP).lock_owned().await),
+            op: Some(op),
         }
     }
 
@@ -960,6 +994,7 @@ pub extern "system" fn Java_dev_rusp_app_DirectLink_onEvent<'l>(
     b: JString<'l>,
 ) {
     if kind == LOST {
+        tracing::info!("the Wi-Fi Direct framework dropped its channel");
         if let Ok(mut p2p) = P2P.lock()
             && p2p.as_ref().is_some_and(|p2p| p2p.lost == token)
         {
@@ -1037,6 +1072,16 @@ enum Config<'c> {
     Pair { addr: &'c str },
 }
 
+impl Config<'_> {
+    /// What the config asks for, without its passphrase, for the log.
+    fn describe(&self) -> String {
+        match self {
+            Config::Group { ssid, channel, .. } => format!("{ssid} on {channel:?}"),
+            Config::Pair { addr } => format!("push button with {addr}"),
+        }
+    }
+}
+
 /// Where a group runs, or where a joiner looks for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Channel {
@@ -1101,8 +1146,21 @@ async fn act(
 ) -> std::result::Result<(), Option<i32>> {
     let mut retries = 0;
     loop {
-        let mut listener = start(method, config).ok_or(None)?;
-        match listener.next(ANSWER).await.map(|event| event.code) {
+        let started = Instant::now();
+        let Some(mut listener) = start(method, config) else {
+            tracing::debug!(method, "Wi-Fi Direct call failed");
+            return Err(None);
+        };
+        let answer = listener.next(ANSWER).await.map(|event| event.code);
+        tracing::debug!(
+            method,
+            config = %config.map(Config::describe).unwrap_or_default(),
+            answer = said(answer),
+            code = ?answer,
+            ms = started.elapsed().as_millis() as u64,
+            "Wi-Fi Direct call"
+        );
+        match answer {
             Some(ACCEPTED) => return Ok(()),
             Some(BUSY) if retries < BUSY_RETRIES => {
                 retries += 1;
@@ -1115,9 +1173,30 @@ async fn act(
 
 /// [`act`] once, for teardown: the answer, if any.
 fn act_blocking(method: &'static str) -> Option<i32> {
-    start(method, None)?
+    let started = Instant::now();
+    let answer = start(method, None)?
         .next_blocking(ANSWER)
-        .map(|event| event.code)
+        .map(|event| event.code);
+    tracing::debug!(
+        method,
+        answer = said(answer),
+        code = ?answer,
+        ms = started.elapsed().as_millis() as u64,
+        "Wi-Fi Direct call"
+    );
+    answer
+}
+
+/// An `ActionListener` answer, for the log.
+fn said(answer: Option<i32>) -> &'static str {
+    match answer {
+        Some(ACCEPTED) => "accepted",
+        Some(ERROR) => "error",
+        Some(UNSUPPORTED) => "unsupported",
+        Some(BUSY) => "busy",
+        Some(_) => "refused",
+        None => "no answer",
+    }
 }
 
 /// What to tell people when Wi-Fi Direct turned a request down.

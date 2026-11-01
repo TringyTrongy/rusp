@@ -93,8 +93,10 @@ impl Group {
             move |_: Ref<WiFiDirectAdvertisementPublisher>,
                   args: Ref<WiFiDirectAdvertisementPublisherStatusChangedEventArgs>| {
                 let args = args.ok()?;
-                if args.Status()? == WiFiDirectAdvertisementPublisherStatus::Aborted {
-                    *seen.lock().unwrap() = Some(args.Error()?);
+                let (status, error) = (args.Status()?, args.Error()?);
+                tracing::debug!(?status, ?error, "Wi-Fi Direct publisher status changed");
+                if status == WiFiDirectAdvertisementPublisherStatus::Aborted {
+                    *seen.lock().unwrap() = Some(error);
                 }
                 Ok(())
             },
@@ -105,6 +107,7 @@ impl Group {
         let request_token = listener.ConnectionRequested(&TypedEventHandler::new(
             move |_: Ref<WiFiDirectConnectionListener>,
                   args: Ref<WiFiDirectConnectionRequestedEventArgs>| {
+                tracing::debug!("Wi-Fi Direct connection requested");
                 let _ = requests.send(args.ok()?.GetConnectionRequest()?);
                 Ok(())
             },
@@ -126,6 +129,7 @@ impl Group {
             owner: Owner::default(),
             closed: false,
         };
+        tracing::debug!(ssid = %creds.ssid, "starting the Wi-Fi Direct publisher");
         group.publisher.Start()?;
         Ok(group)
     }
@@ -134,9 +138,15 @@ impl Group {
     /// address. `Status` is polled, since no status change comes when Wi-Fi
     /// is turned off.
     async fn until_up(mut self) -> Result<Group> {
-        let deadline = Instant::now() + UP_LIMIT;
+        let started = Instant::now();
+        let deadline = started + UP_LIMIT;
+        let mut last = None;
         loop {
             let status = self.publisher.Status().map_err(failed)?;
+            if last != Some(status) {
+                tracing::debug!(?status, "Wi-Fi Direct publisher status");
+                last = Some(status);
+            }
             if status == WiFiDirectAdvertisementPublisherStatus::Started {
                 let all = adapters::adapters();
                 if let Some((guid, ip)) = adapters::group(&all, &self.stations, &self.before) {
@@ -145,7 +155,12 @@ impl Group {
                         name: computer_name(),
                         addr: adapters::device_address(&all, &self.stations, &guid),
                     };
-                    tracing::debug!(%ip, owner = ?self.owner, "Wi-Fi Direct group up");
+                    tracing::info!(
+                        %ip,
+                        owner = ?self.owner,
+                        ms = started.elapsed().as_millis() as u64,
+                        "Wi-Fi Direct group up"
+                    );
                     return Ok(self);
                 }
             } else if status == WiFiDirectAdvertisementPublisherStatus::Aborted
@@ -173,15 +188,22 @@ impl Group {
         if std::mem::replace(&mut self.closed, true) {
             return;
         }
+        let started = std::time::Instant::now();
+        let ms = || started.elapsed().as_millis() as u64;
         self.accept.abort();
         let _ = self.listener.RemoveConnectionRequested(self.request_token);
         let _ = self.publisher.RemoveStatusChanged(self.status_token);
-        if let Err(e) = self.publisher.Stop() {
-            tracing::debug!("stopping the Wi-Fi Direct publisher: {e}");
+        tracing::debug!(ms = ms(), "stopped taking Wi-Fi Direct connections");
+        match self.publisher.Stop() {
+            Ok(()) => tracing::debug!(ms = ms(), "stopped the Wi-Fi Direct publisher"),
+            Err(e) => tracing::debug!("stopping the Wi-Fi Direct publisher: {e}"),
         }
-        for device in self.devices.lock().unwrap().drain(..) {
+        let devices: Vec<_> = self.devices.lock().unwrap().drain(..).collect();
+        let connected = devices.len();
+        for device in devices {
             let _ = device.Close();
         }
+        tracing::info!(connected, ms = ms(), "Wi-Fi Direct group down");
     }
 }
 
@@ -261,21 +283,42 @@ async fn admit(request: &WiFiDirectConnectionRequest) -> windows::core::Result<W
     let id = info.Id()?;
     let pairing = info.Pairing()?;
     let paired = pairing.IsPaired()?;
-    tracing::debug!(name = %info.Name().unwrap_or_default(), paired, "Wi-Fi Direct connection request");
+    tracing::debug!(
+        name = %info.Name().unwrap_or_default(),
+        %id,
+        paired,
+        "Wi-Fi Direct connection request"
+    );
     if !paired {
         pair(&pairing).await?;
     }
-    match within(CONNECT_LIMIT, WiFiDirectDevice::FromIdAsync(&id)?).await {
+    match connect(&id).await {
         Err(e) if paired => {
             // A pairing left from a session where the two had the other
             // roles: start it over.
             tracing::debug!("connecting a paired Wi-Fi Direct device failed ({e}); pairing again");
             let _ = within(PAIR_LIMIT, pairing.UnpairAsync()?).await;
             pair(&pairing).await?;
-            within(CONNECT_LIMIT, WiFiDirectDevice::FromIdAsync(&id)?).await
+            connect(&id).await
         }
         connected => connected,
     }
+}
+
+/// Connect the device `id`, once it is paired.
+async fn connect(id: &HSTRING) -> windows::core::Result<WiFiDirectDevice> {
+    let started = std::time::Instant::now();
+    let connected = within(CONNECT_LIMIT, WiFiDirectDevice::FromIdAsync(id)?).await;
+    let ms = started.elapsed().as_millis() as u64;
+    match &connected {
+        Ok(device) => tracing::debug!(
+            ms,
+            status = ?device.ConnectionStatus().ok(),
+            "FromIdAsync connected the Wi-Fi Direct device"
+        ),
+        Err(e) => tracing::debug!(ms, "FromIdAsync failed: {e}"),
+    }
+    connected
 }
 
 /// Pair as group owner, accepting the confirmation here instead of asking
@@ -345,6 +388,7 @@ fn peer_addresses(devices: &[WiFiDirectDevice]) -> Vec<IpAddr> {
             }
         }
     }
+    tracing::debug!(devices = devices.len(), ?ips, "Wi-Fi Direct endpoint pairs");
     ips
 }
 

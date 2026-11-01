@@ -5,6 +5,7 @@
 mod android;
 #[cfg(target_os = "android")]
 mod direct_android;
+mod logging;
 mod nearby;
 
 use std::collections::VecDeque;
@@ -1415,6 +1416,8 @@ fn open_downloads(app: AppHandle, state: State<AppState>) -> Result<(), String> 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    logging::init();
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "Rusp started");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())

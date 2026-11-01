@@ -201,7 +201,7 @@ pub async fn join(
 // Server
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayConfig {
     /// Clients must prove knowledge of this password. `None` = open relay.
     pub password: Option<String>,
@@ -211,6 +211,17 @@ pub struct RelayConfig {
     pub max_waiting_per_ip: usize,
     /// Rooms one address may join per minute (0 = no limit).
     pub joins_per_minute: usize,
+}
+
+impl std::fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayConfig")
+            .field("password", &crate::util::Redacted(&self.password))
+            .field("max_wait", &self.max_wait)
+            .field("max_waiting_per_ip", &self.max_waiting_per_ip)
+            .field("joins_per_minute", &self.joins_per_minute)
+            .finish()
+    }
 }
 
 impl Default for RelayConfig {

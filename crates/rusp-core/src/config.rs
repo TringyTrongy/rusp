@@ -1,5 +1,6 @@
 //! Settings shared by the CLI, TUI and app.
 
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -9,8 +10,9 @@ use crate::code::CodeStyle;
 use crate::direct::DirectHandle;
 use crate::nearby::NearbyMode;
 use crate::transport::Options;
+use crate::util::Redacted;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// `host:port` of the relay. Empty or `None` = local network only.
@@ -33,12 +35,38 @@ pub struct Settings {
 }
 
 /// One-off overrides from flags or environment variables; never saved.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Overrides {
     pub relay: Option<String>,
     pub relay_password: Option<String>,
     pub no_relay: bool,
     pub no_lan: bool,
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Settings")
+            .field("relay", &self.relay)
+            .field("relay_password", &Redacted(&self.relay_password))
+            .field("lan", &self.lan)
+            .field("download_dir", &self.download_dir)
+            .field("code_style", &self.code_style)
+            .field("device_name", &self.device_name)
+            .field("nearby", &self.nearby)
+            .field("direct", &self.direct)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Overrides {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Overrides")
+            .field("relay", &self.relay)
+            .field("relay_password", &Redacted(&self.relay_password))
+            .field("no_relay", &self.no_relay)
+            .field("no_lan", &self.no_lan)
+            .finish()
+    }
 }
 
 impl Default for Settings {
@@ -161,6 +189,37 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_never_shows_a_relay_password() {
+        let pass = "hunter2-relay-password";
+        let settings = Settings {
+            relay: Some("relay.example.com:9009".into()),
+            relay_password: Some(pass.into()),
+            ..Settings::default()
+        };
+        let overrides = Overrides {
+            relay_password: Some(pass.into()),
+            ..Overrides::default()
+        };
+        let relay = crate::relay::RelayConfig {
+            password: Some(pass.into()),
+            ..Default::default()
+        };
+        for shown in [
+            format!("{settings:?}"),
+            format!("{settings:#?}"),
+            format!("{overrides:?}"),
+            format!("{:?}", settings.options()),
+            format!("{:?}", settings.options_with(&overrides)),
+            format!("{relay:?}"),
+        ] {
+            assert!(!shown.contains(pass), "{shown}");
+            assert!(shown.contains("<redacted>"), "{shown}");
+        }
+        assert!(format!("{settings:?}").contains("relay.example.com:9009"));
+        assert!(format!("{:?}", Settings::default()).contains("relay_password: None"));
+    }
 
     #[test]
     fn settings_from_before_nearby_load() {
