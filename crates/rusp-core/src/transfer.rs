@@ -11,20 +11,25 @@ use std::time::{Duration, Instant};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
 
 use crate::code::{Code, CodeStyle};
 use crate::crypto::{self, Role};
 use crate::direct::upgrade::{self, DirectSession, Start, Upgrade};
 use crate::direct::{DirectCaps, PeerTrust, Side};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, broke};
 use crate::events::{Event, EventSink, PeerView, Via};
 use crate::protocol::{Features, FileMeta, Msg, Offer, PROTOCOL_VERSION, Resume};
-use crate::session::{FrameSink, FrameSource, Inbound, Link, Place, Position, Stop};
+use crate::session::{
+    self, FrameSink, FrameSource, Inbound, Link, Outgoing, Place, Position, Stop,
+};
 use crate::transport::{self, CodeChoice, Options};
 use crate::util::{part_path, sanitize_rel_path, unique_path};
 
 const CHUNK: usize = 128 << 10;
+/// How long telling the other side why the transfer stopped may take.
+const TELL_WITHIN: Duration = Duration::from_secs(1);
 const PROGRESS_EVERY: Duration = Duration::from_millis(80);
 /// How often, in file offset, the sender keeps a copy of its hasher.
 const CHECKPOINT_EVERY: u64 = 16 << 20;
@@ -32,6 +37,72 @@ const CHECKPOINT_EVERY: u64 = 16 << 20;
 const CHECKPOINTS: usize = 4;
 
 type Opener = Arc<dyn Fn() -> io::Result<std::fs::File> + Send + Sync>;
+
+/// Stops a transfer from outside it: the app's Cancel button, Ctrl+C in a
+/// terminal. A transfer takes it from [`Options::cancel`]; clones share it.
+///
+/// Once cancelled, the transfer stops where it is, tells the other side
+/// with `Cancel` (when both understand it, within a second), takes down any
+/// direct link, and ends with [`Error::Cancelled`]. The other side ends
+/// with [`Error::PeerCancelled`] within a couple of seconds, whatever it
+/// was doing. Partly received files are kept, so sending again resumes.
+#[derive(Clone)]
+pub struct Cancel(Arc<watch::Sender<bool>>);
+
+impl Cancel {
+    /// How long a frontend gives a cancelled transfer to end by itself
+    /// before it drops or aborts it. Whatever was left then is still put
+    /// right: every direct link comes down when dropped.
+    pub const GRACE: Duration = Duration::from_secs(3);
+
+    pub fn new() -> Cancel {
+        Cancel(Arc::new(watch::Sender::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves once cancelled.
+    pub async fn cancelled(&self) {
+        // Never fails: the sender lives as long as `self`.
+        let _ = self.0.subscribe().wait_for(|&c| c).await;
+    }
+}
+
+impl Default for Cancel {
+    fn default() -> Self {
+        Cancel::new()
+    }
+}
+
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Cancel").field(&self.is_cancelled()).finish()
+    }
+}
+
+/// `fut`, unless `cancel` fires first.
+pub(crate) async fn unless_cancelled<T>(
+    cancel: &Cancel,
+    fut: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        r = fut => r,
+        () = cancel.cancelled() => Err(Error::Cancelled),
+    }
+}
+
+/// Tell the other side this one gave up, on every link in `links`.
+async fn tell_cancelled(links: Vec<Outgoing>) {
+    tracing::info!("cancelled here; telling the other side");
+    session::cancel_on(links).await;
+}
 
 /// Where the bytes of a file to send come from.
 #[derive(Clone)]
@@ -351,9 +422,12 @@ async fn send_with(
     if req.is_empty() {
         return Err(Error::Input("nothing to send".into()));
     }
-    let (stream, via, code) = transport::sender_connect(opts, choice, events).await?;
-    events.emit(Event::Connected { via: via.clone() });
-    let link = open_link(stream, &code, Role::Sender, via).await?;
+    let connect = async {
+        let (stream, via, code) = transport::sender_connect(opts, choice, events).await?;
+        events.emit(Event::Connected { via: via.clone() });
+        open_link(stream, &code, Role::Sender, via).await
+    };
+    let link = unless_cancelled(&opts.cancel, connect).await?;
     send_session(link, req, opts, events).await
 }
 
@@ -365,6 +439,8 @@ async fn send_with(
 /// cancels the offer with [`Error::NoAnswer`]. The limit is for the person:
 /// a receiver that pings has decided, and gets as long as it needs to check
 /// its partial files.
+///
+/// [`Options::cancel`] stops it at any point; see [`Cancel`].
 pub async fn send_session(
     link: Link,
     req: SendRequest,
@@ -384,34 +460,15 @@ pub async fn send_session(
     let (mut src, mut sink, exporter) = link.into_session();
 
     let features = features_for(opts);
-    sink.send_msg(&Msg::Offer(req.offer(features, own_caps(opts))))
-        .await?;
-    sink.flush().await?;
-    let answer = match answer_within {
-        None => src.next_msg().await?,
-        Some(wait) => match tokio::time::timeout(wait, src.next_msg_or_ping()).await {
-            Ok(Ok(Msg::Ping)) => src.next_msg().await?,
-            Ok(answer) => answer?,
-            Err(_) => {
-                let _ = sink
-                    .send_msg(&Msg::Cancel {
-                        reason: "nobody answered".into(),
-                    })
-                    .await;
-                let _ = sink.flush().await;
-                return Err(Error::NoAnswer);
-            }
-        },
-    };
-    let (resume, peer_caps, agreed) = match answer {
-        Msg::Accept {
-            resume,
-            features: echoed,
-            direct,
-        } => (resume, direct, Features::from_names(&echoed) & features),
-        Msg::Decline { reason, .. } => return Err(Error::Declined(reason)),
-        Msg::Error { message } => return Err(Error::Remote(message)),
-        other => return Err(other.unexpected()),
+    let offered = offer(&mut src, &mut sink, &req, features, opts, answer_within);
+    let answered = unless_cancelled(&opts.cancel, offered).await;
+    let (resume, peer_caps, agreed) = match answered {
+        Ok(answer) => answer,
+        Err(Error::Cancelled) => {
+            tell_cancelled(sink.links()).await;
+            return Err(ended(Error::Cancelled));
+        }
+        Err(e) => return Err(ended(e)),
     };
     if resume.len() != req.files.len() {
         return Err(Error::protocol("accept does not match the offer"));
@@ -478,25 +535,90 @@ pub async fn send_session(
             biased;
             r = &mut work => r,
             never = &mut control => match never {},
+            () = opts.cancel.cancelled() => Err(Error::Cancelled),
         }
     };
+    // Said before the direct link comes down, which may be the one it goes on.
+    match &result {
+        Ok(()) => {}
+        Err(Error::Cancelled) => tell_cancelled(sink.links()).await,
+        // The receiver ended it, so it isn't listening.
+        Err(Error::PeerCancelled(_) | Error::Remote(_)) => {}
+        Err(e) => {
+            // Best effort: tell the receiver why we stopped.
+            let error = Msg::Error {
+                message: e.to_string(),
+            };
+            let _ = timeout(TELL_WITHIN, async {
+                sink.send_msg(&error).await?;
+                sink.flush().await
+            })
+            .await;
+        }
+    }
     network.close(None).await;
     match result {
         Ok(()) => {
             events.emit(Event::Finished);
             Ok(())
         }
-        Err(e) => {
-            // Best effort: tell the receiver why we stopped.
-            let _ = sink
-                .send_msg(&Msg::Error {
-                    message: e.to_string(),
-                })
-                .await;
-            let _ = sink.flush().await;
-            Err(e)
-        }
+        Err(e) => Err(ended(e)),
     }
+}
+
+/// Offer `req` and wait for the answer: where the receiver's partial files
+/// end, what it can do towards a direct link, and the features both use.
+async fn offer(
+    src: &mut FrameSource,
+    sink: &mut FrameSink,
+    req: &SendRequest,
+    features: Features,
+    opts: &Options,
+    answer_within: Option<Duration>,
+) -> Result<(Vec<Option<Resume>>, Option<DirectCaps>, Features)> {
+    sink.send_msg(&Msg::Offer(req.offer(features, own_caps(opts))))
+        .await?;
+    sink.flush().await?;
+    let answer = match answer_within {
+        None => src.next_msg().await?,
+        Some(wait) => match timeout(wait, src.next_msg_or_ping()).await {
+            Ok(Ok(Msg::Ping)) => src.next_msg().await?,
+            Ok(answer) => answer?,
+            Err(_) => {
+                let _ = sink
+                    .send_msg(&Msg::Cancel {
+                        reason: "nobody answered".into(),
+                    })
+                    .await;
+                let _ = sink.flush().await;
+                return Err(Error::NoAnswer);
+            }
+        },
+    };
+    match answer {
+        Msg::Accept {
+            resume,
+            features: echoed,
+            direct,
+        } => Ok((resume, direct, Features::from_names(&echoed) & features)),
+        Msg::Decline { reason, .. } => Err(Error::Declined(reason)),
+        Msg::Error { message } => Err(Error::Remote(message)),
+        Msg::Cancel { reason } => Err(Error::PeerCancelled(reason)),
+        other => Err(other.unexpected()),
+    }
+}
+
+/// How a transfer whose link is up ended, as its caller learns it, and in
+/// the log.
+fn ended(e: Error) -> Error {
+    match &e {
+        Error::Cancelled => tracing::info!("the transfer was cancelled here"),
+        Error::PeerCancelled(reason) => {
+            tracing::info!(reason = %reason, "the other side cancelled the transfer");
+        }
+        _ => {}
+    }
+    e.lost()
 }
 
 /// Where a file's bytes begin when it starts being sent.
@@ -793,15 +915,20 @@ where
     Fut: Future,
     Fut::Output: Into<Decision>,
 {
-    let (stream, via) = transport::receiver_connect(opts, code, events).await?;
-    events.emit(Event::Connected { via: via.clone() });
-    let link = open_link(stream, code, Role::Receiver, via).await?;
+    let connect = async {
+        let (stream, via) = transport::receiver_connect(opts, code, events).await?;
+        events.emit(Event::Connected { via: via.clone() });
+        open_link(stream, code, Role::Receiver, via).await
+    };
+    let link = unless_cancelled(&opts.cancel, connect).await?;
     receive_session(link, ropts, opts, events, decide).await
 }
 
 /// Read the offer from an authenticated link, ask `decide` about it, and save
 /// the files. If the sender cancels or goes away before `decide` answers, the
 /// question is dropped and [`Event::Cancelled`] emitted.
+///
+/// [`Options::cancel`] stops it at any point; see [`Cancel`].
 pub async fn receive_session<F, Fut>(
     link: Link,
     ropts: &ReceiveOptions,
@@ -822,9 +949,21 @@ where
     }
     let trust = link.trust();
     let (mut rx, mut tx, exporter) = link.into_session();
-    let offer = match rx.next_msg().await? {
-        Msg::Offer(o) => o,
-        other => return Err(other.unexpected()),
+    let offered = async {
+        match rx.next_msg().await? {
+            Msg::Offer(o) => Ok(o),
+            Msg::Cancel { reason } => Err(Error::PeerCancelled(reason)),
+            other => Err(other.unexpected()),
+        }
+    };
+    let offered = unless_cancelled(&opts.cancel, offered).await;
+    let offer = match offered {
+        Ok(offer) => offer,
+        Err(Error::Cancelled) => {
+            tell_cancelled(rx.links()).await;
+            return Err(ended(Error::Cancelled));
+        }
+        Err(e) => return Err(ended(e)),
     };
 
     // Validate every path before the user sees anything.
@@ -846,7 +985,15 @@ where
         offer: offer.clone(),
         peer,
     };
-    let decision = decide_unless_cancelled(&mut rx, decide(incoming), events).await?;
+    let decided = decide_unless_cancelled(&mut rx, decide(incoming), events, &opts.cancel).await;
+    let decision = match decided {
+        Ok(decision) => decision,
+        Err(Error::Cancelled) => {
+            give_up(&mut tx, &offer).await;
+            return Err(ended(Error::Cancelled));
+        }
+        Err(e) => return Err(ended(e)),
+    };
     if !decision.accept || decision.block {
         tx.send_msg(&Msg::Decline {
             reason: String::new(),
@@ -857,23 +1004,35 @@ where
         return Err(Error::Declined("you declined it".into()));
     }
 
-    // Hashing partial files can take a while; a sender waiting a limited
-    // time for the answer hears that there is one.
-    if tx.agreed().contains(Features::CANCEL) {
-        tx.send_msg(&Msg::Ping).await?;
+    let accepting = async {
+        // Hashing partial files can take a while; a sender waiting a limited
+        // time for the answer hears that there is one.
+        if tx.agreed().contains(Features::CANCEL) {
+            tx.send_msg(&Msg::Ping).await?;
+            tx.flush().await?;
+        }
+        let agreed = Features::from_names(&offer.features) & features_for(opts);
+        let (targets, resume) = prepare_targets(&offer, &rel.0, ropts).await?;
+        // Only a sender that can set up a direct link hears this device's settings.
+        tx.send_msg(&Msg::Accept {
+            resume,
+            features: agreed.names(),
+            direct: own_caps(opts).filter(|_| agreed.contains(Features::DIRECT)),
+        })
+        .await?;
         tx.flush().await?;
-    }
-    let agreed = Features::from_names(&offer.features) & features_for(opts);
-    let (mut targets, resume) = prepare_targets(&offer, &rel.0, ropts).await?;
-    // Only a sender that can set up a direct link hears this device's settings.
-    tx.send_msg(&Msg::Accept {
-        resume,
-        features: agreed.names(),
-        direct: own_caps(opts).filter(|_| agreed.contains(Features::DIRECT)),
-    })
-    .await?;
-    tx.flush().await?;
-    tx.agree(agreed);
+        tx.agree(agreed);
+        Ok((targets, agreed))
+    };
+    let accepted = unless_cancelled(&opts.cancel, accepting).await;
+    let (mut targets, agreed) = match accepted {
+        Ok(accepted) => accepted,
+        Err(Error::Cancelled) => {
+            give_up(&mut tx, &offer).await;
+            return Err(ended(Error::Cancelled));
+        }
+        Err(e) => return Err(ended(e)),
+    };
     tracing::info!(
         features = ?agreed,
         direct = direct_on(opts, agreed),
@@ -894,8 +1053,9 @@ where
     let left = AtomicU64::new(0);
     let mut progress =
         Progress::new(events, offer.files.iter().map(|f| f.size)).tracking(&left, remaining);
-    if direct_on(opts, agreed) {
-        let network = DirectSession::default();
+    let network = DirectSession::default();
+    let direct = direct_on(opts, agreed);
+    let result = if direct {
         let up = Upgrade {
             side: Side::Receiver,
             provider: opts.direct.clone().expect("a provider when direct is on"),
@@ -921,28 +1081,39 @@ where
             reports: report_rx,
         };
         let control = upgrade::run_receiver(&up, start);
-        let result = {
-            let work = receive_files(&mut rx, &offer, &mut targets, &mut progress);
-            tokio::pin!(control, work);
-            tokio::select! {
-                biased;
-                r = &mut work => r,
-                never = &mut control => match never {},
-            }
-        };
-        match result {
-            Ok(()) => rx.finish().await?,
-            Err(e) => {
-                network.close(None).await;
-                return Err(e);
-            }
+        let work = receive_files(&mut rx, &offer, &mut targets, &mut progress);
+        tokio::pin!(control, work);
+        tokio::select! {
+            biased;
+            r = &mut work => r,
+            never = &mut control => match never {},
+            () = opts.cancel.cancelled() => Err(Error::Cancelled),
         }
-        network.close(None).await;
     } else {
-        receive_files(&mut rx, &offer, &mut targets, &mut progress).await?;
-        tx.send_msg(&Msg::Finished).await?;
-        tx.flush().await?;
-    }
+        let work = receive_files(&mut rx, &offer, &mut targets, &mut progress);
+        unless_cancelled(&opts.cancel, work).await
+    };
+    let result = match result {
+        Ok(()) if direct => rx.finish().await,
+        Ok(()) => {
+            async {
+                tx.send_msg(&Msg::Finished).await?;
+                tx.flush().await
+            }
+            .await
+        }
+        // Said before the direct link comes down, which may be the one it
+        // goes on.
+        Err(Error::Cancelled) => {
+            let mut links = rx.links();
+            links.push(tx.outgoing());
+            tell_cancelled(links).await;
+            Err(Error::Cancelled)
+        }
+        Err(e) => Err(e),
+    };
+    network.close(None).await;
+    result.map_err(ended)?;
 
     events.emit(Event::Finished);
     Ok(ReceiveSummary {
@@ -974,6 +1145,7 @@ async fn receive_files(
             }
             Inbound::Msg(Msg::Done) => break,
             Inbound::Msg(Msg::Error { message }) => return Err(Error::Remote(message)),
+            Inbound::Msg(Msg::Cancel { reason }) => return Err(Error::PeerCancelled(reason)),
             Inbound::Msg(other) => return Err(other.unexpected()),
             Inbound::Data(_) => return Err(Error::protocol("data arrived before a file started")),
         }
@@ -985,11 +1157,13 @@ async fn receive_files(
 }
 
 /// Wait for the receiver's decision while still listening to the sender, so
-/// a sender that cancels or disappears withdraws the question.
+/// a sender that cancels or disappears withdraws the question. `cancel`
+/// withdraws it here.
 async fn decide_unless_cancelled<Fut>(
     rx: &mut FrameSource,
     decision: Fut,
     events: &dyn EventSink,
+    cancel: &Cancel,
 ) -> Result<Decision>
 where
     Fut: Future,
@@ -999,11 +1173,14 @@ where
     let err = tokio::select! {
         biased;
         d = &mut decision => return Ok(d.into()),
+        () = cancel.cancelled() => return Err(Error::Cancelled),
         r = rx.next_msg() => match r {
-            Ok(Msg::Cancel { reason }) => Error::Cancelled(reason),
+            Ok(Msg::Cancel { reason }) => Error::PeerCancelled(reason),
             Ok(Msg::Error { message }) => Error::Remote(message),
             Ok(other) => other.unexpected(),
-            Err(Error::Io(e)) if peer_gone(&e) => Error::Cancelled(String::new()),
+            // A sender that closed the connection, cleanly or not: a process
+            // that exits on Windows resets its sockets instead.
+            Err(Error::Io(e)) if broke(&e) => Error::PeerCancelled(String::new()),
             Err(e) => e,
         },
     };
@@ -1011,16 +1188,24 @@ where
     Err(err)
 }
 
-/// Whether the peer closed the connection, cleanly or not. A process that
-/// exits on Windows resets its sockets instead of closing them.
-fn peer_gone(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::BrokenPipe
-    )
+/// Tell a sender still waiting for the answer that this side gave up: with
+/// `Cancel` when it understands that, else by declining.
+async fn give_up(tx: &mut FrameSink, offer: &Offer) {
+    if Features::from_names(&offer.features).contains(Features::CANCEL) {
+        tx.agree(tx.agreed() | Features::CANCEL);
+        tell_cancelled(vec![tx.outgoing()]).await;
+        return;
+    }
+    tracing::info!("cancelled here; declining the offer");
+    let decline = Msg::Decline {
+        reason: String::new(),
+        busy: false,
+    };
+    let _ = timeout(TELL_WITHIN, async {
+        tx.send_msg(&decline).await?;
+        tx.flush().await
+    })
+    .await;
 }
 
 /// Sanitised relative paths for the files and empty directories of an offer.
@@ -1184,6 +1369,7 @@ async fn write_file_data(
                 return Ok(hash);
             }
             Inbound::Msg(Msg::Error { message }) => return Err(Error::Remote(message)),
+            Inbound::Msg(Msg::Cancel { reason }) => return Err(Error::PeerCancelled(reason)),
             Inbound::Msg(other) => return Err(other.unexpected()),
         }
     }

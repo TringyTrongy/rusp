@@ -21,8 +21,8 @@ use rusp_core::events::DirectStage;
 use rusp_core::nearby::{NearbyConfig, Request, SimpleSlot};
 use rusp_core::transfer::Decision;
 use rusp_core::{
-    Code, CodeStyle, Event, Incoming, NearbyMode, NearbyService, Offer, Overrides, PeerView,
-    Platform, ReceiveOptions, ReceiveSummary, Reply, Route, SendRequest, Settings, Trust,
+    Cancel, Code, CodeStyle, Event, Incoming, NearbyMode, NearbyService, Offer, Overrides,
+    PeerView, Platform, ReceiveOptions, ReceiveSummary, Reply, Route, SendRequest, Settings, Trust,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -79,12 +79,20 @@ pub(crate) enum Msg {
     Offer(Box<Incoming>, oneshot::Sender<Decision>),
     /// A device nearby asks to send, while the Receive screen is open.
     Nearby(Box<Request>),
-    Finished(Result<Outcome, String>),
+    Finished(rusp_core::Result<Outcome>),
 }
 
 pub(crate) enum Outcome {
     Sent,
     Received(ReceiveSummary),
+}
+
+/// How a transfer ended, as shown.
+pub(crate) enum Ended {
+    Done(String),
+    /// Cancelled, here or on the other side: not a failure.
+    Stopped(String),
+    Failed(String),
 }
 
 pub(crate) const HOME_ITEMS: [&str; 5] = ["Send files", "Send text", "Receive", "Settings", "Quit"];
@@ -229,7 +237,7 @@ pub(crate) struct Transfer {
     pub current: Option<(String, u64, u64)>,
     pub files_done: usize,
     pub log: Vec<(bool, String)>,
-    pub outcome: Option<Result<String, String>>,
+    pub outcome: Option<Ended>,
     pub received_text: Option<String>,
     pub out_dir: PathBuf,
     pub started: Option<Instant>,
@@ -239,6 +247,10 @@ pub(crate) struct Transfer {
     pub consent: Option<Consent>,
     samples: VecDeque<(Instant, u64)>,
     task: Option<JoinHandle<()>>,
+    /// Cancels the transfer `task` runs.
+    stop: Cancel,
+    /// When it was cancelled here, while it still ends.
+    stopping: Option<Instant>,
 }
 
 impl Transfer {
@@ -266,6 +278,8 @@ impl Transfer {
             consent: None,
             samples: VecDeque::new(),
             task: None,
+            stop: Cancel::new(),
+            stopping: None,
         }
     }
 
@@ -283,6 +297,78 @@ impl Transfer {
 
     pub fn running(&self) -> bool {
         self.outcome.is_none()
+    }
+
+    /// Cancel the transfer: it tells the other side and ends by itself, or
+    /// is cut off after [`Cancel::GRACE`] (see [`tick`](Self::tick)).
+    fn cancel(&mut self) {
+        if self.stopping.is_none() {
+            self.stop.cancel();
+            self.stopping = Some(Instant::now());
+            self.status = "Cancelling…".into();
+        }
+    }
+
+    /// Cut off a cancelled transfer that didn't end in time.
+    fn tick(&mut self) {
+        if self
+            .stopping
+            .is_some_and(|at| at.elapsed() >= Cancel::GRACE)
+            && let Some(task) = self.task.take()
+        {
+            task.abort();
+            self.finish(Err(rusp_core::Error::Cancelled));
+        }
+    }
+
+    /// The other device, by name when known, else as "the sender" or "the
+    /// receiver", capitalised to start a sentence.
+    fn other_side(&self, capital: bool) -> String {
+        match (&self.peer, self.sending, capital) {
+            (Some(p), ..) => p.name.clone(),
+            (None, true, true) => "The receiver".into(),
+            (None, true, false) => "the receiver".into(),
+            (None, false, true) => "The sender".into(),
+            (None, false, false) => "the sender".into(),
+        }
+    }
+
+    fn finish(&mut self, result: rusp_core::Result<Outcome>) {
+        // A question still on screen was given up on: a Nearby request is
+        // declined when nobody answers in time.
+        self.offer = None;
+        self.decision = None;
+        self.task = None;
+        self.elapsed = self.started.map(|s| s.elapsed());
+        self.outcome = Some(match result {
+            Ok(Outcome::Sent) => Ended::Done(format!(
+                "Sent {} ({})",
+                plural(self.files, "file"),
+                rusp_core::format_bytes(self.total)
+            )),
+            Ok(Outcome::Received(s)) => {
+                self.received_text = s.text;
+                if s.files.is_empty() {
+                    Ended::Done("Received a text message".into())
+                } else {
+                    Ended::Done(format!(
+                        "Received {} ({}) into {}",
+                        plural(s.files.len(), "file"),
+                        rusp_core::format_bytes(s.bytes),
+                        self.out_dir.display()
+                    ))
+                }
+            }
+            Err(rusp_core::Error::Cancelled) => Ended::Stopped("Cancelled".into()),
+            Err(rusp_core::Error::PeerCancelled(_)) => {
+                Ended::Stopped(format!("{} cancelled", self.other_side(true)))
+            }
+            Err(rusp_core::Error::ConnectionLost(_)) => Ended::Failed(format!(
+                "The connection to {} was lost",
+                self.other_side(false)
+            )),
+            Err(e) => Ended::Failed(e.to_string()),
+        });
     }
 
     /// Bytes per second over the last few seconds.
@@ -321,9 +407,10 @@ impl Transfer {
             Event::Cancelled => {
                 self.offer = None;
                 self.decision = None;
-                self.status = "The sender cancelled".into();
+                let who = self.other_side(true);
+                self.status = format!("{who} cancelled");
                 self.log
-                    .push((true, "The sender cancelled before you answered".into()));
+                    .push((true, format!("{who} cancelled before you answered")));
             }
             Event::Started { files, total } => {
                 self.files = files;
@@ -507,7 +594,12 @@ impl App {
             terminal.draw(|f| ui::draw(f, self))?;
             tokio::select! {
                 Some(msg) = rx.recv() => self.handle(msg),
-                _ = ticker.tick() => self.tick = self.tick.wrapping_add(1),
+                _ = ticker.tick() => {
+                    self.tick = self.tick.wrapping_add(1);
+                    if let Screen::Transfer(t) = &mut self.screen {
+                        t.tick();
+                    }
+                }
             }
             // Drain whatever else is queued before redrawing.
             while let Ok(msg) = rx.try_recv() {
@@ -515,9 +607,17 @@ impl App {
             }
         }
         if let Screen::Transfer(t) = &mut self.screen
-            && let Some(task) = t.task.take()
+            && let Some(mut task) = t.task.take()
         {
-            task.abort();
+            // Leaving mid-transfer cancels it, and gives it a moment to tell
+            // the other side.
+            t.stop.cancel();
+            if tokio::time::timeout(Cancel::GRACE, &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
         }
         self.hide_nearby();
         Ok(())
@@ -553,34 +653,10 @@ impl App {
                 }
             }
             Msg::Finished(result) => {
-                if let Screen::Transfer(t) = &mut self.screen {
-                    // A question still on screen was given up on: a Nearby
-                    // request is declined when nobody answers in time.
-                    t.offer = None;
-                    t.decision = None;
-                    t.task = None;
-                    t.elapsed = t.started.map(|s| s.elapsed());
-                    t.outcome = Some(match result {
-                        Ok(Outcome::Sent) => Ok(format!(
-                            "Sent {} ({})",
-                            plural(t.files, "file"),
-                            rusp_core::format_bytes(t.total)
-                        )),
-                        Ok(Outcome::Received(s)) => {
-                            t.received_text = s.text;
-                            if s.files.is_empty() {
-                                Ok("Received a text message".into())
-                            } else {
-                                Ok(format!(
-                                    "Received {} ({}) into {}",
-                                    plural(s.files.len(), "file"),
-                                    rusp_core::format_bytes(s.bytes),
-                                    t.out_dir.display()
-                                ))
-                            }
-                        }
-                        Err(e) => Err(e),
-                    });
+                if let Screen::Transfer(t) = &mut self.screen
+                    && t.running()
+                {
+                    t.finish(result);
                 }
             }
         }
@@ -826,11 +902,7 @@ impl App {
                     }
                 } else if t.running() {
                     if matches!(k.code, KeyCode::Esc | KeyCode::Char('c')) {
-                        if let Some(task) = t.task.take() {
-                            task.abort();
-                        }
-                        t.elapsed = t.started.map(|s| s.elapsed());
-                        t.outcome = Some(Err("Cancelled".into()));
+                        t.cancel();
                     }
                 } else if matches!(k.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                     next = Some(Screen::Home { sel: 0 });
@@ -858,6 +930,7 @@ impl App {
         let mut t = Transfer::new(true, String::new(), PathBuf::new());
         t.status = "Getting a code…".into();
         let opts = self.options();
+        t.stop = opts.cancel.clone();
         let style = self.settings.code_style;
         let tx = self.tx.clone();
         t.task = Some(tokio::spawn(async move {
@@ -866,9 +939,7 @@ impl App {
                 let _ = sink_tx.send(Msg::Core(e));
             };
             let r = rusp_core::send_with_new_code(&opts, style, req, &sink).await;
-            let _ = tx.send(Msg::Finished(
-                r.map(|_| Outcome::Sent).map_err(|e| e.to_string()),
-            ));
+            let _ = tx.send(Msg::Finished(r.map(|()| Outcome::Sent)));
         }));
         Screen::Transfer(Box::new(t))
     }
@@ -878,6 +949,7 @@ impl App {
         let mut t = Transfer::new(false, code.to_string(), out_dir.clone());
         t.status = "Starting…".into();
         let opts = self.options();
+        t.stop = opts.cancel.clone();
         let tx = self.tx.clone();
         t.task = Some(tokio::spawn(async move {
             let sink_tx = tx.clone();
@@ -890,9 +962,7 @@ impl App {
                 overwrite: false,
             };
             let r = rusp_core::receive(&opts, &code, &ropts, &sink, decide).await;
-            let _ = tx.send(Msg::Finished(
-                r.map(Outcome::Received).map_err(|e| e.to_string()),
-            ));
+            let _ = tx.send(Msg::Finished(r.map(Outcome::Received)));
         }));
         Screen::Transfer(Box::new(t))
     }
@@ -904,6 +974,7 @@ impl App {
         t.status = format!("{} wants to send you something…", peer.name);
         t.peer = Some(peer);
         let opts = self.options();
+        t.stop = opts.cancel.clone();
         let tx = self.tx.clone();
         t.task = Some(tokio::spawn(async move {
             let sink_tx = tx.clone();
@@ -915,9 +986,7 @@ impl App {
                 overwrite: false,
             };
             let r = request.receive(&ropts, &opts, &sink, ask(tx.clone())).await;
-            let _ = tx.send(Msg::Finished(
-                r.map(Outcome::Received).map_err(|e| e.to_string()),
-            ));
+            let _ = tx.send(Msg::Finished(r.map(Outcome::Received)));
         }));
         Screen::Transfer(Box::new(t))
     }
@@ -972,6 +1041,57 @@ mod snapshots {
             ..Settings::default()
         };
         App::new(settings, None, Overrides::default(), tx)
+    }
+
+    #[test]
+    fn cancelling_lets_the_transfer_end_by_itself() {
+        let mut a = app();
+        let t = Transfer::new(true, String::new(), PathBuf::new());
+        let stop = t.stop.clone();
+        a.screen = Screen::Transfer(Box::new(t));
+        a.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(stop.is_cancelled());
+        let Screen::Transfer(t) = &a.screen else {
+            panic!("left the transfer screen")
+        };
+        assert!(t.running() && t.status == "Cancelling…");
+        a.handle(Msg::Finished(Err(rusp_core::Error::Cancelled)));
+        let shown = render(&mut a);
+        assert!(shown.contains("■ Cancelled"), "{shown}");
+    }
+
+    #[test]
+    fn the_other_side_cancelling_is_a_stop_not_a_failure() {
+        let mut a = app();
+        a.screen = Screen::Transfer(Box::new(Transfer::new(
+            false,
+            "482-913".into(),
+            PathBuf::from("/home/me/Downloads"),
+        )));
+        a.handle(Msg::Finished(Err(rusp_core::Error::PeerCancelled(
+            String::new(),
+        ))));
+        let shown = render(&mut a);
+        assert!(shown.contains("■ The sender cancelled"), "{shown}");
+        assert!(!shown.contains('✗'), "{shown}");
+
+        let mut t = Transfer::new(true, String::new(), PathBuf::new());
+        t.peer = Some(PeerView {
+            name: "Bob's Phone".into(),
+            platform: Platform::Android,
+            trust: Trust::Remembered,
+            check: None,
+            knows_you: true,
+            calls_itself: None,
+        });
+        a.screen = Screen::Transfer(Box::new(t));
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        a.handle(Msg::Finished(Err(rusp_core::Error::ConnectionLost(reset))));
+        let shown = render(&mut a);
+        assert!(
+            shown.contains("✗ The connection to Bob's Phone was lost"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -1188,7 +1308,9 @@ mod snapshots {
         let (tx, _rx) = oneshot::channel();
         t.decision = Some(tx);
         a.screen = Screen::Transfer(Box::new(t));
-        a.handle(Msg::Finished(Err("nobody answered in time".into())));
+        a.handle(Msg::Finished(Err(rusp_core::Error::Declined(
+            "nobody answered in time".into(),
+        ))));
         let shown = render(&mut a);
         assert!(!shown.contains("y accept"), "{shown}");
         assert!(shown.contains("Enter back to menu"), "{shown}");

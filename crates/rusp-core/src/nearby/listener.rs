@@ -434,7 +434,7 @@ impl Request {
     /// isn't remembered, or names unsafe paths. An unanswered question is
     /// declined after a while. A device is remembered only once the
     /// transfer finished, and only if the user said so. Only the direct-link
-    /// part of `opts` applies.
+    /// part of `opts` and its [`cancel`](Options::cancel) apply.
     pub async fn receive<F, Fut>(
         self,
         ropts: &ReceiveOptions,

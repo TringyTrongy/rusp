@@ -643,7 +643,7 @@ fn Band(busy: Memo<bool>) -> impl IntoView {
                             {move || match (status.with(|s| s.phase.clone()).as_str(), sending.get()) {
                                 ("done", true) => "Sent",
                                 ("done", false) => "Received",
-                                ("failed", _) => "Stopped",
+                                ("failed" | "stopped", _) => "Stopped",
                                 (_, true) => "Sending",
                                 (_, false) => "Receiving",
                             }}
@@ -2206,7 +2206,7 @@ fn TransferView() -> impl IntoView {
         let (phase, done) = status.with(|s| (s.phase.clone(), s.done));
         lines.with(|l| line_states(l, &phase, done))
     });
-    let running = move || !matches!(phase.get().as_str(), "done" | "failed");
+    let running = move || !matches!(phase.get().as_str(), "done" | "failed" | "stopped");
     // Known before the transfer starts: the picked sizes when sending, the offer when receiving.
     let total = Memo::new(move |_| {
         ctx.snap.with(|s| match (s.status.total, s.status.sending) {
@@ -2251,8 +2251,10 @@ fn TransferView() -> impl IntoView {
                 }
         })
     };
-    // The picked files and the message are still there after a failed send.
-    let failed_send = move || status.with(|s| s.sending && s.phase == "failed");
+    // The picked files and the message are still there after a send that
+    // failed or that the receiver cancelled.
+    let failed_send =
+        move || status.with(|s| s.sending && matches!(s.phase.as_str(), "failed" | "stopped"));
     let send_again = move |_| {
         #[derive(Serialize)]
         struct Args {
@@ -2268,6 +2270,8 @@ fn TransferView() -> impl IntoView {
     let lamp = move || match phase.get().as_str() {
         "done" => "lamp ok",
         "failed" => "lamp bad",
+        // Cancelled on the other device: neither done nor a failure.
+        "stopped" => "lamp",
         "waiting" => "lamp live",
         _ => "lamp on",
     };
@@ -2294,6 +2298,10 @@ fn TransferView() -> impl IntoView {
     let detail = move || {
         status.with(|s| match s.phase.as_str() {
             "failed" => s.error.as_deref().map(sentence),
+            "stopped" if !s.sending && s.done > 0 => {
+                Some("What arrived is kept, so sending again picks up from there.".into())
+            }
+            "stopped" => None,
             "done" if !s.sending && s.saved_files > 0 => {
                 s.saved_to.clone().map(|p| format!("Saved to {p}"))
             }

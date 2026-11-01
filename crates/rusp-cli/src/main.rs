@@ -14,9 +14,9 @@ use rusp_core::nearby::{Device, NearbyConfig, Requests, SimpleSlot};
 use rusp_core::relay::{Relay, RelayConfig};
 use rusp_core::transfer::Decision;
 use rusp_core::{
-    Code, CodeStyle, Event, EventSink, Incoming, NearbyMode, NearbyService, Offer, Overrides,
-    PeerView, Platform, ReceiveOptions, Reply, Route, RouteKind, SendRequest, Settings, Trust,
-    format_bytes,
+    Cancel, Code, CodeStyle, Event, EventSink, Incoming, NearbyMode, NearbyService, Offer,
+    Overrides, PeerView, Platform, ReceiveOptions, Reply, Route, RouteKind, SendRequest, Settings,
+    Trust, format_bytes,
 };
 
 /// Send files, folders and text between computers, end-to-end encrypted.
@@ -552,6 +552,30 @@ impl EventSink for CliEvents {
     }
 }
 
+/// Run `transfer` to its end. Ctrl+C cancels it: it tells the other side
+/// and takes any direct link down, for up to [`Cancel::GRACE`]. A second
+/// Ctrl+C, or a transfer that doesn't end by then, is cut off there; what it
+/// left is put right as it is dropped.
+async fn until_done<T>(
+    transfer: impl Future<Output = rusp_core::Result<T>>,
+    cancel: &Cancel,
+    bar: &ProgressBar,
+) -> rusp_core::Result<T> {
+    tokio::pin!(transfer);
+    tokio::select! {
+        r = &mut transfer => return r,
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    cancel.cancel();
+    bar.set_message("Cancelling…");
+    tokio::select! {
+        r = tokio::time::timeout(Cancel::GRACE, &mut transfer) => {
+            r.unwrap_or(Err(rusp_core::Error::Cancelled))
+        }
+        _ = tokio::signal::ctrl_c() => Err(rusp_core::Error::Cancelled),
+    }
+}
+
 /// The route as the progress line starts with it, padded so the bar holds
 /// still as the rate changes; yellow on the direct link.
 fn route_text(kind: Option<RouteKind>, label: &str) -> String {
@@ -618,13 +642,11 @@ async fn send(
             None => rusp_core::send_with_new_code(&opts, style, req, &events).await,
         }
     };
-    let result = tokio::select! {
-        r = sending => r,
-        _ = tokio::signal::ctrl_c() => {
-            events.bar.abandon();
-            bail!("cancelled");
-        }
-    };
+    let result = until_done(sending, &opts.cancel, &events.bar).await;
+    if let Err(rusp_core::Error::Cancelled) = result {
+        events.bar.abandon();
+        bail!("cancelled");
+    }
     events.bar.finish_and_clear();
     result?;
     eprintln!("Done.");
@@ -684,13 +706,12 @@ async fn receive(
         accepted
     };
 
-    let result = tokio::select! {
-        r = rusp_core::receive(&opts, &code, &ropts, &events, decide) => r,
-        _ = tokio::signal::ctrl_c() => {
-            events.bar.abandon();
-            bail!("cancelled (partial files are kept and will resume next time)");
-        }
-    };
+    let receiving = rusp_core::receive(&opts, &code, &ropts, &events, decide);
+    let result = until_done(receiving, &opts.cancel, &events.bar).await;
+    if let Err(rusp_core::Error::Cancelled) = result {
+        events.bar.abandon();
+        bail!("cancelled (partial files are kept and will resume next time)");
+    }
     events.bar.finish_and_clear();
     let summary = match result {
         Err(rusp_core::Error::Declined(_)) => {
@@ -918,13 +939,12 @@ async fn send_to(
     events
         .bar
         .set_message(format!("Waiting for {} to accept…", device.name));
-    let result = tokio::select! {
-        r = service.send_to(device, req, &opts, &events) => r,
-        _ = tokio::signal::ctrl_c() => {
-            events.bar.abandon();
-            bail!("cancelled");
-        }
-    };
+    let sending = service.send_to(device, req, &opts, &events);
+    let result = until_done(sending, &opts.cancel, &events.bar).await;
+    if let Err(rusp_core::Error::Cancelled) = result {
+        events.bar.abandon();
+        bail!("cancelled");
+    }
     events.bar.finish_and_clear();
     let met = result?;
     eprintln!("Done.");
@@ -961,7 +981,6 @@ async fn receive_nearby(
         out_dir: out_dir.clone(),
         overwrite,
     };
-    let opts = net.options(false);
     let (service, mut requests) = nearby_service(settings)?;
     service
         .set_visible(true)
@@ -1023,13 +1042,14 @@ async fn receive_nearby(
             }
             decision
         };
-        let result = tokio::select! {
-            r = request.receive(&ropts, &opts, &events, decide) => r,
-            _ = tokio::signal::ctrl_c() => {
-                events.bar.abandon();
-                bail!("cancelled (partial files are kept and will resume next time)");
-            }
-        };
+        // Each request gets its own way to cancel.
+        let opts = net.options(false);
+        let receiving = request.receive(&ropts, &opts, &events, decide);
+        let result = until_done(receiving, &opts.cancel, &events.bar).await;
+        if let Err(rusp_core::Error::Cancelled) = result {
+            events.bar.abandon();
+            bail!("cancelled (partial files are kept and will resume next time)");
+        }
         events.bar.finish_and_clear();
         let summary = match result {
             // A clear no: keep waiting for someone else. A question left

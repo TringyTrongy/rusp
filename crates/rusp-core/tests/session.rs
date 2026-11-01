@@ -110,7 +110,7 @@ async fn sender_leaving_withdraws_the_question() {
     .await
     .expect("the question was withdrawn");
 
-    assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+    assert!(matches!(result, Err(Error::PeerCancelled(_))), "{result:?}");
     assert!(events.cancelled());
     // The decide future is gone.
     assert!(matches!(
@@ -166,7 +166,7 @@ async fn sender_resetting_withdraws_the_question() {
     .await
     .expect("the question was withdrawn");
 
-    assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+    assert!(matches!(result, Err(Error::PeerCancelled(_))), "{result:?}");
     assert!(events.cancelled());
 }
 
@@ -203,7 +203,7 @@ async fn cancel_message_withdraws_the_question() {
     .await
     .unwrap();
     assert!(
-        matches!(&result, Err(Error::Cancelled(r)) if r == "changed my mind"),
+        matches!(&result, Err(Error::PeerCancelled(r)) if r == "changed my mind"),
         "{result:?}"
     );
     assert!(events.cancelled());
@@ -227,7 +227,10 @@ async fn a_quick_answer_is_not_a_cancellation() {
     let result = receive_session(link(r), &ropts, opts(), &events, |_| async { false }).await;
     assert!(!events.cancelled());
     assert!(
-        matches!(result, Err(Error::Declined(_)) | Err(Error::Io(_))),
+        matches!(
+            result,
+            Err(Error::Declined(_) | Error::Io(_) | Error::ConnectionLost(_))
+        ),
         "{result:?}"
     );
 }
@@ -266,7 +269,10 @@ async fn interrupted_file_keeps_every_byte_received() {
         drop(s);
     };
     let (result, ()) = tokio::join!(receiving, sending);
-    assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(Error::ConnectionLost(_))),
+        "{result:?}"
+    );
     let part = std::fs::read(dst.path().join("big.bin.rusp-part")).unwrap();
     assert_eq!(part.len(), data.len());
     assert!(part == data);

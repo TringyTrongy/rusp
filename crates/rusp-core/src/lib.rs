@@ -40,8 +40,8 @@ pub use protocol::{FileMeta, Offer, Platform};
 pub use route::{Route, RouteKind};
 pub use session::Link;
 pub use transfer::{
-    Decision, Incoming, ReceiveOptions, ReceiveSummary, SendItem, SendRequest, Source, receive,
-    receive_session, send, send_session, send_with_new_code,
+    Cancel, Decision, Incoming, ReceiveOptions, ReceiveSummary, SendItem, SendRequest, Source,
+    receive, receive_session, send, send_session, send_with_new_code,
 };
 pub use transport::Options;
 pub use util::{format_bytes, sanitize_rel_path};

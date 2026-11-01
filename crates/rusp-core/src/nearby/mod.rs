@@ -500,8 +500,9 @@ impl NearbyService {
 
     /// Ask `device` to take `req`, and send it once accepted. Gives up with
     /// [`Error::NoAnswer`](crate::Error::NoAnswer) if nobody answers on the
-    /// other side in time. Only the direct-link part of `opts` applies: with
-    /// a provider there, the transfer may move onto a direct link, as with
+    /// other side in time. Only the direct-link part of `opts` and its
+    /// [`cancel`](Options::cancel) apply: with a provider there, the
+    /// transfer may move onto a direct link, as with
     /// [`send_session`](crate::send_session).
     pub async fn send_to(
         &self,

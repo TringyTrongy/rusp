@@ -55,6 +55,8 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(100);
 /// Room for any message that carries credentials, so serialising one never
 /// moves it and leaves an unwiped copy behind.
 const MSG_BUF: usize = 1 << 10;
+/// How long a side that cancels gives `Cancel` to reach the other.
+const CANCEL_WITHIN: Duration = Duration::from_secs(1);
 
 /// An authenticated channel to the peer.
 pub struct Link {
@@ -291,6 +293,42 @@ impl Outgoing {
             None => io::Error::from(io::ErrorKind::BrokenPipe).into(),
         }
     }
+
+    /// Whether `other` writes to the same link.
+    fn same(&self, other: &Outgoing) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+}
+
+/// Send `Cancel` on each of `links` at once, where both sides agreed on it,
+/// and give it [`CANCEL_WITHIN`] to get out. Best effort: a link that is
+/// gone or stuck is left be.
+pub(crate) async fn cancel_on(links: Vec<Outgoing>) {
+    let cancel = Msg::Cancel {
+        reason: String::new(),
+    };
+    let mut sends = tokio::task::JoinSet::new();
+    let mut distinct: Vec<Outgoing> = Vec::new();
+    for out in links {
+        if distinct.iter().any(|d| d.same(&out)) {
+            continue;
+        }
+        distinct.push(out.clone());
+        let cancel = cancel.clone();
+        sends.spawn(async move {
+            out.send_msg(&cancel).await?;
+            out.flush().await
+        });
+    }
+    let all = sends.len();
+    let mut told = 0;
+    let _ = timeout(CANCEL_WITHIN, async {
+        while let Some(sent) = sends.join_next().await {
+            told += usize::from(matches!(sent, Ok(Ok(()))));
+        }
+    })
+    .await;
+    tracing::info!(links = all, told, "sent Cancel");
 }
 
 async fn write_frames(
@@ -536,6 +574,20 @@ impl FrameSource {
         self.active.frames
     }
 
+    /// Every link to the sender still held: the active one, the standby,
+    /// and a direct one handed over.
+    pub(crate) fn links(&self) -> Vec<Outgoing> {
+        [
+            Some(&self.active),
+            self.standby.as_ref(),
+            self.upcoming.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|l| l.out.clone())
+        .collect()
+    }
+
     pub(crate) async fn next_msg(&mut self) -> Result<Msg> {
         match self.next(Place::Between { next: 0 }).await? {
             Inbound::Msg(msg) => Ok(msg),
@@ -759,6 +811,7 @@ impl FrameSource {
         drop(frame);
         match msg {
             Msg::Ping => Ok(()),
+            Msg::Cancel { reason } => Err(Error::PeerCancelled(reason)),
             Msg::LinkLost { generation: 0 } => {
                 self.fall_forward(place, Error::protocol("the original link broke"))
                     .await
@@ -786,6 +839,7 @@ impl FrameSource {
         drop(frame);
         match msg {
             Msg::Ping => Ok(()),
+            Msg::Cancel { reason } => Err(Error::PeerCancelled(reason)),
             Msg::LinkLost { generation } if generation == self.active.generation => {
                 self.fall_back(place, Error::protocol("the direct link broke"))
                     .await
@@ -998,7 +1052,7 @@ impl FrameSource {
 /// `Some` with what to hand on, if anything, or `None` if it doesn't.
 fn picks_up(place: Place, msg: &Msg, exact: bool) -> Option<Option<Msg>> {
     match (place, msg) {
-        (_, Msg::Error { .. }) => Some(Some(msg.clone())),
+        (_, Msg::Error { .. } | Msg::Cancel { .. }) => Some(Some(msg.clone())),
         (Place::File { index, got }, Msg::Continue { index: i, offset }) => {
             (*i == index && *offset == got).then_some(None)
         }
@@ -1089,6 +1143,14 @@ impl FrameSink {
     /// The original link's writer, for the control side.
     pub(crate) fn outgoing(&self) -> Outgoing {
         self.active.out.clone()
+    }
+
+    /// Every link to the receiver still held: the active one, and the
+    /// original while a direct one is active.
+    pub(crate) fn links(&self) -> Vec<Outgoing> {
+        let mut links = vec![self.active.out.clone()];
+        links.extend(self.original.clone());
+        links
     }
 
     /// Start taking direct links from the control side.
@@ -1940,6 +2002,13 @@ mod tests {
         assert!(matches!(
             picks_up(between, &Msg::Done, false),
             Some(Some(Msg::Done))
+        ));
+        let cancel = Msg::Cancel {
+            reason: String::new(),
+        };
+        assert!(matches!(
+            picks_up(file, &cancel, true),
+            Some(Some(Msg::Cancel { .. }))
         ));
         assert!(matches!(
             picks_up(

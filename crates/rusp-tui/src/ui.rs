@@ -5,7 +5,7 @@ use ratatui::widgets::{Block, BorderType, Clear, LineGauge, List, ListItem, Para
 use rusp_core::{Code, NearbyMode, PeerView, RouteKind, Trust, format_bytes};
 
 use crate::input::TextField;
-use crate::{App, Consent, HOME_ITEMS, Screen, SettingsForm, Transfer, plural};
+use crate::{App, Consent, Ended, HOME_ITEMS, Screen, SettingsForm, Transfer, plural};
 
 // The departure-board palette shared with the app: board blue, flap charcoal,
 // platform yellow for whatever is live.
@@ -562,14 +562,15 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
             ),
             Span::raw(t.status.clone()),
         ]),
-        Some(Ok(msg)) => {
+        Some(Ended::Done(msg)) => {
             let took = t
                 .elapsed
                 .map(|d| format!(" in {}", fmt_duration(d)))
                 .unwrap_or_default();
             Line::from(vec!["✓ ".bold().fg(OK), format!("{msg}{took}").bold()])
         }
-        Some(Err(e)) => Line::from(vec!["✗ ".bold().fg(BAD), e.clone().fg(BAD)]),
+        Some(Ended::Stopped(msg)) => Line::from(vec!["■ ".fg(MUTED), msg.clone().bold()]),
+        Some(Ended::Failed(e)) => Line::from(vec!["✗ ".bold().fg(BAD), e.clone().fg(BAD)]),
     };
     f.render_widget(
         Paragraph::new(status).wrap(Wrap { trim: true }),

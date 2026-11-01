@@ -9,7 +9,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusp_core::crypto::{Role, SecureChannel};
 use rusp_core::direct::loopback::{
@@ -23,7 +23,7 @@ use rusp_core::direct::{
 use rusp_core::events::{DirectStage, Event, EventSink, NoEvents};
 use rusp_core::protocol::{KIND_DATA, KIND_MSG, Msg, Platform};
 use rusp_core::{
-    Code, Link, Options, ReceiveOptions, ReceiveSummary, SendRequest, Via, receive_session,
+    Code, Error, Link, Options, ReceiveOptions, ReceiveSummary, SendRequest, Via, receive_session,
     send_session,
 };
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
@@ -2034,4 +2034,344 @@ async fn a_v1_sender_gets_a_v1_accept_from_a_capable_receiver() {
     received.unwrap();
     assert_eq!(std::fs::read(dst.path().join("old.txt")).unwrap(), data);
     assert_eq!(r.networks(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Stopping: cancelled by either side, or a side that just vanishes
+// ---------------------------------------------------------------------------
+
+/// How soon the other side must notice that a transfer stopped.
+const NOTICED_WITHIN: Duration = Duration::from_secs(2);
+
+/// Neither side can set up a direct link, so the transfer stays on the
+/// original one.
+fn no_direct() -> LoopbackConfig {
+    let mut c = config();
+    c.caps.host.clear();
+    c.caps.join.clear();
+    c
+}
+
+/// A PC on 2.4 GHz Wi-Fi that may leave it, so a phone's plan asks it.
+fn pc_on_24() -> LoopbackConfig {
+    let mut c = config();
+    c.caps = DirectCaps {
+        host: vec![HostKind::WinGroup],
+        join: vec![JoinKind::Station],
+        sta_band: Some(Band::TwoGhz),
+        can_leave: true,
+        leave_min: 16 * MB,
+        perm: Perm::Granted,
+        ..DirectCaps::new(Platform::Windows)
+    };
+    c
+}
+
+/// Run a transfer and, as soon as `point` holds for the sender's and the
+/// receiver's events and whether the receiver was asked about the offer,
+/// cancel it on side `by`. The receiver accepts only with `accept`. The
+/// side that cancelled must end with `Cancelled`, the other with
+/// `PeerCancelled` within [`NOTICED_WITHIN`], and every network brought up
+/// must have come down exactly once. Returns both sides' events.
+async fn stop_at(
+    sc: LoopbackConfig,
+    rc: LoopbackConfig,
+    timeouts: Timeouts,
+    by: Side,
+    accept: bool,
+    point: impl Fn(&Rec, &Rec, bool) -> bool,
+) -> (Rec, Rec) {
+    let _turn = turn().await;
+    let s = provider(sc);
+    let r = provider(rc);
+    let Files {
+        req,
+        ropts,
+        src: _src,
+        dst: _dst,
+    } = files(&data(BIG, 30));
+    let (ls, lr) = links(Some(L0), PeerTrust::Code).await;
+    let (send_opts, recv_opts) = (opts(&s, timeouts.clone()), opts(&r, timeouts));
+    let (se, re) = (Rec::default(), Rec::default());
+    let asked = AtomicBool::new(false);
+    let ended = AtomicUsize::new(0);
+    let sending = async {
+        let sent = send_session(ls, req, &send_opts, &se).await;
+        ended.fetch_add(1, Ordering::SeqCst);
+        (sent, Instant::now())
+    };
+    let receiving = async {
+        let asked = &asked;
+        let decide = move |_| async move {
+            asked.store(true, Ordering::SeqCst);
+            if !accept {
+                std::future::pending::<()>().await;
+            }
+            true
+        };
+        let received = receive_session(lr, &ropts, &recv_opts, &re, decide).await;
+        ended.fetch_add(1, Ordering::SeqCst);
+        (received.map(|_| ()), Instant::now())
+    };
+    let cancel = async {
+        while !point(&se, &re, asked.load(Ordering::SeqCst)) {
+            if ended.load(Ordering::SeqCst) > 0 {
+                return None;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        let at = Instant::now();
+        match by {
+            Side::Sender => send_opts.cancel.cancel(),
+            Side::Receiver => recv_opts.cancel.cancel(),
+        }
+        Some(at)
+    };
+    let ((sent, sent_at), (received, received_at), at) =
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(sending, receiving, cancel)
+        })
+        .await
+        .expect("the transfer hung");
+    let at = at.expect("the transfer ended before the point to cancel at");
+    let (mine, theirs, theirs_at) = match by {
+        Side::Sender => (sent, received, received_at),
+        Side::Receiver => (received, sent, sent_at),
+    };
+    assert!(
+        matches!(mine, Err(Error::Cancelled)),
+        "{by:?} cancelled: {mine:?}"
+    );
+    assert!(
+        matches!(theirs, Err(Error::PeerCancelled(_))),
+        "{by:?} cancelled, and the other side got {theirs:?}"
+    );
+    let took = theirs_at.duration_since(at);
+    assert!(
+        took < NOTICED_WITHIN,
+        "{by:?} cancelled, noticed after {took:?}"
+    );
+    // Give the guards a moment once the sessions are done.
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.teardowns(), s.networks(), "sender teardowns");
+    assert_eq!(r.teardowns(), r.networks(), "receiver teardowns");
+    (se, re)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_while_the_receiver_decides() {
+    for by in [Side::Sender, Side::Receiver] {
+        let (_, re) = stop_at(
+            config(),
+            config(),
+            fast_timeouts(),
+            by,
+            false,
+            |_, _, asked| asked,
+        )
+        .await;
+        // The question is withdrawn when the sender is the one that cancelled.
+        let withdrawn = re.events().iter().any(|e| matches!(e, Event::Cancelled));
+        assert_eq!(withdrawn, by == Side::Sender);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_on_the_original_link() {
+    for by in [Side::Sender, Side::Receiver] {
+        stop_at(
+            no_direct(),
+            no_direct(),
+            fast_timeouts(),
+            by,
+            true,
+            |_, r, _| r.progress().last().is_some_and(|done| *done > MB),
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_while_the_host_starts() {
+    for by in [Side::Sender, Side::Receiver] {
+        let mut rc = config();
+        rc.host_delay = Duration::from_secs(30);
+        stop_at(config(), rc, fast_timeouts(), by, true, |_, r, _| {
+            r.saw(DirectStage::Hosting)
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_while_the_host_waits_for_the_joiner() {
+    for by in [Side::Sender, Side::Receiver] {
+        let mut sc = config();
+        sc.join_delay = Duration::from_secs(30);
+        stop_at(sc, config(), fast_timeouts(), by, true, |s, _, _| {
+            s.saw(DirectStage::Joining)
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_while_the_sender_hosts() {
+    // A receiver that can't host leaves the network to the sender, which
+    // waits for it to pair, as a PC does for a phone.
+    for by in [Side::Sender, Side::Receiver] {
+        let mut rc = config();
+        rc.caps.host.clear();
+        rc.join_delay = Duration::from_secs(30);
+        stop_at(config(), rc, fast_timeouts(), by, true, |_, r, _| {
+            r.saw(DirectStage::Joining)
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_while_asking_to_leave_the_wifi() {
+    // The sending PC is asked, and nobody answers.
+    for by in [Side::Sender, Side::Receiver] {
+        let (se, _) = stop_at(
+            pc_on_24(),
+            config(),
+            fast_timeouts(),
+            by,
+            true,
+            |s, _, _| s.asked() > 0,
+        )
+        .await;
+        // The question is closed with the transfer.
+        let open = se
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::DirectConsent { reply, .. } if reply.is_open()));
+        assert!(!open, "{by:?} cancelled, and the question stayed open");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_on_the_direct_link() {
+    // Slow enough that the transfer is still on it.
+    let timeouts = Timeouts {
+        speed_check: Duration::from_secs(120),
+        ..fast_timeouts()
+    };
+    for by in [Side::Sender, Side::Receiver] {
+        let mut sc = config();
+        sc.fault = Fault {
+            throttle_bps: Some(4 * MB),
+            ..Fault::default()
+        };
+        stop_at(sc, config(), timeouts.clone(), by, true, |s, r, _| {
+            s.switched() && r.switched()
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_while_moving_onto_the_direct_link() {
+    // As soon as the sender moved, whether or not the receiver followed.
+    let timeouts = Timeouts {
+        speed_check: Duration::from_secs(120),
+        ..fast_timeouts()
+    };
+    for by in [Side::Sender, Side::Receiver] {
+        let mut sc = config();
+        sc.fault = Fault {
+            throttle_bps: Some(4 * MB),
+            ..Fault::default()
+        };
+        stop_at(sc, config(), timeouts.clone(), by, true, |s, _, _| {
+            s.switched()
+        })
+        .await;
+    }
+}
+
+/// Run a transfer and, as soon as `point` holds for the sender's and the
+/// receiver's events, drop side `gone`, the way a crash or an older build
+/// leaves: without a word. The other side must end within
+/// [`NOTICED_WITHIN`] with `ConnectionLost`, and every network must come
+/// down once.
+async fn vanish_at(
+    sc: LoopbackConfig,
+    rc: LoopbackConfig,
+    gone: Side,
+    point: impl Fn(&Rec, &Rec) -> bool,
+) {
+    let _turn = turn().await;
+    let s = provider(sc);
+    let r = provider(rc);
+    let Files {
+        req,
+        ropts,
+        src: _src,
+        dst: _dst,
+    } = files(&data(BIG, 31));
+    let (ls, lr) = links(Some(L0), PeerTrust::Code).await;
+    let (send_opts, recv_opts) = (opts(&s, fast_timeouts()), opts(&r, fast_timeouts()));
+    let (se, re) = (Rec::default(), Rec::default());
+    type Running<'a> = std::pin::Pin<Box<dyn Future<Output = rusp_core::Result<()>> + 'a>>;
+    let mut sending: Running = Box::pin(send_session(ls, req, &send_opts, &se));
+    let mut receiving: Running = Box::pin(async {
+        receive_session(lr, &ropts, &recv_opts, &re, |_| async { true })
+            .await
+            .map(|_| ())
+    });
+    while !point(&se, &re) {
+        tokio::select! {
+            r = &mut sending => panic!("the transfer ended first: {r:?}"),
+            r = &mut receiving => panic!("the transfer ended first: {r:?}"),
+            () = sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    let left = match gone {
+        Side::Sender => {
+            drop(sending);
+            receiving
+        }
+        Side::Receiver => {
+            drop(receiving);
+            sending
+        }
+    };
+    let result = tokio::time::timeout(NOTICED_WITHIN, left)
+        .await
+        .unwrap_or_else(|_| panic!("{gone:?} vanished, and the other side didn't notice"));
+    assert!(
+        matches!(result, Err(Error::ConnectionLost(_))),
+        "{gone:?} vanished: {result:?}"
+    );
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.teardowns(), s.networks(), "sender teardowns");
+    assert_eq!(r.teardowns(), r.networks(), "receiver teardowns");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_that_vanishes_mid_transfer_is_a_lost_connection() {
+    for gone in [Side::Sender, Side::Receiver] {
+        vanish_at(no_direct(), no_direct(), gone, |_, r| {
+            r.progress().last().is_some_and(|done| *done > MB)
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_that_vanishes_during_setup_is_noticed_at_once() {
+    // The side waiting for the other to join, or to pair, doesn't wait for
+    // the attempt to time out.
+    for gone in [Side::Sender, Side::Receiver] {
+        let mut sc = config();
+        sc.join_delay = Duration::from_secs(30);
+        vanish_at(sc, config(), gone, |s, _| s.saw(DirectStage::Joining)).await;
+        let mut rc = config();
+        rc.caps.host.clear();
+        rc.join_delay = Duration::from_secs(30);
+        vanish_at(config(), rc, gone, |_, r| r.saw(DirectStage::Joining)).await;
+    }
 }

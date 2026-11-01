@@ -48,8 +48,19 @@ pub enum Error {
     #[error("the transfer was declined{}", if .0.is_empty() { String::new() } else { format!(": {}", .0) })]
     Declined(String),
 
+    /// The other side cancelled, with its reason, if it gave one.
     #[error("the other side cancelled the transfer{}", if .0.is_empty() { String::new() } else { format!(": {}", .0) })]
-    Cancelled(String),
+    PeerCancelled(String),
+
+    /// This side cancelled, through the [`Cancel`](crate::Cancel) in its options.
+    #[error("cancelled")]
+    Cancelled,
+
+    /// The link to the other side broke without a word from it: it crashed,
+    /// is an older build that just hangs up, or the network went away. The
+    /// error underneath is for the log.
+    #[error("the connection to the other device was lost")]
+    ConnectionLost(#[source] io::Error),
 
     #[error("the other side reported an error: {0}")]
     Remote(String),
@@ -83,4 +94,34 @@ impl Error {
     pub(crate) fn protocol(msg: impl Into<String>) -> Self {
         Error::Protocol(msg.into())
     }
+
+    /// This error as [`ConnectionLost`](Error::ConnectionLost) when all it
+    /// says is that the link to the other side broke. Only for errors from
+    /// a transfer under way, where that is what such an error means.
+    pub(crate) fn lost(self) -> Self {
+        match self {
+            Error::Io(e) if broke(&e) => {
+                tracing::info!("the connection to the other device was lost: {e}");
+                Error::ConnectionLost(e)
+            }
+            e => e,
+        }
+    }
+}
+
+/// Whether `e` says the connection broke: closed, reset or aborted by the
+/// other end, or gone with the network.
+pub(crate) fn broke(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    )
 }

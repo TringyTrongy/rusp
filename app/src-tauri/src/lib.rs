@@ -19,8 +19,8 @@ use rusp_core::nearby::{Device, NearbyMode, NearbyService, Prober};
 use rusp_core::route::Attempt;
 use rusp_core::transfer::Decision;
 use rusp_core::{
-    Code, CodeStyle, Event, Incoming, Offer, Options, Platform, ReceiveOptions, ReceiveSummary,
-    Reply, Route, RouteKind, SendRequest, Settings, Source, Trust, Via,
+    Cancel, Code, CodeStyle, Event, Incoming, Offer, Options, Platform, ReceiveOptions,
+    ReceiveSummary, Reply, Route, RouteKind, SendRequest, Settings, Source, Trust, Via,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -43,6 +43,8 @@ enum Phase {
     Offer,
     Transferring,
     Done,
+    /// Cancelled on the other device: not a failure.
+    Stopped,
     Failed,
 }
 
@@ -297,6 +299,8 @@ struct Inner {
     picked: Vec<Picked>,
     status: Status,
     task: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// Cancels the transfer `task` runs.
+    stop: Option<Cancel>,
     decision: Option<oneshot::Sender<Decision>>,
     /// The answer to a question about leaving the Wi-Fi network.
     consent: Option<Reply>,
@@ -332,10 +336,14 @@ struct AppState(Mutex<Inner>);
 
 impl Inner {
     /// The options for a transfer starting now, with the direct-link
-    /// provider while "Direct connection" is on.
-    fn options(&self) -> Options {
-        self.settings
-            .with_direct(self.settings.options(), self.direct.as_ref())
+    /// provider while "Direct connection" is on. Its cancel is kept for the
+    /// Cancel button.
+    fn options(&mut self) -> Options {
+        let opts = self
+            .settings
+            .with_direct(self.settings.options(), self.direct.as_ref());
+        self.stop = Some(opts.cancel.clone());
+        opts
     }
 
     /// Start tracking a new transfer: what happens to the old one no longer
@@ -549,7 +557,7 @@ fn apply_event(inner: &mut Inner, ev: Event) {
             inner.decision = None;
             st.phase = Phase::Waiting;
             st.offer = None;
-            st.message = "The sender cancelled".into();
+            st.message = format!("{} cancelled", other_side(st, true));
         }
         Event::Peer(p) => {
             if st.sending && st.phase == Phase::Waiting {
@@ -621,32 +629,62 @@ fn finish(app: &AppHandle, generation: u64, result: rusp_core::Result<Option<Rec
     }
     update(app, generation, |inner| {
         inner.task = None;
+        inner.stop = None;
         inner.decision = None;
         inner.consent = None;
         inner.route.on_event(&Event::Finished);
         inner.status.route = RouteView::of(&inner.route);
-        let st = &mut inner.status;
-        st.current = None;
-        st.consent = None;
-        match result {
-            Ok(None) => {
-                st.phase = Phase::Done;
-                st.message = "Sent".into();
-            }
-            Ok(Some(summary)) => {
-                st.phase = Phase::Done;
-                st.saved_files = summary.files.len();
-                st.text = summary.text;
-                st.message = "Received".into();
-            }
-            // Declining is the user's own choice, not a failure: just go back.
-            Err(rusp_core::Error::Declined(_)) if !st.sending => *st = Status::default(),
-            Err(e) => {
-                st.phase = Phase::Failed;
-                st.error = Some(e.to_string());
-            }
-        }
+        ended(&mut inner.status, result);
     });
+}
+
+/// Show how a transfer ended.
+fn ended(st: &mut Status, result: rusp_core::Result<Option<ReceiveSummary>>) {
+    st.current = None;
+    st.consent = None;
+    match result {
+        Ok(None) => {
+            st.phase = Phase::Done;
+            st.message = "Sent".into();
+        }
+        Ok(Some(summary)) => {
+            st.phase = Phase::Done;
+            st.saved_files = summary.files.len();
+            st.text = summary.text;
+            st.message = "Received".into();
+        }
+        // Declining or cancelling is the user's own choice, not a
+        // failure: just go back.
+        Err(rusp_core::Error::Declined(_)) if !st.sending => *st = Status::default(),
+        Err(rusp_core::Error::Cancelled) => *st = Status::default(),
+        Err(rusp_core::Error::PeerCancelled(_)) => {
+            st.phase = Phase::Stopped;
+            st.message = format!("{} cancelled", other_side(st, true));
+        }
+        Err(rusp_core::Error::ConnectionLost(_)) => {
+            st.phase = Phase::Failed;
+            st.error = Some(format!(
+                "The connection to {} was lost",
+                other_side(st, false)
+            ));
+        }
+        Err(e) => {
+            st.phase = Phase::Failed;
+            st.error = Some(e.to_string());
+        }
+    }
+}
+
+/// The other device, by name when known, else as "the sender" or "the
+/// receiver", capitalised to start a sentence.
+fn other_side(st: &Status, capital: bool) -> String {
+    match (&st.peer, st.sending, capital) {
+        (Some(p), ..) => p.name.clone(),
+        (None, true, true) => "The receiver".into(),
+        (None, true, false) => "the receiver".into(),
+        (None, false, true) => "The sender".into(),
+        (None, false, false) => "the sender".into(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1221,8 +1259,21 @@ fn cancel(app: AppHandle, state: State<AppState>) {
     {
         let mut inner = state.0.lock().unwrap();
         inner.begin();
-        if let Some(task) = inner.task.take() {
-            task.abort();
+        if let Some(stop) = inner.stop.take() {
+            stop.cancel();
+        }
+        if let Some(mut task) = inner.task.take() {
+            // The transfer tells the other device and takes any direct link
+            // down by itself; only one that hangs at that is cut off.
+            tauri::async_runtime::spawn(async move {
+                if tokio::time::timeout(Cancel::GRACE, &mut task)
+                    .await
+                    .is_err()
+                {
+                    tracing::info!("the cancelled transfer didn't end in time; aborting it");
+                    task.abort();
+                }
+            });
         }
         inner.decision = None;
         inner.status = Status::default();
@@ -1706,6 +1757,59 @@ mod tests {
         );
         assert_eq!(inner.status.code.as_deref(), Some("170-266"));
         assert_eq!(inner.status.warnings.len(), 1);
+    }
+
+    #[test]
+    fn the_other_side_cancelling_is_a_stop_not_a_failure() {
+        let bob = PeerView {
+            name: "Bob's Phone".into(),
+            platform: Platform::Android,
+            trust: Trust::Remembered,
+            check: None,
+            knows_you: true,
+            calls_itself: None,
+        };
+        let mut st = Status {
+            phase: Phase::Transferring,
+            sending: true,
+            peer: Some(bob),
+            ..Default::default()
+        };
+        ended(&mut st, Err(rusp_core::Error::PeerCancelled(String::new())));
+        assert!(st.phase == Phase::Stopped && st.error.is_none());
+        assert_eq!(st.message, "Bob's Phone cancelled");
+        assert_eq!(serde_json::to_value(&st).unwrap()["phase"], "stopped");
+
+        // Without a name, by the part it plays.
+        let mut st = Status {
+            phase: Phase::Transferring,
+            ..Default::default()
+        };
+        ended(&mut st, Err(rusp_core::Error::PeerCancelled("x".into())));
+        assert_eq!(st.message, "The sender cancelled");
+
+        // Gone without a word: the raw error stays out of sight.
+        let mut st = Status {
+            phase: Phase::Transferring,
+            sending: true,
+            ..Default::default()
+        };
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionAborted);
+        ended(&mut st, Err(rusp_core::Error::ConnectionLost(reset)));
+        assert!(st.phase == Phase::Failed);
+        assert_eq!(
+            st.error.as_deref(),
+            Some("The connection to the receiver was lost")
+        );
+
+        // Cancelled here: straight back.
+        let mut st = Status {
+            phase: Phase::Transferring,
+            sending: true,
+            ..Default::default()
+        };
+        ended(&mut st, Err(rusp_core::Error::Cancelled));
+        assert!(st.phase == Phase::Idle && st.error.is_none());
     }
 
     #[test]

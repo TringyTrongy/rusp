@@ -24,7 +24,9 @@ tauri-plugin-fs = "2"
 tauri-plugin-opener = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+# Time: a cancelled transfer gets a few seconds to end by itself, and
+# direct links on Android wait on Wi-Fi Direct's answers.
+tokio = { workspace = true, features = ["sync", "time"] }
 tracing = { workspace = true }
 # The log: a file on desktop, logcat on Android.
 tracing-subscriber = { workspace = true }
@@ -46,5 +48,3 @@ jni = "0.21"
 ndk-context = "0.1"
 # The phone's address on a Wi-Fi Direct group.
 if-addrs = "0.13"
-# Direct links wait on Wi-Fi Direct's answers.
-tokio = { workspace = true, features = ["time"] }

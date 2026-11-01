@@ -660,7 +660,7 @@ async fn a_sender_that_gives_up_closes_the_question() {
         .unwrap();
     assert!(matches!(sent, Err(Error::NoAnswer)), "{sent:?}");
     assert!(
-        matches!(&got, Err(Error::Cancelled(r)) if r == "nobody answered"),
+        matches!(&got, Err(Error::PeerCancelled(r)) if r == "nobody answered"),
         "{got:?}"
     );
     assert!(events.cancelled());

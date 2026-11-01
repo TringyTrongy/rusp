@@ -24,7 +24,7 @@ use crate::events::{Event, EventSink, Trust, Via};
 use crate::identity::{key_id, sanitize_name};
 use crate::protocol::Features;
 use crate::session::Link;
-use crate::transfer::{SendRequest, send_session};
+use crate::transfer::{SendRequest, send_session, unless_cancelled};
 use crate::transport::Options;
 
 /// Between dialing one address of a device and the next.
@@ -41,9 +41,12 @@ pub(super) async fn send_to(
     if req.is_empty() {
         return Err(Error::Input("nothing to send".into()));
     }
-    let (link, met) = timeout(shared.limits.handshake, connect(shared, device, events))
-        .await
-        .map_err(|_| Error::protocol(format!("{} didn't answer in time", device.name)))??;
+    let connect = async {
+        timeout(shared.limits.handshake, connect(shared, device, events))
+            .await
+            .map_err(|_| Error::protocol(format!("{} didn't answer in time", device.name)))?
+    };
+    let (link, met) = unless_cancelled(&opts.cancel, connect).await?;
     send_session(link, req, opts, events).await?;
     if met.peer.trust == Trust::Remembered {
         let saved = shared.update_known(|k| k.seen(&met.key, met.peer.platform, met.addr));

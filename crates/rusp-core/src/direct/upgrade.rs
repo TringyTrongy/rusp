@@ -944,6 +944,9 @@ pub(crate) async fn run_sender(
     let mut direct: Option<(u32, Frames)> = None;
     let mut direct_via: Option<Via> = None;
     let mut attempt: Option<Attempt<'_>> = None;
+    // The attempt under way takes a device off its network, and the
+    // original link with it.
+    let mut attempt_leaves = false;
     let mut mailbox: Option<Mailbox> = None;
     let mut attempts = 0usize;
     let mut on_direct = false;
@@ -1076,6 +1079,7 @@ pub(crate) async fn run_sender(
                             let (posts, inbox) = Mailbox::new(generation);
                             mailbox = Some(posts);
                             let Some(out) = original_out.clone() else { continue };
+                            attempt_leaves = plan.leaves;
                             attempt = Some(Box::pin(up.run(plan, out, inbox, by)));
                         }
                         Ok(m @ (Msg::DirectHostUp { .. }
@@ -1090,7 +1094,7 @@ pub(crate) async fn run_sender(
                             let _ = ctl.send(Ctl::Failed(Error::Remote(message)));
                         }
                         Ok(Msg::Cancel { reason }) => {
-                            let _ = ctl.send(Ctl::Failed(Error::Cancelled(reason)));
+                            let _ = ctl.send(Ctl::Failed(Error::PeerCancelled(reason)));
                         }
                         Ok(other) => {
                             let _ = ctl.send(Ctl::Failed(other.unexpected()));
@@ -1111,12 +1115,16 @@ pub(crate) async fn run_sender(
                         original_out = None;
                         let _ = ctl.send(Ctl::StandbyLost);
                         standby_lost_event(events);
-                    } else if attempt.is_some() || direct.is_some() {
+                    } else if direct.is_some() || (attempt.is_some() && attempt_leaves) {
                         // A direct link on its way may carry the transfer on.
                         original_out = None;
                         stranded = Some(again(&error));
                         let _ = ctl.send(Ctl::Lost { generation: 0, error });
                     } else {
+                        // Nobody left their network for an attempt under
+                        // way, so the receiver is gone, and so is the attempt.
+                        attempt = None;
+                        mailbox = None;
                         let _ = ctl.send(Ctl::Failed(error));
                     }
                 }
@@ -1137,6 +1145,9 @@ pub(crate) async fn run_sender(
                         }
                         Ok(Msg::Error { message }) => {
                             let _ = ctl.send(Ctl::Failed(Error::Remote(message)));
+                        }
+                        Ok(Msg::Cancel { reason }) => {
+                            let _ = ctl.send(Ctl::Failed(Error::PeerCancelled(reason)));
                         }
                         Ok(other) => {
                             let _ = ctl.send(Ctl::Failed(other.unexpected()));
@@ -1269,6 +1280,9 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
     let mut look = true;
     let mut tried: Vec<DirectPlan> = Vec::new();
     let mut attempt: Option<Attempt<'_>> = None;
+    // The attempt under way takes a device off its network, and the
+    // original link with it.
+    let mut attempt_leaves = false;
     let mut mailbox: Option<Mailbox> = None;
     let mut direct_via: Option<Via> = None;
     let mut on_direct = false;
@@ -1291,6 +1305,7 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
                 let out = out.clone();
                 let _ = out.send_msg(&Msg::DirectPlan(plan.clone())).await;
                 let deadline = Instant::now() + up.budget(&plan);
+                attempt_leaves = plan.leaves;
                 attempt = Some(Box::pin(up.run(plan, out, inbox, deadline)));
             }
         }
@@ -1352,6 +1367,12 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
                 Some(Report::OriginalLost) => {
                     tracing::info!(setting_up = attempt.is_some(), "the original link broke");
                     original_out = None;
+                    // Unless someone left their network for the attempt
+                    // under way, the sender is gone, and so is the attempt.
+                    if !attempt_leaves {
+                        attempt = None;
+                        mailbox = None;
+                    }
                     if attempt.is_none() {
                         ready = None;
                     }
