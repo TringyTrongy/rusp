@@ -1,6 +1,7 @@
 use std::io;
 
 use crate::crypto::Role;
+use crate::util::peer_reason;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -93,6 +94,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     pub(crate) fn protocol(msg: impl Into<String>) -> Self {
         Error::Protocol(msg.into())
+    }
+
+    /// The other side cancelled for `reason`, tidied up to be shown and
+    /// logged.
+    pub(crate) fn peer_cancelled(reason: &str) -> Self {
+        Error::PeerCancelled(peer_reason(reason))
     }
 
     /// This error as [`ConnectionLost`](Error::ConnectionLost) when all it

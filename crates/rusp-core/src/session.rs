@@ -811,7 +811,7 @@ impl FrameSource {
         drop(frame);
         match msg {
             Msg::Ping => Ok(()),
-            Msg::Cancel { reason } => Err(Error::PeerCancelled(reason)),
+            Msg::Cancel { reason } => Err(Error::peer_cancelled(&reason)),
             Msg::LinkLost { generation: 0 } => {
                 self.fall_forward(place, Error::protocol("the original link broke"))
                     .await
@@ -839,7 +839,7 @@ impl FrameSource {
         drop(frame);
         match msg {
             Msg::Ping => Ok(()),
-            Msg::Cancel { reason } => Err(Error::PeerCancelled(reason)),
+            Msg::Cancel { reason } => Err(Error::peer_cancelled(&reason)),
             Msg::LinkLost { generation } if generation == self.active.generation => {
                 self.fall_back(place, Error::protocol("the direct link broke"))
                     .await

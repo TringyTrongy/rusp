@@ -465,6 +465,10 @@ pub async fn send_session(
     let (resume, peer_caps, agreed) = match answered {
         Ok(answer) => answer,
         Err(Error::Cancelled) => {
+            // Nothing is agreed on a code link before the answer. Every
+            // build that knows features knows `Cancel`, and one that
+            // doesn't fails either way.
+            sink.agree(sink.agreed() | Features::CANCEL);
             tell_cancelled(sink.links()).await;
             return Err(ended(Error::Cancelled));
         }
@@ -603,7 +607,7 @@ async fn offer(
         } => Ok((resume, direct, Features::from_names(&echoed) & features)),
         Msg::Decline { reason, .. } => Err(Error::Declined(reason)),
         Msg::Error { message } => Err(Error::Remote(message)),
-        Msg::Cancel { reason } => Err(Error::PeerCancelled(reason)),
+        Msg::Cancel { reason } => Err(Error::peer_cancelled(&reason)),
         other => Err(other.unexpected()),
     }
 }
@@ -952,7 +956,7 @@ where
     let offered = async {
         match rx.next_msg().await? {
             Msg::Offer(o) => Ok(o),
-            Msg::Cancel { reason } => Err(Error::PeerCancelled(reason)),
+            Msg::Cancel { reason } => Err(Error::peer_cancelled(&reason)),
             other => Err(other.unexpected()),
         }
     };
@@ -1012,7 +1016,8 @@ where
             tx.flush().await?;
         }
         let agreed = Features::from_names(&offer.features) & features_for(opts);
-        let (targets, resume) = prepare_targets(&offer, &rel.0, ropts).await?;
+        let preparing = prepare_targets(&offer, &rel.0, ropts);
+        let (targets, resume) = unless_withdrawn(&mut rx, preparing).await?;
         // Only a sender that can set up a direct link hears this device's settings.
         tx.send_msg(&Msg::Accept {
             resume,
@@ -1145,7 +1150,7 @@ async fn receive_files(
             }
             Inbound::Msg(Msg::Done) => break,
             Inbound::Msg(Msg::Error { message }) => return Err(Error::Remote(message)),
-            Inbound::Msg(Msg::Cancel { reason }) => return Err(Error::PeerCancelled(reason)),
+            Inbound::Msg(Msg::Cancel { reason }) => return Err(Error::peer_cancelled(&reason)),
             Inbound::Msg(other) => return Err(other.unexpected()),
             Inbound::Data(_) => return Err(Error::protocol("data arrived before a file started")),
         }
@@ -1174,18 +1179,37 @@ where
         biased;
         d = &mut decision => return Ok(d.into()),
         () = cancel.cancelled() => return Err(Error::Cancelled),
-        r = rx.next_msg() => match r {
-            Ok(Msg::Cancel { reason }) => Error::PeerCancelled(reason),
-            Ok(Msg::Error { message }) => Error::Remote(message),
-            Ok(other) => other.unexpected(),
-            // A sender that closed the connection, cleanly or not: a process
-            // that exits on Windows resets its sockets instead.
-            Err(Error::Io(e)) if broke(&e) => Error::PeerCancelled(String::new()),
-            Err(e) => e,
-        },
+        heard = rx.next_msg() => withdrawn(heard),
     };
     events.emit(Event::Cancelled);
     Err(err)
+}
+
+/// `fut`, unless the sender gives up first. Only while it waits for the
+/// answer, when all it may still send is why it stopped.
+async fn unless_withdrawn<T>(
+    rx: &mut FrameSource,
+    fut: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        // First, so no answer goes to a sender that stopped waiting for it.
+        heard = rx.next_msg() => Err(withdrawn(heard)),
+        r = fut => r,
+    }
+}
+
+/// Why a sender waiting for the answer stopped, from what it sent.
+fn withdrawn(heard: Result<Msg>) -> Error {
+    match heard {
+        Ok(Msg::Cancel { reason }) => Error::peer_cancelled(&reason),
+        Ok(Msg::Error { message }) => Error::Remote(message),
+        Ok(other) => other.unexpected(),
+        // A sender that closed the connection, cleanly or not: a process
+        // that exits on Windows resets its sockets instead.
+        Err(Error::Io(e)) if broke(&e) => Error::PeerCancelled(String::new()),
+        Err(e) => e,
+    }
 }
 
 /// Tell a sender still waiting for the answer that this side gave up: with
@@ -1369,7 +1393,7 @@ async fn write_file_data(
                 return Ok(hash);
             }
             Inbound::Msg(Msg::Error { message }) => return Err(Error::Remote(message)),
-            Inbound::Msg(Msg::Cancel { reason }) => return Err(Error::PeerCancelled(reason)),
+            Inbound::Msg(Msg::Cancel { reason }) => return Err(Error::peer_cancelled(&reason)),
             Inbound::Msg(other) => return Err(other.unexpected()),
         }
     }

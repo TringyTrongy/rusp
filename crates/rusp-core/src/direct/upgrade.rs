@@ -55,11 +55,10 @@ use crate::error::{Error, Result};
 use crate::events::{DirectStage, Event, EventSink, Reply, Via};
 use crate::protocol::{Features, KIND_MSG, Msg, Platform};
 use crate::session::{Ctl, Handover, LEFT, Link, Outgoing, Position, Report};
+use crate::util::peer_reason;
 
 /// How long a network may take to come down.
 const CLOSE_LIMIT: Duration = Duration::from_secs(5);
-/// Reasons from the other side are shown to people; keep them short.
-const REASON_MAX: usize = 200;
 /// A Wi-Fi Direct device name is at most 32 bytes; anything much longer
 /// isn't one.
 const NAME_MAX: usize = 64;
@@ -233,7 +232,7 @@ impl Mailbox {
             } if *generation == self.generation => addrs.truncate(link::CANDIDATES),
             Msg::DirectFailed {
                 generation, reason, ..
-            } if *generation == self.generation => *reason = short(reason),
+            } if *generation == self.generation => *reason = peer_reason(reason),
             Msg::DirectAgreed { generation } if *generation == self.generation => {}
             _ => return,
         }
@@ -888,13 +887,6 @@ fn gave_up(m: &Msg, generation: u32, peer: &str) -> Option<Failure> {
     }
 }
 
-fn short(s: &str) -> String {
-    match s.char_indices().nth(REASON_MAX) {
-        Some((i, _)) => format!("{}…", &s[..i]),
-        None => s.to_string(),
-    }
-}
-
 fn timed_out(stage: Stage) -> &'static str {
     match stage {
         Stage::Host => "the direct network didn't come up in time",
@@ -1155,7 +1147,7 @@ pub(crate) async fn run_sender(
                             let _ = ctl.send(Ctl::Failed(Error::Remote(message)));
                         }
                         Ok(Msg::Cancel { reason }) => {
-                            let _ = ctl.send(Ctl::Failed(Error::PeerCancelled(reason)));
+                            let _ = ctl.send(Ctl::Failed(Error::peer_cancelled(&reason)));
                         }
                         Ok(other) => {
                             let _ = ctl.send(Ctl::Failed(other.unexpected()));
@@ -1208,7 +1200,7 @@ pub(crate) async fn run_sender(
                             let _ = ctl.send(Ctl::Failed(Error::Remote(message)));
                         }
                         Ok(Msg::Cancel { reason }) => {
-                            let _ = ctl.send(Ctl::Failed(Error::PeerCancelled(reason)));
+                            let _ = ctl.send(Ctl::Failed(Error::peer_cancelled(&reason)));
                         }
                         Ok(other) => {
                             let _ = ctl.send(Ctl::Failed(other.unexpected()));
@@ -1484,6 +1476,7 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::REASON_MAX;
 
     #[test]
     fn an_attempt_holds_a_few_short_messages_about_itself() {

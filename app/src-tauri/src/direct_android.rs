@@ -831,13 +831,16 @@ fn take_down(steps: Steps) {
     }
     // Answers BUSY when nothing is forming.
     let called_off = steps.connecting && act_blocking("cancelConnect") == Some(ACCEPTED);
-    let gone = remove_group(&steps, steps.connecting && !called_off);
+    let mut gone = remove_group(&steps, steps.connecting && !called_off);
     if called_off {
         // A connection that failed to form sets Android searching again by
         // itself, which holds up the next attempt's scans.
         thread::sleep(SETTLE);
         act_blocking("stopPeerDiscovery");
         act_blocking("cancelConnect");
+        // Android says a request was called off even when the group it
+        // asked for still comes up.
+        gone = remove_group(&steps, false) && gone;
     }
     // A group that may still be up keeps its marker, for the next start.
     if let Some(name) = &steps.group

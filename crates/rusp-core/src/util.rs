@@ -102,6 +102,21 @@ pub fn format_bytes(n: u64) -> String {
     format!("{v:.1} {}", UNITS[unit])
 }
 
+/// Reasons from the other side are shown to people and logged; keep them
+/// short.
+pub(crate) const REASON_MAX: usize = 200;
+
+/// A reason the other side gave, fit to show and log: without control
+/// characters, so on one line, and at most [`REASON_MAX`] characters.
+pub(crate) fn peer_reason(s: &str) -> String {
+    let mut chars = s.chars().filter(|c| !c.is_control());
+    let mut out: String = chars.by_ref().take(REASON_MAX).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -176,6 +191,17 @@ mod tests {
         assert_eq!(from_hex::<4>("007fa5f"), None);
         assert_eq!(from_hex::<2>("0g12"), None);
         assert_eq!(from_hex::<1>("+f"), None);
+    }
+
+    #[test]
+    fn tidies_reasons_from_the_other_side() {
+        assert_eq!(peer_reason("changed my mind"), "changed my mind");
+        assert_eq!(
+            peer_reason("fine\n2026-11-01 INFO forged\r\x1b[2K"),
+            "fine2026-11-01 INFO forged[2K"
+        );
+        let long = peer_reason(&"é\n".repeat(1 << 20));
+        assert_eq!(long, format!("{}…", "é".repeat(REASON_MAX)));
     }
 
     #[test]

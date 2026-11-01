@@ -210,6 +210,68 @@ async fn cancel_message_withdraws_the_question() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sender_cancelling_before_the_answer_says_so() {
+    // Nothing is agreed on a code link until the answer.
+    let (s, mut r) = channels().await;
+    let send_opts = Options::default();
+    let req = SendRequest {
+        text: Some("hi".into()),
+        ..Default::default()
+    };
+    let sending = send_session(link(s), req, &send_opts, &NoEvents);
+    let receiver = async {
+        let offer = r.recv_msg().await.unwrap();
+        assert!(matches!(offer, Msg::Offer(_)), "{offer:?}");
+        send_opts.cancel.cancel();
+        r.recv_msg().await
+    };
+    let (sent, told) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(sending, receiver)
+    })
+    .await
+    .expect("the sender stopped");
+    assert!(matches!(sent, Err(Error::Cancelled)), "{sent:?}");
+    assert!(matches!(told, Ok(Msg::Cancel { .. })), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_while_checking_partial_files_is_heard_at_once() {
+    let dst = tempfile::tempdir().unwrap();
+    // Far slower to check than a message is to arrive.
+    std::fs::write(dst.path().join("big.bin.rusp-part"), vec![7u8; 32 << 20]).unwrap();
+    let (mut s, r) = channels().await;
+    // The sender gives up while the receiver accepts.
+    let offer = Offer {
+        files: vec![FileMeta {
+            path: "big.bin".into(),
+            size: 1 << 30,
+        }],
+        features: vec!["cancel".into()],
+        ..Offer::default()
+    };
+    s.send_msg(&Msg::Offer(offer)).await.unwrap();
+    s.send_msg(&Msg::Cancel {
+        reason: "changed my mind".into(),
+    })
+    .await
+    .unwrap();
+    s.flush().await.unwrap();
+    let events = Recorder::default();
+    let ropts = ropts(dst.path());
+    let result = receive_session(link(r), &ropts, opts(), &events, |_| async { true }).await;
+    assert!(
+        matches!(&result, Err(Error::PeerCancelled(r)) if r == "changed my mind"),
+        "{result:?}"
+    );
+    // The question was answered, but the answer never went out.
+    assert!(!events.cancelled());
+    let after = tokio::time::timeout(Duration::from_secs(10), s.recv_msg())
+        .await
+        .expect("the receiver closed the link");
+    assert!(after.is_err(), "{after:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_quick_answer_is_not_a_cancellation() {
     let dst = tempfile::tempdir().unwrap();
     let (mut s, r) = channels().await;
