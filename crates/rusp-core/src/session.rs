@@ -476,6 +476,17 @@ impl Ctl {
             _ => false,
         }
     }
+
+    /// Whether this says the original link is gone, while the transfer is
+    /// on a direct one: it broke or went quiet here, or the receiver lost it.
+    fn original_gone(&self) -> bool {
+        matches!(
+            self,
+            Ctl::StandbyLost
+                | Ctl::Lost { generation: 0, .. }
+                | Ctl::ResumeAt { generation: 0, .. }
+        )
+    }
 }
 
 /// Why the sender's file loop stops.
@@ -1347,7 +1358,9 @@ impl FrameSink {
     }
 
     /// Writing to the active direct link failed. Tell the receiver on the
-    /// original link, and wait for where to carry on.
+    /// original link, and wait for where to carry on. With the original gone
+    /// too, before or while waiting, the connection is lost, with the direct
+    /// link's error.
     async fn link_lost(&mut self, error: Error) -> std::result::Result<(), Stop> {
         let generation = self.active.generation;
         tracing::info!(generation, "writing to the direct link failed: {error}");
@@ -1368,18 +1381,31 @@ impl FrameSink {
         let by = Instant::now() + s.timeouts.resume;
         loop {
             let s = self.steer.as_mut().expect("still steered");
-            let ev = tokio::select! {
-                ev = s.ctl.recv() => ev,
-                () = sleep_until(by) => None,
+            let ev = match s.stash.pop_front() {
+                Some(ev) => Some(ev),
+                None => tokio::select! {
+                    ev = s.ctl.recv() => ev,
+                    () = sleep_until(by) => None,
+                },
             };
             match ev {
+                // The original went too before the receiver could say where
+                // to carry on: with both links gone, so is the connection.
+                Some(
+                    Ctl::StandbyLost
+                    | Ctl::Lost { generation: 0, .. }
+                    | Ctl::ResumeAt { generation: 0, .. },
+                ) => {
+                    tracing::info!("the original link is gone too");
+                    return Err(error.into());
+                }
                 Some(Ctl::ResumeAt { generation, at }) => self.resume_at(generation, at)?,
                 Some(Ctl::Finished) if s.done_sent => {
                     s.finished = true;
                     return Ok(());
                 }
                 Some(Ctl::Ready { .. } | Ctl::Lost { .. }) => {}
-                Some(Ctl::Finished | Ctl::StandbyLost) | None => {
+                Some(Ctl::Finished) | None => {
                     return Err(Error::protocol(
                         "the receiver didn't carry on after the direct link broke",
                     )
@@ -1567,7 +1593,15 @@ impl FrameSink {
                     },
                     ev = steer.ctl.recv() => match ev {
                         Some(ev) if ev.ends(generation) => break ev,
-                        Some(ev) => steer.stash.push_back(ev),
+                        Some(ev) => {
+                            // Word that the original is gone counts at once,
+                            // so a direct link that fails next isn't taken
+                            // to have it to fall back on.
+                            if ev.original_gone() {
+                                self.original = None;
+                            }
+                            steer.stash.push_back(ev);
+                        }
                         None => break Ctl::Failed(Error::protocol("lost track of the links")),
                     },
                 }
@@ -1865,6 +1899,130 @@ mod tests {
         assert!(waited < stall * 3, "fell back only after {waited:?}");
         pinging.abort();
         assert!(fell_back(&mut reports));
+    }
+
+    const START: Position = Position {
+        index: 0,
+        offset: 0,
+    };
+
+    fn reset() -> Error {
+        io::Error::from(io::ErrorKind::ConnectionReset).into()
+    }
+
+    /// The kind of I/O error a sender's file loop stopped with, if it did.
+    fn stopped_with(sent: std::result::Result<(), Stop>) -> Option<io::ErrorKind> {
+        match sent {
+            Err(Stop::Fail(Error::Io(e))) => Some(e.kind()),
+            _ => None,
+        }
+    }
+
+    /// A sender moved onto direct link 1 with the original standing by, the
+    /// control side's ends of its events and reports, and the receiver's
+    /// ends of both links, which nothing reads.
+    struct SenderOnDirect {
+        tx: FrameSink,
+        ctl: mpsc::UnboundedSender<Ctl>,
+        reports: mpsc::UnboundedReceiver<Report>,
+        _receiver: (Link, Link),
+    }
+
+    async fn sender_on_direct() -> SenderOnDirect {
+        let (s0, r0) = links().await;
+        let (s1, r1) = links().await;
+        let (_, mut tx, _) = s0.into_session();
+        tx.agree(Features::SUPPORTED);
+        let (ctl, ctl_rx) = mpsc::unbounded_channel();
+        let (report, reports) = mpsc::unbounded_channel();
+        tx.steer(ctl_rx, report, Timeouts::default());
+        let (_, out) = s1.into_parts();
+        assert!(ctl.send(Ctl::Ready { generation: 1, out }).is_ok());
+        assert!(tx.send_data(START, vec![1; 10]).await.is_ok());
+        assert_eq!(tx.active.generation, 1);
+        assert!(tx.original.is_some());
+        SenderOnDirect {
+            tx,
+            ctl,
+            reports,
+            _receiver: (r0, r1),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_original_going_while_a_write_waits_leaves_nothing_to_fall_back_on() {
+        let SenderOnDirect {
+            mut tx,
+            ctl,
+            mut reports,
+            _receiver,
+        } = sender_on_direct().await;
+        // Fill the direct link until a write has to wait.
+        while let Ok(sent) = timeout(
+            Duration::from_millis(200),
+            tx.send_data(START, vec![0; 1 << 10]),
+        )
+        .await
+        {
+            assert!(sent.is_ok());
+        }
+        // The original breaks, then the direct link, while a write waits.
+        let breaking = async {
+            tokio::task::yield_now().await;
+            assert!(ctl.send(Ctl::StandbyLost).is_ok());
+            let lost = Ctl::Lost {
+                generation: 1,
+                error: reset(),
+            };
+            assert!(ctl.send(lost).is_ok());
+        };
+        let writing = tx.send_data(START, vec![0; 1 << 10]);
+        let (sent, ()) = timeout(Duration::from_secs(1), async {
+            tokio::join!(writing, breaking)
+        })
+        .await
+        .expect("waited on a link that was known to be gone");
+        assert_eq!(stopped_with(sent), Some(io::ErrorKind::ConnectionReset));
+        assert!(
+            !fell_back(&mut reports),
+            "fell back onto a link that was gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_original_going_while_waiting_to_resume_is_a_lost_connection() {
+        let gone: [fn() -> Ctl; 3] = [
+            || Ctl::StandbyLost,
+            || Ctl::Lost {
+                generation: 0,
+                error: io::Error::from(io::ErrorKind::UnexpectedEof).into(),
+            },
+            // The receiver lost it, and said so on the direct link.
+            || Ctl::ResumeAt {
+                generation: 0,
+                at: START,
+            },
+        ];
+        for gone in gone {
+            let SenderOnDirect {
+                mut tx,
+                ctl,
+                _receiver,
+                ..
+            } = sender_on_direct().await;
+            // The direct link breaks, and the original goes too before the
+            // receiver says where to carry on.
+            let lost = Ctl::Lost {
+                generation: 1,
+                error: reset(),
+            };
+            assert!(ctl.send(lost).is_ok());
+            assert!(ctl.send(gone()).is_ok());
+            let sent = timeout(Duration::from_secs(1), tx.send_data(START, vec![0; 10]))
+                .await
+                .expect("waited for a receiver with no link left to answer on");
+            assert_eq!(stopped_with(sent), Some(io::ErrorKind::ConnectionReset));
+        }
     }
 
     #[tokio::test]
