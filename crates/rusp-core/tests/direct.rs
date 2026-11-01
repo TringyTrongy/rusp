@@ -250,6 +250,19 @@ impl Rec {
             .count()
     }
 
+    /// The band of each direct link the transfer moved to.
+    fn bands(&self) -> Vec<String> {
+        self.events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::LinkChanged {
+                    via: Via::Direct { band, .. },
+                } => Some(band.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn progress(&self) -> Vec<u64> {
         self.events()
             .iter()
@@ -1439,6 +1452,10 @@ async fn phone_and_pc(pc_sends: bool, setup: Pc, timeouts: Timeouts) -> Moved {
     if setup.host_fails {
         pc_config.host_fail = Some("Wi-Fi Direct is busy".into());
     }
+    // Like Windows, it can't tell where its own group runs.
+    pc_config.kind = "Wi-Fi Direct".into();
+    pc_config.band = Band::Auto;
+    pc_config.freq_mhz = None;
     pc_config.leaving_cuts = Some(Arc::clone(&cut));
     let pc = provider(pc_config);
     let mut phone_config = config();
@@ -1530,6 +1547,8 @@ async fn a_pc_whose_user_agrees_leaves_its_wifi_and_the_transfer_follows() {
         for events in [&m.pc_events, &m.phone_events] {
             assert!(events.switched(), "pc sends {pc_sends}: never moved");
             assert!(!events.switched_back() && !events.failed());
+            // The PC goes by what the phone said its group runs on.
+            assert_eq!(events.bands(), ["5 GHz"]);
         }
         drop(m.out);
     }
@@ -1636,6 +1655,17 @@ async fn a_pc_never_leaves_its_wifi_for_a_24_ghz_group() {
             m.phone_events.reasons(),
             ["the direct network could only start on 2.4 GHz"]
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pc_host_names_the_band_the_phone_found_its_group_on() {
+    for pc_sends in [false, true] {
+        let m = phone_and_pc(pc_sends, Pc::on(Band::FiveGhz, None), fast_timeouts()).await;
+        assert_eq!(m.pc.ways(), [PAIR]);
+        assert!(m.pc_events.switched() && m.phone_events.switched());
+        assert_eq!(m.pc_events.bands(), ["5 GHz"], "pc sends {pc_sends}");
+        assert_eq!(m.phone_events.bands(), ["5 GHz"], "pc sends {pc_sends}");
     }
 }
 

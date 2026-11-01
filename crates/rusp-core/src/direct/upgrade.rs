@@ -5,7 +5,7 @@
 //! select_plan ── DirectPlan{generation} ────────────▶  checks it against its own rules
 //! (a plan that asks: the joiner's user agrees ── DirectAgreed ──)
 //! host brings the network up ── DirectHostUp{creds} ──▶ joiner joins it
-//!                       ◀── DirectJoined{addrs, port} ──
+//!                 ◀── DirectJoined{addrs, port, band} ──
 //! both listen on the direct network and dial each other (link.rs)
 //! first link to authenticate ── LinkChosen{generation}, on it ──▶ moves over at the next chunk
 //! ```
@@ -473,7 +473,7 @@ impl Upgrade<'_> {
                 )
                 .await?
                 .map_err(|e| Failure::ours(Stage::Host, e.to_string()))?;
-            let (local, info, owner) = (hosted.local_ips(), hosted.info(), hosted.owner());
+            let (local, mut info, owner) = (hosted.local_ips(), hosted.info(), hosted.owner());
             self.network.hold(generation, Net::Hosted(hosted)).await;
             // The joiner's user was told 5 GHz, and a 2.4 GHz link is no
             // faster than the network they would leave.
@@ -518,7 +518,7 @@ impl Upgrade<'_> {
                 let within = self.timeouts.join + self.timeouts.link;
                 (local, info, listeners, Vec::new(), within)
             } else {
-                let (mut addrs, port) = self
+                let (mut addrs, port, band, freq_mhz) = self
                     .wait(
                         Stage::Join,
                         self.timeouts.join,
@@ -530,12 +530,22 @@ impl Upgrade<'_> {
                                 generation: g,
                                 addrs,
                                 port,
-                            } if *g == generation => Some((addrs.clone(), *port)),
+                                band,
+                                freq_mhz,
+                            } if *g == generation => Some((addrs.clone(), *port, *band, *freq_mhz)),
                             _ => None,
                         },
                     )
                     .await?;
-                tracing::debug!(generation, ips = ?addrs, port, "the joiner is on the network");
+                tracing::debug!(
+                    generation,
+                    ips = ?addrs,
+                    port,
+                    ?band,
+                    freq_mhz,
+                    "the joiner is on the network"
+                );
+                learn_band(&mut info, band.unwrap_or_default(), freq_mhz);
                 for ip in self.network.peer_ips().await {
                     if !addrs.contains(&ip) {
                         addrs.push(ip);
@@ -592,7 +602,8 @@ impl Upgrade<'_> {
                 )
                 .await?
                 .map_err(|e| Failure::ours(Stage::Join, e.to_string()))?;
-            let (local, info) = (joined.local_ips(), joined.info());
+            let (local, mut info) = (joined.local_ips(), joined.info());
+            learn_band(&mut info, creds.band, creds.freq_mhz);
             tracing::info!(
                 generation,
                 ips = ?local,
@@ -608,6 +619,8 @@ impl Upgrade<'_> {
                     generation,
                     addrs: local.clone(),
                     port: listeners.port(),
+                    band: (info.band != Band::Auto).then_some(info.band),
+                    freq_mhz: info.freq_mhz,
                 };
                 original.send_msg(&joined).await.map_err(link_failure)?;
             }
@@ -813,6 +826,21 @@ async fn listen(ips: &[IpAddr]) -> std::result::Result<Listeners, Failure> {
         return Err(Failure::ours(Stage::Link, "address conflict"));
     }
     Listeners::bind(ips).await.map_err(link_failure)
+}
+
+/// Take the band and channel the other side found the network on, when
+/// this side can't tell: a Windows host doesn't know its group's channel,
+/// while the phone that joined it does.
+fn learn_band(info: &mut LinkInfo, band: Band, freq_mhz: Option<u32>) {
+    if info.band == Band::Auto && band != Band::Auto {
+        tracing::debug!(
+            ?band,
+            freq_mhz,
+            "the other side says where the direct network runs"
+        );
+        info.band = band;
+        info.freq_mhz = freq_mhz;
+    }
 }
 
 fn link_failure(e: Error) -> Failure {
@@ -1452,6 +1480,8 @@ mod tests {
                 generation: 2,
                 addrs: vec![IpAddr::from([10, 0, 0, 1]); 1000],
                 port: 1,
+                band: None,
+                freq_mhz: None,
             });
         }
         let mut held = Vec::new();

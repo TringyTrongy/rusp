@@ -24,7 +24,7 @@ use std::ops::BitAnd;
 
 use serde::{Deserialize, Serialize};
 
-use crate::direct::{DirectCaps, DirectPlan, LinkCredentials, Stage};
+use crate::direct::{Band, DirectCaps, DirectPlan, LinkCredentials, Stage};
 use crate::error::{Error, Result};
 
 /// Informational only: behaviour depends on the agreed [`Features`].
@@ -250,12 +250,18 @@ pub enum Msg {
         generation: u32,
         creds: LinkCredentials,
     },
-    /// From the joiner: it is on the network, listening on `port`.
+    /// From the joiner: it is on the network, listening on `port`. With
+    /// the band and channel it found the network on, when it can tell, for
+    /// a host that can't.
     DirectJoined {
         #[serde(rename = "gen")]
         generation: u32,
         addrs: Vec<IpAddr>,
         port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        band: Option<Band>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        freq_mhz: Option<u32>,
     },
     DirectFailed {
         #[serde(rename = "gen")]
@@ -493,6 +499,13 @@ mod tests {
                 generation: 1,
                 creds,
             },
+            Msg::DirectJoined {
+                generation: 1,
+                addrs: vec!["192.168.137.247".parse().unwrap()],
+                port: 40_001,
+                band: Some(Band::FiveGhz),
+                freq_mhz: Some(5745),
+            },
             Msg::DirectFailed {
                 generation: 1,
                 stage: Stage::Join,
@@ -526,6 +539,19 @@ mod tests {
         };
         assert_eq!(plan.host_kind, HostKind::Unknown);
         assert!(!plan.leaves && plan.band == Band::Auto);
+
+        // A joiner from before it said where the network runs, and one that
+        // names a band this build doesn't know.
+        let joined = br#"{"type":"direct_joined","gen":1,"addrs":["192.168.137.247"],"port":1}"#;
+        let Msg::DirectJoined { band, freq_mhz, .. } = Msg::decode(joined).unwrap() else {
+            panic!()
+        };
+        assert_eq!((band, freq_mhz), (None, None));
+        let joined = br#"{"type":"direct_joined","gen":1,"addrs":[],"port":1,"band":"60ghz","freq_mhz":58320,"beam":3}"#;
+        let Msg::DirectJoined { band, freq_mhz, .. } = Msg::decode(joined).unwrap() else {
+            panic!()
+        };
+        assert_eq!((band, freq_mhz), (Some(Band::Auto), Some(58320)));
     }
 
     #[test]
