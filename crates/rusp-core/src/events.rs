@@ -12,8 +12,12 @@ use crate::protocol::Platform;
 pub enum Via {
     Relay(String),
     Lan(String),
-    /// A direct Wi-Fi link, described by its band, like "5 GHz".
-    Direct(String),
+    /// A direct Wi-Fi link: its band, like "5 GHz", and the other device's
+    /// address on it.
+    Direct {
+        band: String,
+        addr: String,
+    },
 }
 
 impl fmt::Display for Via {
@@ -21,7 +25,7 @@ impl fmt::Display for Via {
         match self {
             Via::Relay(a) => write!(f, "relay {a}"),
             Via::Lan(a) => write!(f, "local network ({a})"),
-            Via::Direct(d) => write!(f, "direct link ({d})"),
+            Via::Direct { band, addr } => write!(f, "direct link ({band}, {addr})"),
         }
     }
 }

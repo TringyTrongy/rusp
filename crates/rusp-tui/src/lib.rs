@@ -1366,11 +1366,14 @@ mod snapshots {
         };
         assert!(t.asking().is_none());
         t.on_event(Event::LinkChanged {
-            via: Via::Direct("5 GHz".into()),
+            via: Via::Direct {
+                band: "5 GHz".into(),
+                addr: "192.168.137.1".into(),
+            },
         });
         t.on_event(Event::Direct {
             stage: DirectStage::Switched,
-            detail: "Switched to the direct link (5 GHz)".into(),
+            detail: "Switched to the direct link (5 GHz, 192.168.137.1)".into(),
             reason: None,
         });
         let shown = render(&mut a);

@@ -261,8 +261,19 @@ type Attempt<'u> =
 struct Established {
     ch: Channel,
     info: LinkInfo,
+    /// The other side's address on the direct network.
+    peer: IpAddr,
     /// This device left the network the original link ran on to join it.
     left: bool,
+}
+
+impl Established {
+    fn via(&self) -> Via {
+        Via::Direct {
+            band: self.info.to_string(),
+            addr: self.peer.to_string(),
+        }
+    }
 }
 
 impl Upgrade<'_> {
@@ -624,7 +635,7 @@ impl Upgrade<'_> {
             &self.provider,
             &self.timeouts,
         );
-        let ch = self
+        let (ch, peer) = self
             .step(
                 Stage::Link,
                 Some(connect_within),
@@ -637,12 +648,14 @@ impl Upgrade<'_> {
             .map_err(link_failure)?;
         tracing::info!(
             generation,
+            %peer,
             ms = ms(started),
             "the direct link authenticated"
         );
         Ok(Established {
             ch,
             info,
+            peer,
             left: plan.leaves && !hosting,
         })
     }
@@ -893,7 +906,7 @@ fn route(original: &Via) -> &'static str {
     match original {
         Via::Lan(_) => "your router",
         Via::Relay(_) => "the relay",
-        Via::Direct(_) => "the original connection",
+        Via::Direct { .. } => "the original connection",
     }
 }
 
@@ -1186,7 +1199,7 @@ pub(crate) async fn run_sender(
                             let error = Error::protocol(LEFT);
                             let _ = ctl.send(Ctl::Lost { generation: 0, error });
                         }
-                        let via = Via::Direct(est.info.to_string());
+                        let via = est.via();
                         tracing::info!(
                             generation,
                             left = est.left,
@@ -1384,7 +1397,7 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
                 mailbox = None;
                 match r {
                     (generation, Ok(est)) => {
-                        let via = Via::Direct(est.info.to_string());
+                        let via = est.via();
                         tracing::info!(
                             generation,
                             left = est.left,

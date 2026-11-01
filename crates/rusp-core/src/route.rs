@@ -118,7 +118,7 @@ impl Route {
             Event::LinkChanged { via } => {
                 self.samples.clear();
                 match via {
-                    Via::Direct(band) => {
+                    Via::Direct { band, .. } => {
                         self.since = Some((now, self.done));
                         if let Some(a) = self.current() {
                             a.band = Some(band.clone());
@@ -182,7 +182,7 @@ impl Route {
     /// What the indicator shows; `None` until the two sides are connected.
     pub fn kind(&self) -> Option<RouteKind> {
         Some(match self.via.as_ref()? {
-            Via::Direct(_) => RouteKind::Direct,
+            Via::Direct { .. } => RouteKind::Direct,
             _ if self.setting_up => RouteKind::SettingUp,
             _ if self.back => RouteKind::Back,
             Via::Lan(_) => RouteKind::Lan,
@@ -197,11 +197,11 @@ impl Route {
         let place = |via: &Via| match via {
             Via::Lan(_) => "local network",
             Via::Relay(_) => "relay",
-            Via::Direct(_) => "direct link",
+            Via::Direct { .. } => "direct link",
         };
         let mut text = match (kind, self.via.as_ref()?) {
             (RouteKind::SettingUp, _) => return Some("Setting up direct link…".into()),
-            (RouteKind::Direct, Via::Direct(band)) => format!("Direct link · {band}"),
+            (RouteKind::Direct, Via::Direct { band, .. }) => format!("Direct link · {band}"),
             (RouteKind::Back, via) => format!("Back on {}", place(via)),
             (_, Via::Relay(_)) => "Relay".into(),
             _ => "Local network".into(),
@@ -211,6 +211,17 @@ impl Route {
             text.push_str(&format_rate(rate));
         }
         Some(text)
+    }
+
+    /// Where the data goes, by address: "Local network · 192.168.0.14:52696",
+    /// "Relay · relay.example.com:9009" or "Direct link · 192.168.137.1",
+    /// the other device on the direct network.
+    pub fn address(&self) -> Option<String> {
+        Some(match self.via.as_ref()? {
+            Via::Lan(addr) => format!("Local network · {addr}"),
+            Via::Relay(relay) => format!("Relay · {relay}"),
+            Via::Direct { addr, .. } => format!("Direct link · {addr}"),
+        })
     }
 
     /// Bytes per second over the last few seconds, on the route in use.
@@ -260,6 +271,15 @@ mod tests {
         }
     }
 
+    fn on_direct(band: &str) -> Event {
+        Event::LinkChanged {
+            via: Via::Direct {
+                band: band.into(),
+                addr: "192.168.137.1".into(),
+            },
+        }
+    }
+
     fn progress(done: u64) -> Event {
         Event::Progress {
             index: 0,
@@ -286,21 +306,25 @@ mod tests {
         r.on_event_at(&progress(6_000_000), at(1000));
         assert_eq!(r.label().as_deref(), Some("Local network · 6 MB/s"));
         assert_eq!(r.kind(), Some(RouteKind::Lan));
+        assert_eq!(
+            r.address().as_deref(),
+            Some("Local network · 10.0.0.2:9009")
+        );
 
         r.on_event_at(&direct(DirectStage::Planning, None), at(1100));
         r.on_event_at(&direct(DirectStage::Joining, None), at(1200));
         assert_eq!(r.label().as_deref(), Some("Setting up direct link…"));
-        r.on_event_at(
-            &Event::LinkChanged {
-                via: Via::Direct("5 GHz".into()),
-            },
-            at(2000),
+        assert_eq!(
+            r.address().as_deref(),
+            Some("Local network · 10.0.0.2:9009")
         );
+        r.on_event_at(&on_direct("5 GHz"), at(2000));
         r.on_event_at(&direct(DirectStage::Switched, None), at(2000));
         r.on_event_at(&progress(86_000_000), at(3000));
         r.on_event_at(&progress(166_000_000), at(4000));
         assert_eq!(r.kind(), Some(RouteKind::Direct));
         assert_eq!(r.label().as_deref(), Some("Direct link · 5 GHz · 80 MB/s"));
+        assert_eq!(r.address().as_deref(), Some("Direct link · 192.168.137.1"));
         assert_eq!(r.attempts()[0].step, "Used");
 
         r.on_event_at(
@@ -315,6 +339,10 @@ mod tests {
         );
         assert_eq!(r.kind(), Some(RouteKind::Back));
         assert_eq!(r.label().as_deref(), Some("Back on local network"));
+        assert_eq!(
+            r.address().as_deref(),
+            Some("Local network · 10.0.0.2:9009")
+        );
         assert_eq!(r.reason(), Some("the direct link stopped"));
         let a = &r.attempts()[0];
         assert_eq!(a.band.as_deref(), Some("5 GHz"));
@@ -333,6 +361,10 @@ mod tests {
         ));
         // Nothing was set up, so nothing to come back from.
         assert_eq!(r.label().as_deref(), Some("Relay"));
+        assert_eq!(
+            r.address().as_deref(),
+            Some("Relay · relay.example.com:9009")
+        );
         assert_eq!(r.attempts()[0].step, "Planning");
 
         r.on_event(&direct(DirectStage::Planning, None));

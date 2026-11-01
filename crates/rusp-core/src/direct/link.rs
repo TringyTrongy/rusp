@@ -105,8 +105,9 @@ impl Listeners {
 }
 
 /// Accept on `listeners` and dial `peers` from `local` at the same time,
-/// and return the first connection that authenticates. As the sender, that
-/// is the first one the receiver chose.
+/// and return the first connection that authenticates, with the other
+/// side's address on it. As the sender, that is the first one the receiver
+/// chose.
 pub(crate) async fn connect(
     listeners: Listeners,
     peers: Vec<SocketAddr>,
@@ -115,7 +116,7 @@ pub(crate) async fn connect(
     role: Role,
     provider: &DirectHandle,
     timeouts: &Timeouts,
-) -> Result<Channel> {
+) -> Result<(Channel, IpAddr)> {
     let keys = Arc::new(keys);
     let (found, mut chosen) = mpsc::channel(1);
     let mut tasks = JoinSet::new();
@@ -157,7 +158,7 @@ async fn accept(
     role: Role,
     provider: DirectHandle,
     preamble: Duration,
-    found: mpsc::Sender<Channel>,
+    found: mpsc::Sender<(Channel, IpAddr)>,
 ) {
     let mut pending = JoinSet::new();
     loop {
@@ -180,7 +181,7 @@ async fn accept(
         pending.spawn(async move {
             match authenticate(stream, false, &keys, role, preamble).await {
                 Ok(ch) => {
-                    let _ = found.send(ch).await;
+                    let _ = found.send((ch, peer.ip())).await;
                 }
                 Err(e) => {
                     tracing::debug!(%peer, "turned a connection on the direct network away: {e}")
@@ -197,7 +198,7 @@ async fn dial(
     role: Role,
     provider: DirectHandle,
     limit: Duration,
-    found: mpsc::Sender<Channel>,
+    found: mpsc::Sender<(Channel, IpAddr)>,
 ) {
     for attempt in 0..DIALS {
         if attempt > 0 {
@@ -215,7 +216,7 @@ async fn dial(
         let stream = provider.0.wrap(tcp);
         match timeout(limit, authenticate(stream, true, &keys, role, DIAL_TIMEOUT)).await {
             Ok(Ok(ch)) => {
-                let _ = found.send(ch).await;
+                let _ = found.send((ch, peer.ip())).await;
                 return;
             }
             Ok(Err(e)) => tracing::debug!(%peer, "a dialed connection didn't authenticate: {e}"),
@@ -470,7 +471,7 @@ mod tests {
         let receiver = {
             let (handle, timeouts) = (handle.clone(), timeouts.clone());
             tokio::spawn(async move {
-                let mut ch = connect(
+                let (mut ch, _) = connect(
                     recv,
                     vec![SocketAddr::new(local(), send_port)],
                     &[local()],
@@ -509,7 +510,8 @@ mod tests {
 
         let (recv_ch, send_ch) = tokio::join!(receiver, sender);
         let mut recv_ch = recv_ch.unwrap().expect("the real link authenticated");
-        let mut send_ch = send_ch.unwrap().expect("the real link authenticated");
+        let (mut send_ch, peer) = send_ch.unwrap().expect("the real link authenticated");
+        assert_eq!(peer, local());
 
         // A round-trip proves the authenticated peers, not any attacker, paired.
         send_ch

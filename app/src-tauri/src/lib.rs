@@ -20,7 +20,7 @@ use rusp_core::route::Attempt;
 use rusp_core::transfer::Decision;
 use rusp_core::{
     Cancel, Code, CodeStyle, Event, Incoming, Offer, Options, Platform, ReceiveOptions,
-    ReceiveSummary, Reply, Route, RouteKind, SendRequest, Settings, Source, Trust, Via,
+    ReceiveSummary, Reply, Route, RouteKind, SendRequest, Settings, Source, Trust,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -162,7 +162,8 @@ struct Status {
     /// Sending: remember the device once the transfer finishes.
     remember: bool,
     message: String,
-    /// How the two sides are connected, once they are.
+    /// Where the data goes, by address, once the two sides are connected:
+    /// "Local network · 192.168.0.14:52696" or "Direct link · 192.168.137.1".
     via: Option<String>,
     /// The route the data takes, live, once the two sides are connected.
     route: Option<RouteView>,
@@ -524,7 +525,7 @@ fn update(app: &AppHandle, generation: u64, f: impl FnOnce(&mut Inner)) {
 
 fn apply_event(inner: &mut Inner, ev: Event) {
     inner.route.on_event(&ev);
-    inner.status.route = RouteView::of(&inner.route);
+    show_route(inner);
     let st = &mut inner.status;
     match ev {
         Event::Code { code, changed, .. } => {
@@ -545,14 +546,7 @@ fn apply_event(inner: &mut Inner, ev: Event) {
         }
         Event::Searching => st.message = "Looking for the sender…".into(),
         Event::Warning { message } => st.warnings.push(message),
-        Event::Connected { via } => {
-            st.message = format!("Connected via {via}");
-            st.via = Some(match via {
-                Via::Lan(addr) => format!("Local network · {addr}"),
-                Via::Relay(relay) => format!("Relay · {relay}"),
-                Via::Direct(link) => format!("Direct link · {link}"),
-            });
-        }
+        Event::Connected { via } => st.message = format!("Connected via {via}"),
         Event::Cancelled => {
             inner.decision = None;
             st.phase = Phase::Waiting;
@@ -615,6 +609,12 @@ fn apply_event(inner: &mut Inner, ev: Event) {
     }
 }
 
+/// The route chip and the address under it, as the route now stands.
+fn show_route(inner: &mut Inner) {
+    inner.status.route = RouteView::of(&inner.route);
+    inner.status.via = inner.route.address();
+}
+
 fn finish(app: &AppHandle, generation: u64, result: rusp_core::Result<Option<ReceiveSummary>>) {
     #[cfg(target_os = "android")]
     if let Ok(Some(summary)) = &result {
@@ -633,7 +633,7 @@ fn finish(app: &AppHandle, generation: u64, result: rusp_core::Result<Option<Rec
         inner.decision = None;
         inner.consent = None;
         inner.route.on_event(&Event::Finished);
-        inner.status.route = RouteView::of(&inner.route);
+        show_route(inner);
         ended(&mut inner.status, result);
     });
 }
@@ -1545,6 +1545,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusp_core::Via;
 
     #[test]
     fn shared_text_comes_out_of_data_urls() {
@@ -1658,7 +1659,6 @@ mod tests {
 
     #[test]
     fn only_a_direct_link_is_called_direct() {
-        let mut inner = Inner::default();
         for (via, label) in [
             (
                 Via::Lan("10.81.66.51:63148".into()),
@@ -1668,14 +1668,32 @@ mod tests {
                 Via::Relay("relay.example.com:9009".into()),
                 "Relay · relay.example.com:9009",
             ),
-            (
-                Via::Direct("Wi-Fi Direct · 5 GHz".into()),
-                "Direct link · Wi-Fi Direct · 5 GHz",
-            ),
         ] {
+            let mut inner = Inner::default();
             apply_event(&mut inner, Event::Connected { via });
             assert_eq!(inner.status.via.as_deref(), Some(label));
         }
+    }
+
+    #[test]
+    fn the_address_follows_the_transfer_onto_the_direct_link_and_back() {
+        let mut inner = Inner::default();
+        let lan = Via::Lan("192.168.0.14:52696".into());
+        apply_event(&mut inner, Event::Connected { via: lan.clone() });
+        let direct = Via::Direct {
+            band: "5 GHz".into(),
+            addr: "192.168.137.1".into(),
+        };
+        apply_event(&mut inner, Event::LinkChanged { via: direct });
+        assert_eq!(
+            inner.status.via.as_deref(),
+            Some("Direct link · 192.168.137.1")
+        );
+        apply_event(&mut inner, Event::LinkChanged { via: lan });
+        assert_eq!(
+            inner.status.via.as_deref(),
+            Some("Local network · 192.168.0.14:52696")
+        );
     }
 
     #[test]
