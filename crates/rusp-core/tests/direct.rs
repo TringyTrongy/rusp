@@ -23,8 +23,8 @@ use rusp_core::direct::{
 use rusp_core::events::{DirectStage, Event, EventSink, NoEvents};
 use rusp_core::protocol::{KIND_DATA, KIND_MSG, Msg, Platform};
 use rusp_core::{
-    Code, Error, Link, Options, ReceiveOptions, ReceiveSummary, SendRequest, Via, receive_session,
-    send_session,
+    Code, Error, Link, Options, ReceiveOptions, ReceiveSummary, Route, RouteKind, SendRequest, Via,
+    receive_session, send_session,
 };
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::time::sleep;
@@ -2299,10 +2299,19 @@ async fn cancelled_on_the_direct_link() {
             throttle_bps: Some(4 * MB),
             ..Fault::default()
         };
-        stop_at(sc, config(), timeouts.clone(), by, true, |s, r, _| {
+        let (se, re) = stop_at(sc, config(), timeouts.clone(), by, true, |s, r, _| {
             s.switched() && r.switched()
         })
         .await;
+        // The link closed with the transfer, which didn't fall back.
+        for events in [&se, &re] {
+            let mut route = Route::default();
+            for e in &events.events() {
+                route.on_event(e);
+            }
+            route.stopped();
+            assert_eq!(route.kind(), Some(RouteKind::Direct), "{by:?} cancelled");
+        }
     }
 }
 
@@ -2330,13 +2339,14 @@ async fn cancelled_while_moving_onto_the_direct_link() {
 /// receiver's events, drop side `gone`, the way a crash or an older build
 /// leaves: without a word. The other side must end within
 /// [`NOTICED_WITHIN`] with `ConnectionLost`, and every network must come
-/// down once.
+/// down once. Returns the other side's events.
 async fn vanish_at(
     sc: LoopbackConfig,
     rc: LoopbackConfig,
+    timeouts: Timeouts,
     gone: Side,
     point: impl Fn(&Rec, &Rec) -> bool,
-) {
+) -> Rec {
     let _turn = turn().await;
     let s = provider(sc);
     let r = provider(rc);
@@ -2347,7 +2357,7 @@ async fn vanish_at(
         dst: _dst,
     } = files(&data(BIG, 31));
     let (ls, lr) = links(Some(L0), PeerTrust::Code).await;
-    let (send_opts, recv_opts) = (opts(&s, fast_timeouts()), opts(&r, fast_timeouts()));
+    let (send_opts, recv_opts) = (opts(&s, timeouts.clone()), opts(&r, timeouts));
     let (se, re) = (Rec::default(), Rec::default());
     type Running<'a> = std::pin::Pin<Box<dyn Future<Output = rusp_core::Result<()>> + 'a>>;
     let mut sending: Running = Box::pin(send_session(ls, req, &send_opts, &se));
@@ -2383,12 +2393,16 @@ async fn vanish_at(
     sleep(Duration::from_millis(100)).await;
     assert_eq!(s.teardowns(), s.networks(), "sender teardowns");
     assert_eq!(r.teardowns(), r.networks(), "receiver teardowns");
+    match gone {
+        Side::Sender => re,
+        Side::Receiver => se,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_side_that_vanishes_mid_transfer_is_a_lost_connection() {
     for gone in [Side::Sender, Side::Receiver] {
-        vanish_at(no_direct(), no_direct(), gone, |_, r| {
+        vanish_at(no_direct(), no_direct(), fast_timeouts(), gone, |_, r| {
             r.progress().last().is_some_and(|done| *done > MB)
         })
         .await;
@@ -2402,10 +2416,44 @@ async fn a_side_that_vanishes_during_setup_is_noticed_at_once() {
     for gone in [Side::Sender, Side::Receiver] {
         let mut sc = config();
         sc.join_delay = Duration::from_secs(30);
-        vanish_at(sc, config(), gone, |s, _| s.saw(DirectStage::Joining)).await;
+        vanish_at(sc, config(), fast_timeouts(), gone, |s, _| {
+            s.saw(DirectStage::Joining)
+        })
+        .await;
         let mut rc = config();
         rc.caps.host.clear();
         rc.join_delay = Duration::from_secs(30);
-        vanish_at(config(), rc, gone, |_, r| r.saw(DirectStage::Joining)).await;
+        vanish_at(config(), rc, fast_timeouts(), gone, |_, r| {
+            r.saw(DirectStage::Joining)
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_that_vanishes_on_the_direct_link_leaves_the_route_on_it() {
+    // Slow enough that the transfer is still on it.
+    let timeouts = Timeouts {
+        speed_check: Duration::from_secs(120),
+        ..fast_timeouts()
+    };
+    for gone in [Side::Sender, Side::Receiver] {
+        let mut sc = config();
+        sc.fault = Fault {
+            throttle_bps: Some(4 * MB),
+            ..Fault::default()
+        };
+        let events = vanish_at(sc, config(), timeouts.clone(), gone, |s, r| {
+            s.switched() && r.switched()
+        })
+        .await;
+        // The direct link closed with the transfer: no fallback to show.
+        let mut route = Route::default();
+        for e in &events.events() {
+            route.on_event(e);
+        }
+        route.stopped();
+        assert_eq!(route.kind(), Some(RouteKind::Direct), "{gone:?} vanished");
+        assert_eq!(route.reason(), None);
     }
 }

@@ -632,7 +632,11 @@ fn finish(app: &AppHandle, generation: u64, result: rusp_core::Result<Option<Rec
         inner.stop = None;
         inner.decision = None;
         inner.consent = None;
-        inner.route.on_event(&Event::Finished);
+        if result.is_ok() {
+            inner.route.on_event(&Event::Finished);
+        } else {
+            inner.route.stopped();
+        }
         show_route(inner);
         ended(&mut inner.status, result);
     });

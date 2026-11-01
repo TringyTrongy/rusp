@@ -429,6 +429,17 @@ impl CliEvents {
         });
     }
 
+    /// Leave the progress line where a cancelled transfer stopped, on the
+    /// route it was on rather than the one it showed as the link closed.
+    fn abandon(&self) {
+        let mut route = self.route.lock().unwrap();
+        route.stopped();
+        if let Some(label) = route.label() {
+            self.bar.set_prefix(route_text(route.kind(), &label));
+        }
+        self.bar.abandon();
+    }
+
     fn show_code(&self, code: &str, display: &str, changed: bool) {
         let typed = Code::parse(code).map_or_else(|_| code.to_string(), |c| c.compact().into());
         let mut lines = Vec::new();
@@ -644,7 +655,7 @@ async fn send(
     };
     let result = until_done(sending, &opts.cancel, &events.bar).await;
     if let Err(rusp_core::Error::Cancelled) = result {
-        events.bar.abandon();
+        events.abandon();
         bail!("cancelled");
     }
     events.bar.finish_and_clear();
@@ -709,7 +720,7 @@ async fn receive(
     let receiving = rusp_core::receive(&opts, &code, &ropts, &events, decide);
     let result = until_done(receiving, &opts.cancel, &events.bar).await;
     if let Err(rusp_core::Error::Cancelled) = result {
-        events.bar.abandon();
+        events.abandon();
         bail!("cancelled (partial files are kept and will resume next time)");
     }
     events.bar.finish_and_clear();
@@ -942,7 +953,7 @@ async fn send_to(
     let sending = service.send_to(device, req, &opts, &events);
     let result = until_done(sending, &opts.cancel, &events.bar).await;
     if let Err(rusp_core::Error::Cancelled) = result {
-        events.bar.abandon();
+        events.abandon();
         bail!("cancelled");
     }
     events.bar.finish_and_clear();
@@ -1047,7 +1058,7 @@ async fn receive_nearby(
         let receiving = request.receive(&ropts, &opts, &events, decide);
         let result = until_done(receiving, &opts.cancel, &events.bar).await;
         if let Err(rusp_core::Error::Cancelled) = result {
-            events.bar.abandon();
+            events.abandon();
             bail!("cancelled (partial files are kept and will resume next time)");
         }
         events.bar.finish_and_clear();

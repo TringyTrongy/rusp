@@ -340,6 +340,9 @@ impl Transfer {
         self.decision = None;
         self.task = None;
         self.elapsed = self.started.map(|s| s.elapsed());
+        if result.is_err() {
+            self.route.stopped();
+        }
         self.outcome = Some(match result {
             Ok(Outcome::Sent) => Ended::Done(format!(
                 "Sent {} ({})",

@@ -56,6 +56,18 @@ pub struct Route {
     samples: VecDeque<(Instant, u64)>,
     /// When the data moved onto the direct link, and how much was done then.
     since: Option<(Instant, u64)>,
+    /// How the route stood before it went back to the original one, until
+    /// data moves there: a transfer that stops first never really went back.
+    before_back: Option<Before>,
+}
+
+/// The route as it stood before going back to the original one.
+#[derive(Debug, Clone)]
+struct Before {
+    via: Option<Via>,
+    back: bool,
+    /// The last attempt, and why it had ended then.
+    attempt: Option<(usize, Option<String>)>,
 }
 
 impl Route {
@@ -70,6 +82,9 @@ impl Route {
                 self.via = Some(via.clone());
             }
             Event::Progress { done, .. } => {
+                if *done > self.done {
+                    self.before_back = None;
+                }
                 self.done = *done;
                 self.samples.push_back((now, *done));
                 while self
@@ -90,6 +105,7 @@ impl Route {
                     }
                 }
                 DirectStage::SwitchedBack => {
+                    self.going_back();
                     self.leave_direct(now);
                     self.back = true;
                     self.open = false;
@@ -98,6 +114,9 @@ impl Route {
                     }
                 }
                 DirectStage::Failed => {
+                    if self.setting_up {
+                        self.going_back();
+                    }
                     // Without an attempt under way there was nothing to set up.
                     if !self.open {
                         self.attempts.push(Attempt {
@@ -119,12 +138,19 @@ impl Route {
                 self.samples.clear();
                 match via {
                     Via::Direct { band, .. } => {
+                        // Whatever went before, the data takes this link now.
+                        self.before_back = None;
                         self.since = Some((now, self.done));
                         if let Some(a) = self.current() {
                             a.band = Some(band.clone());
                         }
                     }
-                    _ => self.leave_direct(now),
+                    _ => {
+                        if matches!(self.via, Some(Via::Direct { .. })) {
+                            self.going_back();
+                        }
+                        self.leave_direct(now);
+                    }
                 }
                 self.via = Some(via.clone());
             }
@@ -134,6 +160,43 @@ impl Route {
                 self.samples.clear();
             }
             _ => {}
+        }
+    }
+
+    /// The transfer ended without finishing. The route stays where it was,
+    /// with no rate. Going back to the original route with no data moving
+    /// there since was part of stopping, not a fallback, so it is undone:
+    /// a transfer cancelled on the direct link stays on it.
+    pub fn stopped(&mut self) {
+        self.stopped_at(Instant::now());
+    }
+
+    fn stopped_at(&mut self, now: Instant) {
+        if let Some(before) = self.before_back.take() {
+            self.via = before.via;
+            self.back = before.back;
+            if let Some((i, reason)) = before.attempt
+                && let Some(a) = self.attempts.get_mut(i)
+            {
+                a.reason = reason;
+            }
+        }
+        self.setting_up = false;
+        self.leave_direct(now);
+        self.samples.clear();
+    }
+
+    /// Note how the route stands before it goes back to the original one.
+    fn going_back(&mut self) {
+        if self.before_back.is_none() {
+            self.before_back = Some(Before {
+                via: self.via.clone(),
+                back: self.back,
+                attempt: self
+                    .attempts
+                    .last()
+                    .map(|a| (self.attempts.len() - 1, a.reason.clone())),
+            });
         }
     }
 
@@ -374,6 +437,110 @@ mod tests {
         assert_eq!(r.attempts().len(), 2);
         assert_eq!(r.attempts()[1].step, "Waiting for an answer");
         assert_eq!(r.reason(), Some("you chose Not now"));
+    }
+
+    /// A transfer on the direct link at 80 MB/s, from `t0`.
+    fn on_the_direct_link(t0: Instant) -> Route {
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut r = Route::default();
+        r.on_event_at(
+            &Event::Connected {
+                via: Via::Lan("10.0.0.2:9009".into()),
+            },
+            at(0),
+        );
+        r.on_event_at(&direct(DirectStage::Planning, None), at(0));
+        r.on_event_at(&on_direct("5 GHz"), at(1000));
+        r.on_event_at(&direct(DirectStage::Switched, None), at(1000));
+        r.on_event_at(&progress(80_000_000), at(2000));
+        r.on_event_at(&progress(160_000_000), at(3000));
+        r
+    }
+
+    fn back_on_lan(r: &mut Route, at: Instant) {
+        r.on_event_at(
+            &Event::LinkChanged {
+                via: Via::Lan("10.0.0.2:9009".into()),
+            },
+            at,
+        );
+        r.on_event_at(
+            &direct(DirectStage::SwitchedBack, Some("it stopped working")),
+            at,
+        );
+    }
+
+    #[test]
+    fn a_stop_on_the_direct_link_keeps_it_without_a_rate() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // The link closed with the transfer: that was no fallback.
+        let mut r = on_the_direct_link(t0);
+        back_on_lan(&mut r, at(3000));
+        assert_eq!(r.label().as_deref(), Some("Back on local network"));
+        r.stopped_at(at(3200));
+        assert_eq!(r.kind(), Some(RouteKind::Direct));
+        assert_eq!(r.label().as_deref(), Some("Direct link · 5 GHz"));
+        assert_eq!(r.address().as_deref(), Some("Direct link · 192.168.137.1"));
+        assert_eq!(r.reason(), None);
+        assert_eq!(r.attempts()[0].reason, None);
+        assert_eq!(r.attempts()[0].rate.map(|r| r.round()), Some(80e6));
+
+        // Stopped while still on it.
+        let mut r = on_the_direct_link(t0);
+        r.stopped_at(at(3000));
+        assert_eq!(r.label().as_deref(), Some("Direct link · 5 GHz"));
+        assert_eq!(r.attempts()[0].rate.map(|r| r.round()), Some(80e6));
+
+        // A real fallback: data moved on the local network before the stop.
+        let mut r = on_the_direct_link(t0);
+        back_on_lan(&mut r, at(3100));
+        r.on_event_at(&progress(166_000_000), at(4000));
+        r.on_event_at(&progress(172_000_000), at(5000));
+        assert_eq!(r.label().as_deref(), Some("Back on local network · 6 MB/s"));
+        r.stopped_at(at(5100));
+        assert_eq!(r.label().as_deref(), Some("Back on local network"));
+        assert_eq!(r.reason(), Some("it stopped working"));
+
+        // A fallback, then another direct link the transfer stops on.
+        let mut r = on_the_direct_link(t0);
+        back_on_lan(&mut r, at(3100));
+        r.on_event_at(&direct(DirectStage::Planning, None), at(3200));
+        r.on_event_at(&on_direct("2.4 GHz"), at(3300));
+        r.on_event_at(&direct(DirectStage::Switched, None), at(3300));
+        back_on_lan(&mut r, at(3400));
+        r.stopped_at(at(3500));
+        assert_eq!(r.label().as_deref(), Some("Direct link · 2.4 GHz"));
+        assert_eq!(
+            r.attempts()[0].reason.as_deref(),
+            Some("it stopped working")
+        );
+        assert_eq!(r.attempts()[1].reason, None);
+    }
+
+    #[test]
+    fn a_stop_while_setting_up_shows_the_route_the_data_took() {
+        let mut r = Route::default();
+        r.on_event(&Event::Connected {
+            via: Via::Lan("10.0.0.2:9009".into()),
+        });
+        r.on_event(&progress(1_000_000));
+        r.on_event(&direct(DirectStage::Joining, None));
+        r.on_event(&direct(DirectStage::Failed, Some("the transfer ended")));
+        assert_eq!(r.label().as_deref(), Some("Back on local network"));
+        r.stopped();
+        assert_eq!(r.label().as_deref(), Some("Local network"));
+        assert_eq!(r.attempts()[0].step, "Joining the network");
+
+        // Stopped before the attempt said anything.
+        let mut r = Route::default();
+        r.on_event(&Event::Connected {
+            via: Via::Lan("10.0.0.2:9009".into()),
+        });
+        r.on_event(&direct(DirectStage::Joining, None));
+        r.stopped();
+        assert_eq!(r.kind(), Some(RouteKind::Lan));
     }
 
     #[test]
