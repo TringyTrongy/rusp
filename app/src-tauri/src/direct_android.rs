@@ -290,7 +290,11 @@ impl LinkProvider for AndroidDirect {
             }
             let mut answer = {
                 let mut asking = ASKING.lock().unwrap();
-                match asking.as_ref().filter(|a| a.borrow().is_none()) {
+                // A prompt task that died never answers: ask afresh.
+                let pending = |a: &&watch::Receiver<Option<Perm>>| {
+                    a.borrow().is_none() && a.has_changed().is_ok()
+                };
+                match asking.as_ref().filter(pending) {
                     Some(a) => a.clone(),
                     None => {
                         let (tx, rx) = watch::channel(None);

@@ -460,7 +460,17 @@ pub async fn send_session(
     let (mut src, mut sink, exporter) = link.into_session();
 
     let features = features_for(opts);
-    let offered = offer(&mut src, &mut sink, &req, features, opts, answer_within);
+    // Read once: the receiver plans from what the offer said, so this side
+    // goes by the same, whatever changed while the receiver decided.
+    let own = own_caps(opts);
+    let offered = offer(
+        &mut src,
+        &mut sink,
+        &req,
+        features,
+        own.clone(),
+        answer_within,
+    );
     let answered = unless_cancelled(&opts.cancel, offered).await;
     let (resume, peer_caps, agreed) = match answered {
         Ok(answer) => answer,
@@ -508,7 +518,7 @@ pub async fn send_session(
             timeouts: opts.timeouts.clone(),
             exporter,
             agreed,
-            own: own_caps(opts).unwrap_or_default(),
+            own: own.unwrap_or_default(),
             peer: peer_caps.unwrap_or_default(),
             trust,
             peer_name,
@@ -578,11 +588,10 @@ async fn offer(
     sink: &mut FrameSink,
     req: &SendRequest,
     features: Features,
-    opts: &Options,
+    own: Option<DirectCaps>,
     answer_within: Option<Duration>,
 ) -> Result<(Vec<Option<Resume>>, Option<DirectCaps>, Features)> {
-    sink.send_msg(&Msg::Offer(req.offer(features, own_caps(opts))))
-        .await?;
+    sink.send_msg(&Msg::Offer(req.offer(features, own))).await?;
     sink.flush().await?;
     let answer = match answer_within {
         None => src.next_msg().await?,
@@ -1019,19 +1028,21 @@ where
         let agreed = Features::from_names(&offer.features) & features_for(opts);
         let preparing = prepare_targets(&offer, &rel.0, ropts);
         let (targets, resume) = unless_withdrawn(&mut rx, preparing).await?;
-        // Only a sender that can set up a direct link hears this device's settings.
+        // Only a sender that can set up a direct link hears this device's
+        // settings, read once so both sides go by the same.
+        let own = own_caps(opts);
         tx.send_msg(&Msg::Accept {
             resume,
             features: agreed.names(),
-            direct: own_caps(opts).filter(|_| agreed.contains(Features::DIRECT)),
+            direct: own.clone().filter(|_| agreed.contains(Features::DIRECT)),
         })
         .await?;
         tx.flush().await?;
         tx.agree(agreed);
-        Ok((targets, agreed))
+        Ok((targets, agreed, own))
     };
     let accepted = unless_cancelled(&opts.cancel, accepting).await;
-    let (mut targets, agreed) = match accepted {
+    let (mut targets, agreed, own) = match accepted {
         Ok(accepted) => accepted,
         Err(Error::Cancelled) => {
             give_up(&mut tx, &offer).await;
@@ -1068,7 +1079,7 @@ where
             timeouts: opts.timeouts.clone(),
             exporter,
             agreed,
-            own: own_caps(opts).unwrap_or_default(),
+            own: own.unwrap_or_default(),
             peer: offer.direct.clone().unwrap_or_default(),
             trust,
             peer_name: peer_name.clone(),

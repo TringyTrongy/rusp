@@ -1181,7 +1181,9 @@ async fn start_send_to(
         {
             tracing::info!("{} moved; trying again", moved.name);
             update(&app2, generation, |inner| {
-                inner.target = Some(moved.clone())
+                inner.target = Some(moved.clone());
+                // Send again goes by this.
+                inner.status.to = Some(moved.id.clone());
             });
             r = match picked_request(&app2, text).await {
                 Ok(req) => service.send_to(&moved, req, &opts, &sink).await,
