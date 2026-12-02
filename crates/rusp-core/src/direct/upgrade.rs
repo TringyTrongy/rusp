@@ -279,6 +279,16 @@ pub(crate) struct Upgrade<'a> {
     /// What this device's user said to leaving its Wi-Fi, once asked:
     /// `Some(None)` when nobody answered.
     pub answered: std::sync::Mutex<Option<Option<bool>>>,
+    /// What came of asking for the permission direct links need, which
+    /// stands over the state `own` and `peer` were sent with.
+    pub perms: std::sync::Mutex<Perms>,
+}
+
+/// The permission direct links need, by side, once asked for.
+#[derive(Debug, Default)]
+pub(crate) struct Perms {
+    own: Option<Perm>,
+    peer: Option<Perm>,
 }
 
 type Attempt<'u> =
@@ -304,6 +314,66 @@ impl Established {
 }
 
 impl Upgrade<'_> {
+    /// This device's abilities, with the permission as it stands now.
+    fn own(&self) -> DirectCaps {
+        let mut caps = self.own.clone();
+        if let Some(perm) = self.perms.lock().unwrap().own {
+            caps.perm = perm;
+        }
+        caps
+    }
+
+    /// The other device's abilities, with the permission as it stands now.
+    fn peer(&self) -> DirectCaps {
+        let mut caps = self.peer.clone();
+        if let Some(perm) = self.perms.lock().unwrap().peer {
+            caps.perm = perm;
+        }
+        caps
+    }
+
+    fn set_perm(&self, own: bool, perm: Perm) {
+        let mut perms = self.perms.lock().unwrap();
+        if own {
+            perms.own = Some(perm);
+        } else {
+            perms.peer = Some(perm);
+        }
+    }
+
+    /// Whether a direct link would be planned now, were the permissions
+    /// still to be asked for granted: whether they are worth asking for.
+    fn worth_asking(&self) -> bool {
+        let granted = |mut caps: DirectCaps| {
+            if caps.perm == Perm::Askable {
+                caps.perm = Perm::Granted;
+            }
+            caps
+        };
+        let (own, peer) = (granted(self.own()), granted(self.peer()));
+        let (s, r) = match self.side {
+            Side::Sender => (own, peer),
+            Side::Receiver => (peer, own),
+        };
+        let ctx = PlanContext {
+            trust: self.trust,
+            remaining: self.left.load(Ordering::Relaxed),
+            sender_asked: false,
+            receiver_asked: false,
+        };
+        next_plan(&s, &r, &ctx, &[]).is_some()
+    }
+
+    /// Ask for the permission up front, when it is askable and a link would
+    /// be worth it, so that no plan waits on a prompt while the other side
+    /// holds a network open for it.
+    fn ask_first(&self) -> Option<BoxFut<'_, Perm>> {
+        (self.own().perm == Perm::Askable && self.worth_asking()).then(|| {
+            tracing::info!("asking for the Wi-Fi Direct permission before any plan");
+            self.provider.0.request_permission()
+        })
+    }
+
     fn emit(&self, stage: DirectStage, detail: impl Into<String>) {
         self.events.emit(Event::Direct {
             stage,
@@ -356,7 +426,8 @@ impl Upgrade<'_> {
             sender_asked,
             receiver_asked: false,
         };
-        let next = next_plan(&self.peer, &self.own, &ctx, tried);
+        let (peer, own) = (self.peer(), self.own());
+        let next = next_plan(&peer, &own, &ctx, tried);
         match &next {
             Some(plan) => tracing::info!(
                 generation = plan.generation,
@@ -371,8 +442,8 @@ impl Upgrade<'_> {
                 tried = tried.len(),
                 "direct plan chosen"
             ),
-            None if tried.is_empty() && wanted(&self.peer, &self.own, &ctx) => {
-                let why = why_not(&self.peer, &self.own);
+            None if tried.is_empty() && wanted(&peer, &own, &ctx) => {
+                let why = why_not(&peer, &own);
                 tracing::info!("no direct plan: {why}");
                 self.unavailable(&why);
             }
@@ -437,7 +508,7 @@ impl Upgrade<'_> {
             leaves = plan.leaves,
             "setting up a direct link"
         );
-        if self.own.perm == Perm::Askable {
+        if self.own().perm == Perm::Askable {
             self.emit(
                 DirectStage::Permission,
                 "Asking for permission to use Wi-Fi Direct",
@@ -1030,8 +1101,23 @@ pub(crate) async fn run_sender(
     let mut stranded: Option<Error> = None;
     // The link the speed check left: flushed, then its network torn down.
     let mut leaving: Option<(u32, BoxFut<'static, ()>)> = None;
+    // The permission, asked for before the receiver plans anything.
+    let mut asking = None;
     if let Some(up) = up {
         tracing::debug!(own = ?up.own, peer = ?up.peer, "direct-link capabilities");
+        if up.own.perm == Perm::Askable {
+            asking = up.ask_first();
+            if asking.is_none()
+                && let Some(o) = &original_out
+            {
+                // Not worth asking: the receiver needn't wait for an answer.
+                let _ = o
+                    .send_msg(&Msg::DirectPerm {
+                        perm: Perm::Askable,
+                    })
+                    .await;
+            }
+        }
     }
 
     loop {
@@ -1112,7 +1198,7 @@ pub(crate) async fn run_sender(
                                 Some("too many attempts".to_string())
                             } else {
                                 let left = up.left.load(Ordering::Relaxed);
-                                check_plan(&plan, Side::Sender, &up.own, false, up.trust, left)
+                                check_plan(&plan, Side::Sender, &up.own(), false, up.trust, left)
                                     .err()
                             };
                             if let Some(reason) = refusal {
@@ -1264,6 +1350,16 @@ pub(crate) async fn run_sender(
                     }
                 }
             }
+            perm = poll_ask(&mut asking) => {
+                asking = None;
+                tracing::info!(?perm, "asked for the Wi-Fi Direct permission");
+                if let Some(up) = up {
+                    up.set_perm(true, perm);
+                }
+                if let Some(o) = &original_out {
+                    let _ = o.send_msg(&Msg::DirectPerm { perm }).await;
+                }
+            }
             r = poll_attempt(&mut attempt) => {
                 attempt = None;
                 mailbox = None;
@@ -1318,6 +1414,13 @@ pub(crate) async fn run_sender(
                 }
             }
         }
+    }
+}
+
+async fn poll_ask(asking: &mut Option<BoxFut<'_, Perm>>) -> Perm {
+    match asking {
+        Some(ask) => ask.as_mut().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1381,10 +1484,17 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
     let mut on_direct = false;
     let mut next_ping = Instant::now();
     tracing::debug!(own = ?up.own, peer = ?up.peer, "direct-link capabilities");
+    // No plan before the permissions are settled: a prompt that is still
+    // up would leave the other side holding a network nobody joins.
+    let mut asking = up.ask_first();
+    // The sender asks for its own and says what came of it.
+    let mut sender_asking = up.peer.perm == Perm::Askable;
 
     loop {
         if look
             && attempt.is_none()
+            && asking.is_none()
+            && !sender_asking
             && let Some(out) = &original_out
         {
             look = false;
@@ -1410,6 +1520,12 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
                     Msg::DirectAsk if tried.is_empty() && !sender_asked => {
                         tracing::info!("the sender asked to speed the transfer up");
                         sender_asked = true;
+                        look = true;
+                    }
+                    Msg::DirectPerm { perm } if sender_asking => {
+                        tracing::info!(?perm, "the sender asked for the Wi-Fi Direct permission");
+                        sender_asking = false;
+                        up.set_perm(false, perm);
                         look = true;
                     }
                     m @ (Msg::DirectHostUp { .. }
@@ -1474,6 +1590,12 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
                 }
                 None => std::future::pending().await,
             },
+            perm = poll_ask(&mut asking) => {
+                asking = None;
+                tracing::info!(?perm, "asked for the Wi-Fi Direct permission");
+                up.set_perm(true, perm);
+                look = true;
+            }
             r = poll_attempt(&mut attempt) => {
                 attempt = None;
                 mailbox = None;

@@ -2457,3 +2457,91 @@ async fn a_side_that_vanishes_on_the_direct_link_leaves_the_route_on_it() {
         assert_eq!(route.reason(), None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 12. Asking for the permission before any plan
+// ---------------------------------------------------------------------------
+
+/// What a transfer did when one side had to ask for the permission first.
+struct Asked {
+    out: Outcome,
+    asking: Provider,
+    other: Provider,
+    asks: usize,
+    recv_events: Rec,
+}
+
+/// Send 64 MiB at 4 MB/s, with the receiver (or the sender) asking for the
+/// permission, answered with `perm` after `after`.
+async fn asking(receiver_asks: bool, after: Duration, perm: Perm) -> Asked {
+    let _turn = turn().await;
+    let bytes = data(64 * MB as usize, 30);
+    let mut asking = config();
+    asking.caps.perm = Perm::Askable;
+    asking.permission = Some((after, perm));
+    let asks = Arc::clone(&asking.asks);
+    let (asking, other) = (provider(asking), provider(config()));
+    let (s, r) = if receiver_asks {
+        (&other, &asking)
+    } else {
+        (&asking, &other)
+    };
+    let recv_events = Rec::default();
+    let out = transfer(
+        Some(4 * MB),
+        &bytes,
+        &opts(s, fast_timeouts()),
+        &opts(r, fast_timeouts()),
+        &NoEvents,
+        &recv_events,
+    )
+    .await;
+    out.arrived_matches(&bytes);
+    Asked {
+        out,
+        asking,
+        other,
+        asks: asks.load(Ordering::SeqCst),
+        recv_events,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_plan_goes_out_while_the_permission_prompt_is_up() {
+    // The user takes longer to answer than a host waits for its joiner:
+    // the plan has to wait for the answer, not the host for the joiner.
+    for receiver_asks in [true, false] {
+        let a = asking(receiver_asks, Duration::from_millis(2500), Perm::Granted).await;
+        assert!(
+            a.recv_events.switched(),
+            "never moved (receiver asks: {receiver_asks})"
+        );
+        assert_eq!(a.asks, 1, "asked once (receiver asks: {receiver_asks})");
+        assert_eq!(
+            a.other.networks(),
+            1,
+            "one attempt (receiver asks: {receiver_asks})"
+        );
+        assert_eq!(
+            a.asking.networks(),
+            1,
+            "one attempt (receiver asks: {receiver_asks})"
+        );
+        assert!(a.out.sent.is_ok());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_permission_leaves_the_transfer_where_it_is() {
+    for receiver_asks in [true, false] {
+        let a = asking(receiver_asks, Duration::from_millis(200), Perm::Denied).await;
+        assert!(!a.recv_events.switched());
+        assert_eq!(a.asks, 1, "asked once (receiver asks: {receiver_asks})");
+        assert_eq!(a.other.networks() + a.asking.networks(), 0);
+        let reasons = a.recv_events.reasons();
+        assert!(
+            reasons.iter().any(|r| r.contains("isn't allowed")),
+            "{reasons:?}"
+        );
+    }
+}

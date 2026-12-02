@@ -658,7 +658,8 @@ impl FrameSource {
                 | Msg::DirectHostUp { .. }
                 | Msg::DirectJoined { .. }
                 | Msg::DirectFailed { .. }
-                | Msg::DirectAgreed { .. } => self.report(Report::Msg(Box::new(msg))),
+                | Msg::DirectAgreed { .. }
+                | Msg::DirectPerm { .. } => self.report(Report::Msg(Box::new(msg))),
                 msg => {
                     if let Some(got) = self.dispatch(place, msg)? {
                         return Ok(got);
@@ -861,7 +862,8 @@ impl FrameSource {
             | Msg::DirectHostUp { .. }
             | Msg::DirectJoined { .. }
             | Msg::DirectFailed { .. }
-            | Msg::DirectAgreed { .. } => {
+            | Msg::DirectAgreed { .. }
+            | Msg::DirectPerm { .. } => {
                 self.report(Report::Msg(Box::new(msg)));
                 Ok(())
             }

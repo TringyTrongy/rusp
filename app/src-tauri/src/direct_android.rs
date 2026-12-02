@@ -73,7 +73,7 @@ use rusp_core::direct::{
 use rusp_core::{Error, Platform, Result};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
-use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{OwnedMutexGuard, mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout};
 
 use super::android::{sdk, system_service, with_env};
@@ -115,8 +115,9 @@ const JOIN_HINTED: Duration = Duration::from_secs(10);
 /// A prompt that hasn't taken the focus by now was never shown: Android
 /// answers by itself once someone chose "Don't allow" twice.
 const PROMPT_SHOWS: Duration = Duration::from_secs(3);
-/// Giving up on a prompt nobody answers.
-const PROMPT_LIMIT: Duration = Duration::from_secs(30);
+/// Giving up on a prompt nobody answers. Nothing waits on it but the plan
+/// that needs it, so it may stay up as long as the user leaves it.
+const PROMPT_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// Distinct from the notification permission's request (1).
 const PERMISSION_REQUEST: i32 = 2;
 
@@ -124,6 +125,9 @@ const PERMISSION_REQUEST: i32 = 2;
 static APP: OnceLock<AppHandle> = OnceLock::new();
 /// The user turned the permission down; not asked again while the app runs.
 static REFUSED: AtomicBool = AtomicBool::new(false);
+/// The answer to the prompt on screen, once given. Whoever asks while it is
+/// up waits for the same answer: a second prompt can't show over it.
+static ASKING: Mutex<Option<watch::Receiver<Option<Perm>>>> = Mutex::new(None);
 /// Held while anything changes this phone's Wi-Fi Direct state: bringing a
 /// link up, taking one down, and the recovery at start. Android runs one
 /// group at a time, and a teardown running into the next attempt could
@@ -284,19 +288,42 @@ impl LinkProvider for AndroidDirect {
             if with_env("Wi-Fi Direct permission", granted) == Some(true) {
                 return Perm::Granted;
             }
-            // Not shown (Rusp isn't on screen): ask again next time.
-            let Some(activity) = prompt().await else {
-                tracing::info!("the Wi-Fi Direct permission prompt couldn't show");
-                return Perm::Denied;
+            let mut answer = {
+                let mut asking = ASKING.lock().unwrap();
+                match asking.as_ref().filter(|a| a.borrow().is_none()) {
+                    Some(a) => a.clone(),
+                    None => {
+                        let (tx, rx) = watch::channel(None);
+                        // Runs on even if the transfer that asked ends, for
+                        // whoever asks next.
+                        tauri::async_runtime::spawn(async move {
+                            let _ = tx.send(Some(ask_permission().await));
+                        });
+                        asking.insert(rx).clone()
+                    }
+                }
             };
-            let perm = answer(&activity).await;
-            tracing::info!(?perm, "the Wi-Fi Direct permission prompt was answered");
-            if perm != Perm::Granted {
-                REFUSED.store(true, Ordering::Relaxed);
-            }
-            perm
+            answer
+                .wait_for(Option::is_some)
+                .await
+                .map_or(Perm::Askable, |perm| perm.unwrap_or(Perm::Askable))
         })
     }
+}
+
+/// Show the prompt and wait for the answer. `Askable` when it couldn't show
+/// (Rusp isn't on screen) or nobody answered: ask again next time.
+async fn ask_permission() -> Perm {
+    let Some(activity) = prompt().await else {
+        tracing::info!("the Wi-Fi Direct permission prompt couldn't show");
+        return Perm::Askable;
+    };
+    let perm = answer(&activity).await;
+    tracing::info!(?perm, "the Wi-Fi Direct permission prompt was answered");
+    if perm == Perm::Denied {
+        REFUSED.store(true, Ordering::Relaxed);
+    }
+    perm
 }
 
 // ---------------------------------------------------------------------------
@@ -1057,8 +1084,11 @@ async fn answer(activity: &GlobalRef) -> Perm {
             _ => {}
         }
         let waited = start.elapsed();
-        if (!shown && waited >= PROMPT_SHOWS) || waited >= PROMPT_LIMIT {
+        if !shown && waited >= PROMPT_SHOWS {
             return Perm::Denied;
+        }
+        if waited >= PROMPT_LIMIT {
+            return Perm::Askable;
         }
     }
 }

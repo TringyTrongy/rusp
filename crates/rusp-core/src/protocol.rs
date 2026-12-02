@@ -24,7 +24,7 @@ use std::ops::BitAnd;
 
 use serde::{Deserialize, Serialize};
 
-use crate::direct::{Band, DirectCaps, DirectPlan, LinkCredentials, Stage};
+use crate::direct::{Band, DirectCaps, DirectPlan, LinkCredentials, Perm, Stage};
 use crate::error::{Error, Result};
 
 /// Informational only: behaviour depends on the agreed [`Features`].
@@ -275,6 +275,12 @@ pub enum Msg {
         #[serde(rename = "gen")]
         generation: u32,
     },
+    /// From a sender whose permission for direct links was askable: what
+    /// came of asking for it, which the receiver waits for before planning.
+    /// `Askable` when no link was worth asking for.
+    DirectPerm {
+        perm: Perm,
+    },
     /// From the receiver, as the first frame on the new link it picked.
     LinkChosen {
         #[serde(rename = "gen")]
@@ -337,6 +343,7 @@ impl Msg {
             Msg::DirectJoined { .. } => "direct_joined",
             Msg::DirectFailed { .. } => "direct_failed",
             Msg::DirectAgreed { .. } => "direct_agreed",
+            Msg::DirectPerm { .. } => "direct_perm",
             Msg::LinkChosen { .. } => "link_chosen",
             Msg::Migrate { .. } => "migrate",
             Msg::Continue { .. } => "continue",
@@ -374,6 +381,7 @@ impl Msg {
             | Msg::DirectJoined { .. }
             | Msg::DirectFailed { .. }
             | Msg::DirectAgreed { .. }
+            | Msg::DirectPerm { .. }
             | Msg::LinkChosen { .. } => Some(Features::DIRECT),
             Msg::Migrate { .. }
             | Msg::Continue { .. }
@@ -512,6 +520,9 @@ mod tests {
                 reason: "timed out".into(),
             },
             Msg::DirectAgreed { generation: 2 },
+            Msg::DirectPerm {
+                perm: Perm::Granted,
+            },
             Msg::Migrate { to: 1 },
             Msg::ResumeAt {
                 generation: 1,

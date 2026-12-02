@@ -76,6 +76,11 @@ pub struct LoopbackConfig {
     /// Where every network comes up.
     pub band: Band,
     pub freq_mhz: Option<u32>,
+    /// How asking for the permission ends, and how long the user takes;
+    /// `None` needs no permission.
+    pub permission: Option<(Duration, Perm)>,
+    /// Incremented once for each time the permission is asked for.
+    pub asks: Arc<AtomicUsize>,
 }
 
 impl Default for LoopbackConfig {
@@ -96,6 +101,8 @@ impl Default for LoopbackConfig {
             kind: "Loopback".into(),
             band: Band::FiveGhz,
             freq_mhz: Some(5180),
+            permission: None,
+            asks: Arc::default(),
         }
     }
 }
@@ -209,6 +216,20 @@ impl LinkProvider for LoopbackProvider {
         }
         let up = self.bring_up(self.0.join_delay, fail, false);
         Box::pin(async move { Ok(Box::new(up.await?) as Box<dyn JoinedLink>) })
+    }
+
+    fn request_permission(&self) -> BoxFut<'_, Perm> {
+        self.0.asks.fetch_add(1, Ordering::SeqCst);
+        let answer = self.0.permission;
+        Box::pin(async move {
+            match answer {
+                Some((after, perm)) => {
+                    sleep(after).await;
+                    perm
+                }
+                None => Perm::NotNeeded,
+            }
+        })
     }
 
     fn wrap(&self, stream: TcpStream) -> Box<dyn Stream> {

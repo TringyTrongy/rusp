@@ -517,6 +517,7 @@ pub async fn send_session(
             events,
             network: &network,
             answered: Default::default(),
+            perms: Default::default(),
         })
     } else {
         None
@@ -1076,6 +1077,7 @@ where
             events,
             network: &network,
             answered: Default::default(),
+            perms: Default::default(),
         };
         let (ready_tx, ready_rx) = mpsc::unbounded_channel();
         let (report_tx, report_rx) = mpsc::unbounded_channel();
