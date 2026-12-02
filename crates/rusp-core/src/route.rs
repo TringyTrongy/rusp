@@ -22,7 +22,8 @@ pub enum RouteKind {
     SettingUp,
     Direct,
     /// On the original route again, after a direct link failed, was slower
-    /// or was declined.
+    /// or was declined. Only said as "Back on …" once data really moved over
+    /// a direct link.
     Back,
 }
 
@@ -49,6 +50,8 @@ pub struct Route {
     setting_up: bool,
     /// An attempt ended and the data is back on the original route.
     back: bool,
+    /// Data has moved over a direct link in this transfer.
+    used_direct: bool,
     attempts: Vec<Attempt>,
     /// The last attempt is still under way.
     open: bool,
@@ -140,6 +143,7 @@ impl Route {
                     Via::Direct { band, .. } => {
                         // Whatever went before, the data takes this link now.
                         self.before_back = None;
+                        self.used_direct = true;
                         self.since = Some((now, self.done));
                         if let Some(a) = self.current() {
                             a.band = Some(band.clone());
@@ -265,7 +269,8 @@ impl Route {
         let mut text = match (kind, self.via.as_ref()?) {
             (RouteKind::SettingUp, _) => return Some("Setting up direct link…".into()),
             (RouteKind::Direct, Via::Direct { band, .. }) => format!("Direct link · {band}"),
-            (RouteKind::Back, via) => format!("Back on {}", place(via)),
+            // A setup that failed never left the original route.
+            (RouteKind::Back, via) if self.used_direct => format!("Back on {}", place(via)),
             (_, Via::Relay(_)) => "Relay".into(),
             _ => "Local network".into(),
         };
@@ -433,7 +438,9 @@ mod tests {
         r.on_event(&direct(DirectStage::Planning, None));
         r.on_event(&direct(DirectStage::Asking, None));
         r.on_event(&direct(DirectStage::Failed, Some("you chose Not now")));
-        assert_eq!(r.label().as_deref(), Some("Back on relay"));
+        // Still flagged, with its reason, but the data never left the relay.
+        assert_eq!(r.kind(), Some(RouteKind::Back));
+        assert_eq!(r.label().as_deref(), Some("Relay"));
         assert_eq!(r.attempts().len(), 2);
         assert_eq!(r.attempts()[1].step, "Waiting for an answer");
         assert_eq!(r.reason(), Some("you chose Not now"));
@@ -528,7 +535,7 @@ mod tests {
         r.on_event(&progress(1_000_000));
         r.on_event(&direct(DirectStage::Joining, None));
         r.on_event(&direct(DirectStage::Failed, Some("the transfer ended")));
-        assert_eq!(r.label().as_deref(), Some("Back on local network"));
+        assert_eq!(r.label().as_deref(), Some("Local network"));
         r.stopped();
         assert_eq!(r.label().as_deref(), Some("Local network"));
         assert_eq!(r.attempts()[0].step, "Joining the network");
@@ -541,6 +548,19 @@ mod tests {
         r.on_event(&direct(DirectStage::Joining, None));
         r.stopped();
         assert_eq!(r.kind(), Some(RouteKind::Lan));
+    }
+
+    #[test]
+    fn a_failed_setup_after_a_real_fallback_still_says_back() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut r = on_the_direct_link(t0);
+        back_on_lan(&mut r, at(3100));
+        r.on_event_at(&progress(166_000_000), at(4000));
+        r.on_event_at(&direct(DirectStage::Joining, None), at(4100));
+        r.on_event_at(&direct(DirectStage::Failed, Some("no answer")), at(4200));
+        assert_eq!(r.label().as_deref(), Some("Back on local network"));
+        assert_eq!(r.reason(), Some("no answer"));
     }
 
     #[test]
