@@ -1214,6 +1214,11 @@ pub(crate) async fn run_sender(
                         attempt = None;
                         mailbox = None;
                         let _ = ctl.send(Ctl::Failed(error));
+                        // Its network comes down now, not after the file loop
+                        // has tried to tell a receiver that can't hear.
+                        if let Some(up) = up {
+                            up.network.close(None).await;
+                        }
                     }
                 }
             },
@@ -1457,9 +1462,11 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
                     original_out = None;
                     // Unless someone left their network for the attempt
                     // under way, the sender is gone, and so is the attempt.
-                    if !attempt_leaves {
-                        attempt = None;
+                    if !attempt_leaves && attempt.take().is_some() {
                         mailbox = None;
+                        // Its network comes down now, not when the transfer
+                        // has finished failing.
+                        up.network.close(None).await;
                     }
                     if attempt.is_none() {
                         ready = None;
