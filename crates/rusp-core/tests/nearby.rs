@@ -725,3 +725,19 @@ async fn devices_outside_the_local_network_get_no_answer() {
     }
     assert!(scan.devices().iter().all(|d| d.name != "Bob's Phone"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_stopped_listening_is_unreachable_by_name() {
+    let a = node("Alice's PC", port(), |_| {});
+    let b = visible("Bob's Phone", |_| {});
+    let bob = find(&a, &b).await;
+    b.svc.set_visible(false).unwrap();
+    let sent = timeout(LONG, a.svc.send_to(&bob, text("hi"), opts(), &NoEvents))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&sent, Err(Error::Unreachable(name, _)) if name == "Bob's Phone"),
+        "{sent:?}"
+    );
+    assert_eq!(sent.unwrap_err().to_string(), "couldn't reach Bob's Phone");
+}

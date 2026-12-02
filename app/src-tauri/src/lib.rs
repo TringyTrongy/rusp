@@ -1042,12 +1042,17 @@ const RUNNING: &str = "A transfer is already running.";
 /// The picked files and `text` as a request. Walking picked folders can take
 /// a while, so it happens off the main thread.
 async fn build_request(app: &AppHandle, text: Option<String>) -> Result<SendRequest, String> {
+    if nearby::busy(&app.state::<AppState>().0.lock().unwrap()) {
+        return Err(RUNNING.into());
+    }
+    picked_request(app, text).await
+}
+
+/// The picked files and `text`, as a request.
+async fn picked_request(app: &AppHandle, text: Option<String>) -> Result<SendRequest, String> {
     let picked: Vec<(PickedView, PickedSource)> = {
         let state = app.state::<AppState>();
         let inner = state.0.lock().unwrap();
-        if nearby::busy(&inner) {
-            return Err(RUNNING.into());
-        }
         inner
             .picked
             .iter()
@@ -1126,12 +1131,7 @@ async fn start_send_to(
     let (device, service) = {
         let state = app.state::<AppState>();
         let inner = state.0.lock().unwrap();
-        let device = inner
-            .devices
-            .iter()
-            .chain(&inner.target)
-            .find(|d| d.id == instance)
-            .cloned()
+        let device = live_device(&inner.devices, inner.target.as_ref(), &instance)
             .ok_or("That device isn't nearby any more.")?;
         let service = inner
             .nearby
@@ -1139,7 +1139,7 @@ async fn start_send_to(
             .ok_or("Nearby devices are unavailable.")?;
         (device, service)
     };
-    let req = build_request(&app, text).await?;
+    let req = build_request(&app, text.clone()).await?;
     let state = app.state::<AppState>();
     let mut inner = state.0.lock().unwrap();
     if nearby::busy(&inner) {
@@ -1171,7 +1171,23 @@ async fn start_send_to(
     inner.task = Some(tauri::async_runtime::spawn(async move {
         let sink_app = app2.clone();
         let sink = move |e: Event| update(&sink_app, generation, |inner| apply_event(inner, e));
-        let r = service.send_to(&device, req, &opts, &sink).await;
+        let mut r = service.send_to(&device, req, &opts, &sink).await;
+        // Its Nearby service may have restarted on a new port since the
+        // list was read: try once more at where it is now.
+        if matches!(
+            r,
+            Err(rusp_core::Error::Unreachable(..) | rusp_core::Error::DeviceGone(_))
+        ) && let Some(moved) = moved(&app2, &device, &opts.cancel).await
+        {
+            tracing::info!("{} moved; trying again", moved.name);
+            update(&app2, generation, |inner| {
+                inner.target = Some(moved.clone())
+            });
+            r = match picked_request(&app2, text).await {
+                Ok(req) => service.send_to(&moved, req, &opts, &sink).await,
+                Err(e) => Err(rusp_core::Error::Input(e)),
+            };
+        }
         if let Ok(met) = &r {
             let remember = app2.state::<AppState>().0.lock().unwrap().status.remember;
             if remember && let Err(e) = service.remember(met) {
@@ -1183,6 +1199,44 @@ async fn start_send_to(
     drop(inner);
     publish(&app);
     Ok(())
+}
+
+/// The freshest entry for the device with id `instance`: by id, else (its
+/// Nearby service got a new id when it restarted) by key, else the one the
+/// last transfer went to.
+fn live_device(devices: &[Device], target: Option<&Device>, instance: &str) -> Option<Device> {
+    let by_id = devices.iter().chain(target).find(|d| d.id == instance)?;
+    devices
+        .iter()
+        .find(|d| d.id == instance)
+        .or_else(|| devices.iter().find(|d| d.key_id == by_id.key_id))
+        .or(Some(by_id))
+        .cloned()
+}
+
+/// How long to wait for a device that didn't answer to show up again.
+const MOVED_WITHIN: Duration = Duration::from_secs(4);
+
+/// The same device (by key) listed again under a new id, if it shows up
+/// soon.
+async fn moved(app: &AppHandle, device: &Device, cancel: &Cancel) -> Option<Device> {
+    let deadline = tokio::time::Instant::now() + MOVED_WITHIN;
+    while tokio::time::Instant::now() < deadline && !cancel.is_cancelled() {
+        let found = app
+            .state::<AppState>()
+            .0
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .find(|d| d.key_id == device.key_id && d.id != device.id)
+            .cloned();
+        if found.is_some() {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    None
 }
 
 #[tauri::command]

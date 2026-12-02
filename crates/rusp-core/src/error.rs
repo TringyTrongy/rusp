@@ -87,6 +87,11 @@ pub enum Error {
 
     #[error("{0} isn't there any more; look for it again")]
     DeviceGone(String),
+
+    /// Nothing answered at the addresses the device was last seen at: it
+    /// went away, or moved to new ones. The error underneath is for the log.
+    #[error("couldn't reach {0}")]
+    Unreachable(String, #[source] io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

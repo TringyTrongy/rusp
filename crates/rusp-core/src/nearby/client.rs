@@ -62,7 +62,9 @@ async fn connect(
     device: &Device,
     events: &dyn EventSink,
 ) -> Result<(Link, Met)> {
-    let (mut stream, addr) = dial(&device.addrs).await?;
+    let (mut stream, addr) = dial(&device.addrs)
+        .await
+        .map_err(|e| Error::Unreachable(device.name.clone(), e))?;
     let mut hello = Vec::with_capacity(HELLO_LEN);
     hello.extend_from_slice(HELLO);
     hello.push(HELLO_VERSION);
@@ -133,7 +135,7 @@ async fn connect(
 
 /// Connect to the first address that answers, trying the next one every
 /// [`STAGGER`] without giving up on the earlier ones.
-async fn dial(addrs: &[SocketAddr]) -> Result<(TcpStream, SocketAddr)> {
+async fn dial(addrs: &[SocketAddr]) -> std::io::Result<(TcpStream, SocketAddr)> {
     let mut attempts = JoinSet::new();
     for (i, &addr) in addrs.iter().enumerate() {
         attempts.spawn(async move {
@@ -153,7 +155,5 @@ async fn dial(addrs: &[SocketAddr]) -> Result<(TcpStream, SocketAddr)> {
             Err(_) => {}
         }
     }
-    Err(failed
-        .unwrap_or_else(|| std::io::ErrorKind::NotFound.into())
-        .into())
+    Err(failed.unwrap_or_else(|| std::io::ErrorKind::NotFound.into()))
 }
