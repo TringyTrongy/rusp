@@ -1177,7 +1177,7 @@ async fn start_send_to(
         if matches!(
             r,
             Err(rusp_core::Error::Unreachable(..) | rusp_core::Error::DeviceGone(_))
-        ) && let Some(moved) = moved(&app2, &device, &opts.cancel).await
+        ) && let Some(moved) = moved(&service, &device, &opts.cancel).await
         {
             tracing::info!("{} moved; trying again", moved.name);
             update(&app2, generation, |inner| {
@@ -1220,25 +1220,29 @@ fn live_device(devices: &[Device], target: Option<&Device>, instance: &str) -> O
 const MOVED_WITHIN: Duration = Duration::from_secs(4);
 
 /// The same device (by key) listed again under a new id, if it shows up
-/// soon.
-async fn moved(app: &AppHandle, device: &Device, cancel: &Cancel) -> Option<Device> {
-    let deadline = tokio::time::Instant::now() + MOVED_WITHIN;
-    while tokio::time::Instant::now() < deadline && !cancel.is_cancelled() {
-        let found = app
-            .state::<AppState>()
-            .0
-            .lock()
-            .unwrap()
-            .devices
+/// soon. Looks for itself: the Nearby list only scans while it is on screen.
+async fn moved(service: &NearbyService, device: &Device, cancel: &Cancel) -> Option<Device> {
+    #[cfg(target_os = "android")]
+    let _lock = android::MulticastLock::acquire();
+    let mut scan = service.scan();
+    let again = |devices: &[Device]| {
+        devices
             .iter()
             .find(|d| d.key_id == device.key_id && d.id != device.id)
-            .cloned();
-        if found.is_some() {
-            return found;
+            .cloned()
+    };
+    let look = async {
+        loop {
+            if let Some(found) = again(&scan.devices()) {
+                return Some(found);
+            }
+            scan.changed().await?;
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    tokio::select! {
+        found = tokio::time::timeout(MOVED_WITHIN, look) => found.ok().flatten(),
+        () = cancel.cancelled() => None,
     }
-    None
 }
 
 #[tauri::command]
