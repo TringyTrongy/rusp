@@ -244,6 +244,7 @@ const SHOW_EVERY: Duration = Duration::from_millis(250);
 pub(crate) struct Iface {
     ip: Ipv4Addr,
     broadcast: Ipv4Addr,
+    netmask: Ipv4Addr,
 }
 
 pub(crate) fn interfaces(loopback: bool) -> Vec<Iface> {
@@ -260,6 +261,7 @@ pub(crate) fn interfaces(loopback: bool) -> Vec<Iface> {
         })
         .map(|v4| Iface {
             ip: v4.ip,
+            netmask: v4.netmask,
             broadcast: v4
                 .broadcast
                 .unwrap_or_else(|| Ipv4Addr::from(u32::from(v4.ip) | !u32::from(v4.netmask))),
@@ -268,6 +270,25 @@ pub(crate) fn interfaces(loopback: bool) -> Vec<Iface> {
     out.sort();
     out.dedup();
     out
+}
+
+/// This device's address on the same subnet as `peer`, if it has one.
+///
+/// Sending from it keeps a packet on that network: an unbound socket goes
+/// wherever the routing table says, and a VPN that routes this subnet (say
+/// Tailscale accepting a subnet router's routes) would carry it there and
+/// hand it on from the router's own address, which the peer can't reach.
+pub(crate) fn local_for(ifaces: &[Iface], peer: IpAddr) -> Option<Ipv4Addr> {
+    let IpAddr::V4(peer) = peer else {
+        return None;
+    };
+    ifaces
+        .iter()
+        .find(|i| {
+            let mask = u32::from(i.netmask);
+            !i.ip.is_loopback() && mask != 0 && u32::from(i.ip) & mask == u32::from(peer) & mask
+        })
+        .map(|i| i.ip)
 }
 
 /// Where probes and announcements go: the limited broadcast, each
@@ -421,9 +442,19 @@ pub(crate) async fn respond(
                     };
                     let packet = announce(&shared, Kind::Reply, nonce, tcp_port).encode();
                     let sock = Arc::clone(&sock);
+                    let local = local_for(&ifaces, from.ip());
                     let jitter = rand::random::<u64>() % (REPLY_JITTER_MS + 1);
                     tokio::spawn(async move {
                         sleep(Duration::from_millis(jitter)).await;
+                        // From this device's address on the prober's
+                        // network, so the reply comes from where its
+                        // listener can be reached.
+                        if let Some(ip) = local
+                            && let Ok(out) = UdpSocket::bind((ip, 0)).await
+                            && out.send_to(&packet, from).await.is_ok()
+                        {
+                            return;
+                        }
                         let _ = sock.send_to(&packet, from).await;
                     });
                 }
@@ -692,6 +723,32 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn replies_go_out_from_the_address_on_the_peers_subnet() {
+        let iface = |ip: [u8; 4], mask: [u8; 4]| Iface {
+            ip: ip.into(),
+            broadcast: Ipv4Addr::BROADCAST,
+            netmask: mask.into(),
+        };
+        let ifaces = [
+            iface([192, 168, 110, 1], [255, 255, 255, 0]),
+            iface([192, 168, 0, 14], [255, 255, 255, 0]),
+            iface([127, 0, 0, 1], [255, 0, 0, 0]),
+        ];
+        let local = |ip: [u8; 4]| local_for(&ifaces, Ipv4Addr::from(ip).into());
+        assert_eq!(
+            local([192, 168, 0, 208]),
+            Some(Ipv4Addr::new(192, 168, 0, 14))
+        );
+        assert_eq!(
+            local([192, 168, 110, 9]),
+            Some(Ipv4Addr::new(192, 168, 110, 1))
+        );
+        assert_eq!(local([10, 0, 0, 5]), None);
+        assert_eq!(local([127, 0, 0, 1]), None);
+        assert_eq!(local_for(&ifaces, "fe80::1".parse().unwrap()), None);
+    }
 
     fn announce() -> Announce {
         Announce {

@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use super::listener::{self, HELLO, HELLO_LEN, HELLO_VERSION, Status};
+use super::presence;
 use super::{Device, Met, Shared};
 use crate::crypto::noise;
 use crate::crypto::{MAX_FRAME, Role};
@@ -62,9 +63,10 @@ async fn connect(
     device: &Device,
     events: &dyn EventSink,
 ) -> Result<(Link, Met)> {
-    let (mut stream, addr) = dial(&device.addrs)
-        .await
-        .map_err(|e| Error::Unreachable(device.name.clone(), e))?;
+    let (mut stream, addr) = dial(&device.addrs).await.map_err(|e| {
+        tracing::info!(addrs = ?device.addrs, "couldn't reach {}: {e}", device.name);
+        Error::Unreachable(device.name.clone(), e)
+    })?;
     let mut hello = Vec::with_capacity(HELLO_LEN);
     hello.extend_from_slice(HELLO);
     hello.push(HELLO_VERSION);
@@ -133,6 +135,20 @@ async fn connect(
     ))
 }
 
+/// Connect to `addr` from this device's address on its subnet, when it has
+/// one, so a VPN route for that subnet doesn't carry the connection away
+/// (see [`presence::local_for`]).
+async fn connect_from(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let local = presence::local_for(&presence::interfaces(false), addr.ip());
+    if let Some(ip) = local {
+        let sock = TcpSocket::new_v4()?;
+        if sock.bind(SocketAddr::from((ip, 0))).is_ok() {
+            return sock.connect(addr).await;
+        }
+    }
+    TcpStream::connect(addr).await
+}
+
 /// Connect to the first address that answers, trying the next one every
 /// [`STAGGER`] without giving up on the earlier ones.
 async fn dial(addrs: &[SocketAddr]) -> std::io::Result<(TcpStream, SocketAddr)> {
@@ -140,7 +156,7 @@ async fn dial(addrs: &[SocketAddr]) -> std::io::Result<(TcpStream, SocketAddr)> 
     for (i, &addr) in addrs.iter().enumerate() {
         attempts.spawn(async move {
             sleep(STAGGER * i as u32).await;
-            match timeout(CONNECT_WITHIN, TcpStream::connect(addr)).await {
+            match timeout(CONNECT_WITHIN, connect_from(addr)).await {
                 Ok(Ok(s)) => Ok((s, addr)),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
