@@ -64,13 +64,19 @@ pub(crate) fn device_name(settings: &Settings) -> String {
 
 /// Start the service, visible at once on desktop, and take its requests.
 pub(crate) fn start(app: &AppHandle, dir: PathBuf) {
-    let (name, mode) = {
+    let (name, mode, direct) = {
         let state = app.state::<AppState>();
         let inner = state.0.lock().unwrap();
-        (device_name(&inner.settings), inner.settings.nearby)
+        (
+            device_name(&inner.settings),
+            inner.settings.nearby,
+            direct_for(&inner),
+        )
     };
     let mut cfg = NearbyConfig::new(dir, &name, Platform::native());
     cfg.mode = mode;
+    cfg.radio = super::ble_radio();
+    cfg.direct = direct;
     let started = {
         let _rt = tauri::async_runtime::handle().inner().enter();
         NearbyService::start(cfg, Arc::new(AppSlot(app.clone())))
@@ -158,6 +164,32 @@ pub(crate) fn attention(app: &AppHandle) {
     let _ = app;
 }
 
+/// The direct-link provider that reaches devices found over Bluetooth, while
+/// "Direct connection" is on.
+pub(crate) fn direct_for(inner: &super::Inner) -> Option<rusp_core::direct::DirectHandle> {
+    inner.direct.clone().filter(|_| inner.settings.direct)
+}
+
+/// Ask once per run for what Bluetooth needs, when it is the only thing
+/// missing and "Direct connection" is on: without it, devices that share no
+/// network don't show up.
+fn ask_for_bluetooth(service: &NearbyService, direct_on: bool) {
+    use rusp_core::direct::Perm;
+    use rusp_core::nearby::RadioState;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if !direct_on || service.bluetooth() != Some(RadioState::Permission(Perm::Askable)) {
+        return;
+    }
+    if ASKED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let service = service.clone();
+    tauri::async_runtime::spawn(async move {
+        service.request_bluetooth_permission().await;
+    });
+}
+
 /// Look for devices while the Send screen is open, or stop.
 pub(crate) fn scan(app: &AppHandle, on: bool) {
     {
@@ -172,6 +204,7 @@ pub(crate) fn scan(app: &AppHandle, on: bool) {
             inner.prober = None;
         }
         if on && let Some(service) = inner.nearby.clone() {
+            ask_for_bluetooth(&service, inner.settings.direct);
             let mut scan = service.scan();
             inner.prober = Some(scan.prober());
             #[cfg(target_os = "android")]

@@ -10,9 +10,12 @@
 //! reply came from, proves its key in the handshake, and only becomes
 //! remembered when the user says so next to a check number.
 
+pub mod advert;
+mod bluetooth;
 mod client;
 mod listener;
 pub mod presence;
+pub mod radio;
 
 use std::fmt;
 use std::io;
@@ -28,6 +31,7 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::crypto::noise::Check;
+use crate::direct::DirectHandle;
 use crate::error::Result;
 use crate::events::{EventSink, PeerView, Trust};
 use crate::identity::{Identity, KeyId, KnownDevice, KnownDevices, PublicKey, sanitize_name};
@@ -35,8 +39,10 @@ use crate::protocol::Platform;
 use crate::transfer::SendRequest;
 use crate::transport::Options;
 
+pub use bluetooth::BleHint;
 pub use listener::{Request, Requests};
 use presence::{Announce, Instance};
+pub use radio::{Radio, RadioHandle, RadioState};
 
 /// The UDP port of presence packets.
 pub const PRESENCE_PORT: u16 = 9010;
@@ -110,6 +116,12 @@ pub struct NearbyConfig {
     /// Count loopback as part of the local network, for tests on one machine.
     pub loopback: bool,
     pub limits: Limits,
+    /// The Bluetooth LE radio, to be found by and find devices that share
+    /// no network with this one.
+    pub radio: Option<RadioHandle>,
+    /// What a device found over Bluetooth is reached with; see
+    /// [`NearbyService::set_direct`].
+    pub direct: Option<DirectHandle>,
 }
 
 impl NearbyConfig {
@@ -122,6 +134,8 @@ impl NearbyConfig {
             presence_port: PRESENCE_PORT,
             loopback: false,
             limits: Limits::default(),
+            radio: None,
+            direct: None,
         }
     }
 }
@@ -185,9 +199,12 @@ pub struct Device {
     pub remembered: bool,
     /// In another transfer.
     pub busy: bool,
+    /// Heard only over Bluetooth: sending to it first sets up a direct link.
+    pub bluetooth: bool,
     pub(crate) instance: Instance,
     /// Its listener at each address it answered from, latest first.
     pub(crate) addrs: Vec<SocketAddr>,
+    pub(crate) ble: Option<BleHint>,
 }
 
 /// A device a transfer just went to, which the user may now remember.
@@ -234,6 +251,9 @@ pub(crate) struct Shared {
     announces: broadcast::Sender<(Announce, IpAddr)>,
     requests: mpsc::Sender<Request>,
     visible: Mutex<Option<Visible>>,
+    bluetooth: Option<bluetooth::Bluetooth>,
+    /// The requests that have taken the slot.
+    taken: Mutex<bluetooth::Taken>,
 }
 
 impl Shared {
@@ -360,6 +380,11 @@ impl Shared {
         presence::say_bye(self, v.tcp_port);
     }
 
+    fn hide_all(self: &Arc<Self>) {
+        self.hide();
+        bluetooth::shut(self);
+    }
+
     /// Be visible exactly when the frontend wants it and the mode allows it.
     fn apply(self: &Arc<Self>) -> io::Result<()> {
         let on = {
@@ -374,6 +399,7 @@ impl Shared {
         } else {
             self.hide();
         }
+        bluetooth::refresh(self);
         Ok(())
     }
 }
@@ -383,7 +409,7 @@ struct Owner(Arc<Shared>);
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.0.hide();
+        self.0.hide_all();
     }
 }
 
@@ -426,6 +452,10 @@ impl NearbyService {
             announces: broadcast::channel(16).0,
             requests,
             visible: Mutex::new(None),
+            bluetooth: cfg
+                .radio
+                .map(|radio| bluetooth::Bluetooth::new(radio, cfg.direct)),
+            taken: Default::default(),
         });
         Ok((NearbyService(Arc::new(Owner(shared))), Requests(rx)))
     }
@@ -488,6 +518,7 @@ impl NearbyService {
         let (tx, devices) = watch::channel(Vec::new());
         let (probes, probe_rx) = mpsc::unbounded_channel();
         let rt = shared.rt.clone();
+        let listening = bluetooth::Listening::start(&shared);
         let task = rt
             .spawn(presence::scan(shared, tx, probe_rx))
             .abort_handle();
@@ -495,7 +526,30 @@ impl NearbyService {
             devices,
             probes,
             task,
+            _listening: listening,
         }
+    }
+
+    /// The direct-link provider that reaches devices found over Bluetooth,
+    /// while "Direct connection" is on.
+    pub fn set_direct(&self, direct: Option<DirectHandle>) {
+        if let Some(bt) = &self.shared().bluetooth {
+            bt.set_direct(direct);
+        }
+        bluetooth::refresh(self.shared());
+    }
+
+    /// Whether Bluetooth is in use; `None` without a radio.
+    pub fn bluetooth(&self) -> Option<RadioState> {
+        self.shared().bluetooth.as_ref().map(|bt| bt.radio_state())
+    }
+
+    /// Ask for the permissions Bluetooth needs, and start using it if
+    /// they're granted.
+    pub async fn request_bluetooth_permission(&self) -> Option<crate::direct::Perm> {
+        let perm = self.shared().bluetooth.as_ref()?.request_permission().await;
+        bluetooth::refresh(self.shared());
+        Some(perm)
     }
 
     /// Ask `device` to take `req`, and send it once accepted. Gives up with
@@ -542,6 +596,7 @@ pub struct Scan {
     devices: watch::Receiver<Vec<Device>>,
     probes: mpsc::UnboundedSender<SocketAddr>,
     task: AbortHandle,
+    _listening: Option<bluetooth::Listening>,
 }
 
 impl Scan {

@@ -833,6 +833,15 @@ fn nearby_service(settings: &Settings) -> anyhow::Result<(NearbyService, Request
     let dir = Settings::default_dir().context("no config directory on this platform")?;
     let mut cfg = NearbyConfig::new(dir, &settings.device_name(), Platform::Cli);
     cfg.mode = settings.nearby;
+    // Devices that share no network are found over Bluetooth, and reached
+    // over a direct link while "Direct connection" is on.
+    cfg.radio = rusp_direct::radio();
+    cfg.direct = settings
+        .with_direct(
+            rusp_core::Options::default(),
+            rusp_direct::provider().as_ref(),
+        )
+        .direct;
     NearbyService::start(cfg, Arc::new(SimpleSlot::default())).context("starting Nearby devices")
 }
 

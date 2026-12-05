@@ -25,6 +25,7 @@
 //! [`JoinKind::Station`]: rusp_core::direct::JoinKind::Station
 
 mod adapters;
+mod ble;
 mod host;
 mod join;
 mod wlan;
@@ -48,6 +49,11 @@ use self::wlan::Wlan;
 const KIND: &str = "Wi-Fi Direct";
 const WIFI_OFF: &str = "Wi-Fi is off";
 const NO_WIFI: &str = "This PC has no Wi-Fi";
+
+/// The PC's Bluetooth LE radio for Nearby, or `None` without one.
+pub(crate) fn radio() -> Option<rusp_core::nearby::RadioHandle> {
+    ble::radio().map(|r| rusp_core::nearby::RadioHandle(std::sync::Arc::new(r)))
+}
 
 /// The PC's provider, or `None` when it has no Wi-Fi adapter.
 pub(crate) fn provider() -> Option<DirectHandle> {

@@ -29,6 +29,10 @@ mod platform {
     }
 
     pub(crate) fn recover() {}
+
+    pub(crate) fn radio() -> Option<rusp_core::nearby::RadioHandle> {
+        None
+    }
 }
 
 /// This device's direct-link provider, or `None` where it has none: on a
@@ -38,6 +42,12 @@ mod platform {
 /// it out while "Direct connection" is off.
 pub fn provider() -> Option<DirectHandle> {
     platform::provider()
+}
+
+/// This device's Bluetooth LE radio, for finding Nearby devices that share
+/// no network with it, or `None` where it has none.
+pub fn radio() -> Option<rusp_core::nearby::RadioHandle> {
+    platform::radio()
 }
 
 /// Put back the Wi-Fi network a direct link took this device off, if the

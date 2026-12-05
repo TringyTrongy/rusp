@@ -18,7 +18,10 @@ zeroize = "1"
 # Wi-Fi Direct hosting through WinRT, and joining a network as a plain
 # client through the Native Wifi API.
 windows = { version = "0.62", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
     "Devices_Enumeration",
+    "Devices_Radios",
     "Devices_WiFiDirect",
     "Foundation",
     "Foundation_Collections",
@@ -26,6 +29,7 @@ windows = { version = "0.62", features = [
     "Networking_Connectivity",
     "Networking_NetworkOperators",
     "Security_Credentials",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

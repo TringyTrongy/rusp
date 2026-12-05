@@ -20,5 +20,5 @@
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
 
-# Wi-Fi Direct listeners, made and called from Rust over JNI only
+# Wi-Fi Direct and Bluetooth LE listeners, made and called from Rust over JNI only
 -keep class dev.rusp.app.DirectLink** { *; }

@@ -16,10 +16,11 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use super::listener::{self, HELLO, HELLO_LEN, HELLO_VERSION, Status};
-use super::presence;
-use super::{Device, Met, Shared};
+use super::{Device, Met, Shared, bluetooth, presence};
 use crate::crypto::noise;
 use crate::crypto::{MAX_FRAME, Role};
+use crate::direct::LinkInfo;
+use crate::direct::invite;
 use crate::error::{Error, Result};
 use crate::events::{Event, EventSink, Trust, Via};
 use crate::identity::{key_id, sanitize_name};
@@ -42,10 +43,40 @@ pub(super) async fn send_to(
     if req.is_empty() {
         return Err(Error::Input("nothing to send".into()));
     }
+    // Heard only over Bluetooth: a direct link first, and the device found
+    // again on it.
+    if device.addrs.is_empty() && device.ble.is_some() {
+        let (found, held) =
+            unless_cancelled(&opts.cancel, bluetooth::reach(shared, device, events)).await?;
+        let on_link = Options {
+            direct: None,
+            ..opts.clone()
+        };
+        let direct = Some((held.local_ips(), held.info()));
+        let sent = send_on(shared, &found, req, &on_link, events, direct).await;
+        held.close().await;
+        return sent;
+    }
+    send_on(shared, device, req, opts, events, None).await
+}
+
+/// Send to `device` at the addresses it has. `direct` says the addresses
+/// are on a direct link: this device's on it, and what it is.
+async fn send_on(
+    shared: &Arc<Shared>,
+    device: &Device,
+    req: SendRequest,
+    opts: &Options,
+    events: &dyn EventSink,
+    direct: Option<(Vec<std::net::IpAddr>, LinkInfo)>,
+) -> Result<Met> {
     let connect = async {
-        timeout(shared.limits.handshake, connect(shared, device, events))
-            .await
-            .map_err(|_| Error::protocol(format!("{} didn't answer in time", device.name)))?
+        timeout(
+            shared.limits.handshake,
+            connect(shared, device, events, direct.as_ref()),
+        )
+        .await
+        .map_err(|_| Error::protocol(format!("{} didn't answer in time", device.name)))?
     };
     let (link, met) = unless_cancelled(&opts.cancel, connect).await?;
     send_session(link, req, opts, events).await?;
@@ -62,6 +93,7 @@ async fn connect(
     shared: &Arc<Shared>,
     device: &Device,
     events: &dyn EventSink,
+    direct: Option<&(Vec<std::net::IpAddr>, LinkInfo)>,
 ) -> Result<(Link, Met)> {
     let (mut stream, addr) = dial(&device.addrs).await.map_err(|e| {
         tracing::info!(addrs = ?device.addrs, "couldn't reach {}: {e}", device.name);
@@ -89,9 +121,11 @@ async fn connect(
         _ => return Err(Error::protocol("unexpected answer from the device")),
     }
     stream.set_nodelay(true)?;
-    events.emit(Event::Connected {
-        via: Via::Lan(addr.to_string()),
-    });
+    let via = match direct {
+        Some((local, info)) => invite::on_link(Via::Lan(addr.to_string()), local, info),
+        None => Via::Lan(addr.to_string()),
+    };
+    events.emit(Event::Connected { via: via.clone() });
 
     // A device remembered under this key id has to have the remembered key.
     let pinned = shared
@@ -120,7 +154,7 @@ async fn connect(
     let check = noise::check_number_dialing(&mut auth.channel, trust == Trust::Remembered).await?;
     auth.channel.frame_limit().set(MAX_FRAME);
     let peer = shared.peer_view(&auth.remote, &declared, auth.info.platform, trust, check);
-    let link = Link::new(auth.channel, Via::Lan(addr.to_string()))
+    let link = Link::new(auth.channel, via)
         .with_peer(peer.clone())
         .with_features(Features::CANCEL)
         .with_answer_within(shared.limits.give_up);

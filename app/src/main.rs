@@ -164,6 +164,7 @@ struct DeviceView {
     platform: String,
     remembered: bool,
     busy: bool,
+    bluetooth: bool,
 }
 
 /// This device, as others nearby see it.
@@ -1090,6 +1091,9 @@ fn Nearby(send_to: Callback<String>) -> impl IntoView {
                                     .map(|d| {
                                         let label = format!("Send to {}", d.name);
                                         let mut sub = platform_label(&d.platform).to_string();
+                                        if d.bluetooth {
+                                            sub.push_str(" · via Bluetooth");
+                                        }
                                         if d.busy {
                                             sub.push_str(" · busy");
                                         }

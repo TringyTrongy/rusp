@@ -125,9 +125,11 @@ const PERMISSION_REQUEST: i32 = 2;
 static APP: OnceLock<AppHandle> = OnceLock::new();
 /// The user turned the permission down; not asked again while the app runs.
 static REFUSED: AtomicBool = AtomicBool::new(false);
-/// The answer to the prompt on screen, once given. Whoever asks while it is
-/// up waits for the same answer: a second prompt can't show over it.
-static ASKING: Mutex<Option<watch::Receiver<Option<Perm>>>> = Mutex::new(None);
+/// The same for Bluetooth's.
+static BT_REFUSED: AtomicBool = AtomicBool::new(false);
+/// How the prompt on screen went, once it's gone. Whoever asks while it is
+/// up waits for it: a second prompt can't show over it.
+static ASKING: Mutex<Option<watch::Receiver<Option<Prompted>>>> = Mutex::new(None);
 /// Held while anything changes this phone's Wi-Fi Direct state: bringing a
 /// link up, taking one down, and the recovery at start. Android runs one
 /// group at a time, and a teardown running into the next attempt could
@@ -178,7 +180,10 @@ pub(crate) fn recover() {
     // The framework answers on the main thread; don't hold up the start.
     thread::spawn(move || {
         // Without the permission the group can't be seen: keep the marker.
-        if with_env("Wi-Fi Direct permission", granted) != Some(true) {
+        if with_env("Wi-Fi Direct permission", |env, ctx| {
+            granted(env, ctx, Need::WifiDirect)
+        }) != Some(true)
+        {
             return;
         }
         take_down_alone(Steps {
@@ -214,7 +219,7 @@ impl LinkProvider for AndroidDirect {
             Ok((
                 on,
                 u32::try_from(freq).ok().filter(|f| *f > 0),
-                granted(env, ctx)?,
+                granted(env, ctx, Need::WifiDirect)?,
             ))
         });
         let Some((on, freq, granted)) = state else {
@@ -284,50 +289,96 @@ impl LinkProvider for AndroidDirect {
     }
 
     fn request_permission(&self) -> BoxFut<'_, Perm> {
-        Box::pin(async {
-            if with_env("Wi-Fi Direct permission", granted) == Some(true) {
-                return Perm::Granted;
-            }
-            let mut answer = {
-                let mut asking = ASKING.lock().unwrap();
-                // A prompt task that died never answers: ask afresh.
-                let pending = |a: &&watch::Receiver<Option<Perm>>| {
-                    a.borrow().is_none() && a.has_changed().is_ok()
-                };
-                match asking.as_ref().filter(pending) {
-                    Some(a) => a.clone(),
-                    None => {
-                        let (tx, rx) = watch::channel(None);
-                        // Runs on even if the transfer that asked ends, for
-                        // whoever asks next.
-                        tauri::async_runtime::spawn(async move {
-                            let _ = tx.send(Some(ask_permission().await));
-                        });
-                        asking.insert(rx).clone()
-                    }
-                }
-            };
-            answer
-                .wait_for(Option::is_some)
-                .await
-                .map_or(Perm::Askable, |perm| perm.unwrap_or(Perm::Askable))
-        })
+        Box::pin(request(Need::WifiDirect))
     }
 }
 
-/// Show the prompt and wait for the answer. `Askable` when it couldn't show
-/// (Rusp isn't on screen) or nobody answered: ask again next time.
-async fn ask_permission() -> Perm {
-    let Some(activity) = prompt().await else {
-        tracing::info!("the Wi-Fi Direct permission prompt couldn't show");
-        return Perm::Askable;
+/// What a permission is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    WifiDirect,
+    Bluetooth,
+}
+
+impl Need {
+    fn refused(self) -> &'static AtomicBool {
+        match self {
+            Need::WifiDirect => &REFUSED,
+            Need::Bluetooth => &BT_REFUSED,
+        }
+    }
+
+    /// The state to report: granted, turned down this run, or askable.
+    pub(crate) fn state(self) -> Perm {
+        if with_env("permission", |env, ctx| granted(env, ctx, self)) == Some(true) {
+            Perm::Granted
+        } else if self.refused().load(Ordering::Relaxed) {
+            Perm::Denied
+        } else {
+            Perm::Askable
+        }
+    }
+}
+
+/// How a permission prompt went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prompted {
+    /// It couldn't show: Rusp isn't on screen.
+    NotShown,
+    /// It was answered, or Android answered for the user.
+    Answered,
+    /// Nobody answered it.
+    Ignored,
+}
+
+/// Ask for what `need` takes, unless it's granted. The prompt asks for
+/// everything Rusp needs that isn't granted yet, so one prompt does.
+pub(crate) async fn request(need: Need) -> Perm {
+    let has = || with_env("permission", |env, ctx| granted(env, ctx, need)) == Some(true);
+    if has() {
+        return Perm::Granted;
+    }
+    let mut prompted = {
+        let mut asking = ASKING.lock().unwrap();
+        // A prompt task that died never answers: ask afresh.
+        let pending = |a: &&watch::Receiver<Option<Prompted>>| {
+            a.borrow().is_none() && a.has_changed().is_ok()
+        };
+        match asking.as_ref().filter(pending) {
+            Some(a) => a.clone(),
+            None => {
+                let (tx, rx) = watch::channel(None);
+                // Runs on even if whoever asked is gone, for whoever asks next.
+                tauri::async_runtime::spawn(async move {
+                    let _ = tx.send(Some(ask_permission().await));
+                });
+                asking.insert(rx).clone()
+            }
+        }
     };
-    let perm = answer(&activity).await;
-    tracing::info!(?perm, "the Wi-Fi Direct permission prompt was answered");
+    let how = prompted
+        .wait_for(Option::is_some)
+        .await
+        .map_or(Prompted::NotShown, |p| p.unwrap_or(Prompted::NotShown));
+    let perm = match how {
+        _ if has() => Perm::Granted,
+        Prompted::Answered => Perm::Denied,
+        Prompted::NotShown | Prompted::Ignored => Perm::Askable,
+    };
+    tracing::info!(?need, ?perm, "permission asked");
     if perm == Perm::Denied {
-        REFUSED.store(true, Ordering::Relaxed);
+        need.refused().store(true, Ordering::Relaxed);
     }
     perm
+}
+
+/// Show the prompt and wait for it to go.
+async fn ask_permission() -> Prompted {
+    let Some(activity) = prompt().await else {
+        tracing::info!("the permission prompt couldn't show");
+        return Prompted::NotShown;
+    };
+    answer(&activity).await
 }
 
 // ---------------------------------------------------------------------------
@@ -987,21 +1038,26 @@ fn clear_marker(name: &str) {
 // Permission
 // ---------------------------------------------------------------------------
 
-/// What direct links need: Nearby devices from Android 13, fine location
-/// (asked together with coarse, as Android 12 requires) before.
-fn permissions(env: &mut JNIEnv) -> jni::errors::Result<&'static [&'static str]> {
-    Ok(if sdk(env)? >= 33 {
-        &["android.permission.NEARBY_WIFI_DEVICES"]
-    } else {
-        &[
+/// What `need` takes. Direct links need Nearby devices from Android 13, fine
+/// location (asked together with coarse, as Android 12 requires) before.
+/// Bluetooth needs scanning and advertising from Android 12, which belong to
+/// the same Nearby devices group, and fine location for scanning before.
+fn permissions(env: &mut JNIEnv, need: Need) -> jni::errors::Result<&'static [&'static str]> {
+    let sdk = sdk(env)?;
+    Ok(match need {
+        Need::WifiDirect if sdk >= 33 => &["android.permission.NEARBY_WIFI_DEVICES"],
+        Need::Bluetooth if sdk >= 31 => &[
+            "android.permission.BLUETOOTH_SCAN",
+            "android.permission.BLUETOOTH_ADVERTISE",
+        ],
+        _ => &[
             "android.permission.ACCESS_FINE_LOCATION",
             "android.permission.ACCESS_COARSE_LOCATION",
-        ]
+        ],
     })
 }
 
-fn granted(env: &mut JNIEnv, ctx: &JObject) -> jni::errors::Result<bool> {
-    let permission = permissions(env)?[0];
+fn has(env: &mut JNIEnv, ctx: &JObject, permission: &str) -> jni::errors::Result<bool> {
     let permission = env.new_string(permission)?;
     let state = env
         .call_method(
@@ -1013,6 +1069,20 @@ fn granted(env: &mut JNIEnv, ctx: &JObject) -> jni::errors::Result<bool> {
         .i()?;
     // PERMISSION_GRANTED
     Ok(state == 0)
+}
+
+/// Whether what `need` takes is granted. For location, fine is what counts.
+fn granted(env: &mut JNIEnv, ctx: &JObject, need: Need) -> jni::errors::Result<bool> {
+    let permissions = permissions(env, need)?;
+    if permissions[0] == "android.permission.ACCESS_FINE_LOCATION" {
+        return has(env, ctx, permissions[0]);
+    }
+    for p in permissions {
+        if !has(env, ctx, p)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Show the system's permission prompt, if Rusp is on screen. Returns the
@@ -1043,7 +1113,18 @@ fn show_prompt(env: &mut JNIEnv, activity: &JObject) -> jni::errors::Result<Opti
     {
         return Ok(None);
     }
-    let permissions = permissions(env)?;
+    let mut missing: Vec<&str> = Vec::new();
+    for need in [Need::WifiDirect, Need::Bluetooth] {
+        for p in permissions(env, need)? {
+            if !missing.contains(p) && !has(env, activity, p)? {
+                missing.push(p);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let permissions = missing;
     let array = env.new_object_array(
         permissions.len() as i32,
         "java/lang/String",
@@ -1065,16 +1146,13 @@ fn show_prompt(env: &mut JNIEnv, activity: &JObject) -> jni::errors::Result<Opti
     Ok(Some(env.new_global_ref(activity)?))
 }
 
-/// Wait for the prompt's answer: until the permission is granted, or the
-/// prompt has taken the focus from `activity` and given it back.
-async fn answer(activity: &GlobalRef) -> Perm {
+/// Wait for the prompt to go: once it has taken the focus from `activity`
+/// and given it back.
+async fn answer(activity: &GlobalRef) -> Prompted {
     let start = Instant::now();
     let mut shown = false;
     loop {
         sleep(Duration::from_millis(250)).await;
-        if with_env("Wi-Fi Direct permission", granted) == Some(true) {
-            return Perm::Granted;
-        }
         let focused = with_env("window focus", |env, _| {
             env.call_method(activity, "hasWindowFocus", "()Z", &[])?.z()
         });
@@ -1083,19 +1161,17 @@ async fn answer(activity: &GlobalRef) -> Perm {
             Some(true) if shown => {
                 // Let the answer land.
                 sleep(Duration::from_millis(250)).await;
-                return match with_env("Wi-Fi Direct permission", granted) {
-                    Some(true) => Perm::Granted,
-                    _ => Perm::Denied,
-                };
+                return Prompted::Answered;
             }
             _ => {}
         }
         let waited = start.elapsed();
+        // Never shown: Android answered by itself.
         if !shown && waited >= PROMPT_SHOWS {
-            return Perm::Denied;
+            return Prompted::Answered;
         }
         if waited >= PROMPT_LIMIT {
-            return Perm::Askable;
+            return Prompted::Ignored;
         }
     }
 }
@@ -1458,7 +1534,11 @@ fn p2p(env: &mut JNIEnv, ctx: &JObject) -> jni::errors::Result<(GlobalRef, Globa
     Ok(refs)
 }
 
-fn load(env: &mut JNIEnv, ctx: &JObject, name: &'static str) -> jni::errors::Result<GlobalRef> {
+pub(crate) fn load(
+    env: &mut JNIEnv,
+    ctx: &JObject,
+    name: &'static str,
+) -> jni::errors::Result<GlobalRef> {
     let mut classes = CLASSES.lock().unwrap();
     if let Some((_, class)) = classes.iter().find(|(n, _)| *n == name) {
         return Ok(class.clone());

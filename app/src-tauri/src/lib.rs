@@ -4,6 +4,8 @@
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
+mod ble_android;
+#[cfg(target_os = "android")]
 mod direct_android;
 mod logging;
 mod nearby;
@@ -228,6 +230,8 @@ struct DeviceView {
     platform: Platform,
     remembered: bool,
     busy: bool,
+    /// Heard only over Bluetooth.
+    bluetooth: bool,
 }
 
 impl From<&Device> for DeviceView {
@@ -238,6 +242,7 @@ impl From<&Device> for DeviceView {
             platform: d.platform,
             remembered: d.remembered,
             busy: d.busy,
+            bluetooth: d.bluetooth,
         }
     }
 }
@@ -374,6 +379,15 @@ fn direct_provider() -> Option<DirectHandle> {
     return direct_android::provider();
     #[cfg(not(target_os = "android"))]
     rusp_direct::provider()
+}
+
+/// This device's Bluetooth LE radio, for finding devices that share no
+/// network with it. `None` where it has none.
+fn ble_radio() -> Option<rusp_core::nearby::RadioHandle> {
+    #[cfg(target_os = "android")]
+    return ble_android::radio();
+    #[cfg(not(target_os = "android"))]
+    rusp_direct::radio()
 }
 
 /// Put back what a direct link left behind when the app last ended.
@@ -1430,6 +1444,7 @@ fn save_settings(
     };
     // Outside the lock: hiding says bye, and showing announces the new name.
     if let Some(service) = service {
+        service.set_direct(nearby::direct_for(&state.0.lock().unwrap()));
         service.set_name(&name);
         if let Err(e) = service.set_mode(mode) {
             tracing::warn!("can't be visible to nearby devices: {e}");

@@ -297,6 +297,9 @@ async fn admit(
     } else {
         slot = SlotGuard::take(&shared.slot);
         if slot.is_some() {
+            shared.taken.lock().unwrap().add(from.ip());
+        }
+        if slot.is_some() {
             Status::Ok
         } else {
             Status::Busy

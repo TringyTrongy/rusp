@@ -105,7 +105,7 @@ impl Flags {
     }
 }
 
-fn platform_byte(p: Platform) -> u8 {
+pub(super) fn platform_byte(p: Platform) -> u8 {
     match p {
         Platform::Android => 1,
         Platform::Windows => 2,
@@ -116,7 +116,7 @@ fn platform_byte(p: Platform) -> u8 {
     }
 }
 
-fn platform_of(b: u8) -> Platform {
+pub(super) fn platform_of(b: u8) -> Platform {
     match b {
         1 => Platform::Android,
         2 => Platform::Windows,
@@ -233,7 +233,7 @@ const RECENT: usize = 16;
 const ADDRS: usize = 4;
 /// Devices a scan keeps track of. Presence isn't authenticated, so anyone
 /// on the network could announce any number of them.
-const MAX_SEEN: usize = 64;
+pub(super) const MAX_SEEN: usize = 64;
 /// How often a scan forgets devices and shows its list, however many
 /// packets arrive in between.
 const SHOW_EVERY: Duration = Duration::from_millis(250);
@@ -711,9 +711,13 @@ fn devices(shared: &Shared, seen: &HashMap<Instance, Seen>) -> Vec<Device> {
                     .iter()
                     .map(|ip| SocketAddr::new(*ip, a.tcp_port))
                     .collect(),
+                bluetooth: false,
+                ble: None,
             })
         })
         .collect();
+    let heard = super::bluetooth::devices(shared, &list);
+    list.extend(heard);
     list.sort_by(|a, b| {
         a.name
             .to_lowercase()
