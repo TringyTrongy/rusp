@@ -15,6 +15,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rusp_core::direct::{BoxFut, JoinedLink, LinkCredentials, LinkInfo};
@@ -53,6 +54,10 @@ pub(super) fn join(creds: LinkCredentials) -> BoxFut<'static, Result<Box<dyn Joi
             .next()
             .ok_or_else(|| Error::Input(NO_WIFI.into()))?;
         let guid = iface.guid;
+        // One join at a time in this process: two would share the marker.
+        let joining = Joining::take().ok_or_else(|| {
+            Error::Input("This PC is already on another device's Wi-Fi network".into())
+        })?;
         let path = marker_path()
             .ok_or_else(|| Error::Input("No place to note this PC's Wi-Fi network".into()))?;
 
@@ -78,6 +83,7 @@ pub(super) fn join(creds: LinkCredentials) -> BoxFut<'static, Result<Box<dyn Joi
             path,
             switched: false,
             done: false,
+            _joining: joining,
         };
 
         let station = guid_str(&guid);
@@ -328,6 +334,28 @@ struct Leave {
     /// A connect to the group was made.
     switched: bool,
     done: bool,
+    /// Let go of after `run`, once the marker is settled.
+    _joining: Joining,
+}
+
+/// Held by the one `Station` join this process may have going.
+static JOINING: AtomicBool = AtomicBool::new(false);
+
+struct Joining(());
+
+impl Joining {
+    fn take() -> Option<Joining> {
+        JOINING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Joining(()))
+    }
+}
+
+impl Drop for Joining {
+    fn drop(&mut self) {
+        JOINING.store(false, Ordering::Release);
+    }
 }
 
 impl Leave {

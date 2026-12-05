@@ -397,8 +397,13 @@ impl ReplyLimit {
             self.total = 0;
             self.per_source.clear();
         }
+        // Checked first, so the map never holds more sources than that: a
+        // flood from made-up addresses can't grow it.
+        if self.total >= REPLIES {
+            return false;
+        }
         let n = self.per_source.entry(ip).or_default();
-        if *n >= REPLIES_PER_SOURCE || self.total >= REPLIES {
+        if *n >= REPLIES_PER_SOURCE {
             return false;
         }
         *n += 1;
@@ -846,6 +851,16 @@ mod tests {
         assert_eq!(others, (REPLIES - REPLIES_PER_SOURCE) as usize);
         // A second later, counting starts again.
         assert!(limit.allow(a, now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_flood_from_made_up_addresses_tracks_no_more_sources_than_replies() {
+        let mut limit = ReplyLimit::new();
+        let now = Instant::now();
+        for i in 0..100_000u32 {
+            limit.allow(IpAddr::from((0x0a00_0000 | i).to_be_bytes()), now);
+        }
+        assert!(limit.per_source.len() <= REPLIES as usize);
     }
 
     #[test]

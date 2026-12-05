@@ -20,6 +20,7 @@ On the other device: rusp 482913
 - **Six-digit codes** like `482 913`, quick to read out and type on a phone. Spaces or dashes, either way. For more strength, `rusp send --words 3` makes a word code like `4821-orbit-velvet-candle` (4 digits + 3 of the 2048 BIP-39 words); `rusp config --code words` makes that the default, as does the Codes setting in the app and the terminal UI.
 - **End-to-end encryption.** The code feeds a SPAKE2 key exchange, so a wrong guess fails immediately and gives an attacker exactly one online try: a 1-in-10,000 chance with a six-digit code. A code allows one try. After a wrong one it stops working on both sides ("Someone entered a wrong code, so this code stopped working"), and the sender sends again for a new code. Every frame is sealed with ChaCha20-Poly1305 using per-direction keys.
 - **Codes are checked before they are shown.** The sender first takes its place on the relay and asks the local network whether anyone else is using the code's room, and only shows a code that is free. On the receiving side, the app starts on Enter rather than at the sixth digit, so a typo doesn't use up the sender's code.
+- **Direct Wi-Fi links.** A transfer of 32 MiB or more between a Windows PC and an Android phone, or between two Android phones, moves onto a direct Wi-Fi link once it is under way, typically 40–70 MB/s on 5 GHz. The PC hosts the link and the phone pairs in, so both stay on their own networks. When that would be slow (a PC on 2.4 GHz Wi-Fi) or doesn't work, the PC can join the phone's 5 GHz link instead, but only with at least 250 MB to go and after its user agrees, since its internet pauses meanwhile. A PC that is wired, with its Wi-Fi on but not connected, joins without asking. The transfer carries on from where it was, falls back to the original connection if the link drops, and everything is put back afterwards. While it runs, the app, the terminal UI and the CLI show the route: local network, setting up, or direct link with its band and speed. On by default; turn it off with the Direct connection setting or `rusp config --direct off`.
 - **Local network first.** The receiver broadcasts on the LAN and connects directly when the sender is nearby. Otherwise both meet at a relay, which only ever sees ciphertext.
 - **Folders, multiple files and text messages.** Empty directories are preserved.
 - **Resume.** Interrupted downloads stay as `name.rusp-part`. The next transfer of the same file continues where it stopped, after verifying the partial data matches (BLAKE3).
@@ -190,6 +191,7 @@ crates/rusp-core   protocol, crypto, relay (client + server), LAN discovery, tra
 crates/rusp-cli    the `rusp` binary: send / receive / relay / config / tui
 crates/rusp-tui    ratatui terminal UI
 crates/rusp-direct direct Wi-Fi links on Windows, for the app, the CLI and the TUI
+                   (Android's are in app/src-tauri, the plan and handover in rusp-core)
 app/               Leptos frontend (Rust → WASM, built by Trunk)
 app/src-tauri      Tauri 2 backend for desktop and Android
 ```

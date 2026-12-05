@@ -873,10 +873,13 @@ fn take_down(steps: Steps) {
         // asked for still comes up.
         gone = remove_group(&steps, false) && gone;
     }
-    // A group that may still be up keeps its marker, for the next start.
+    // A group that may still be up keeps its marker, for the next start;
+    // so does one whose request was called off, since it can still come up
+    // after the checks above, and the next start removes it then.
     if let Some(name) = &steps.group
         && steps.marker
         && gone
+        && !called_off
     {
         clear_marker(name);
     }
