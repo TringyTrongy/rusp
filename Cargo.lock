@@ -4603,7 +4603,7 @@ dependencies = [
 
 [[package]]
 name = "rusp-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "if-addrs",
  "jni",
@@ -4626,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "rusp-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4642,7 +4642,7 @@ dependencies = [
 
 [[package]]
 name = "rusp-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bip39",
  "blake3",
@@ -4669,7 +4669,7 @@ dependencies = [
 
 [[package]]
 name = "rusp-direct"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rusp-core",
  "serde",
@@ -4684,7 +4684,7 @@ dependencies = [
 
 [[package]]
 name = "rusp-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "qrcode",
@@ -4696,7 +4696,7 @@ dependencies = [
 
 [[package]]
 name = "rusp-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
