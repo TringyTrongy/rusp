@@ -88,6 +88,13 @@ pub enum Event {
         display: String,
         changed: bool,
     },
+    /// Sender: a direct Wi-Fi network is up for devices that share no
+    /// network with this one. Until the transfer starts, show
+    /// [`qr_text`](crate::direct::qr_text) of the code and this, in place of
+    /// the code alone; it stays valid when the code changes.
+    Invite {
+        invite: crate::direct::Secret,
+    },
     /// Sender is waiting for the receiver.
     Waiting {
         relay: Option<String>,

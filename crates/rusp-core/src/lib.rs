@@ -41,7 +41,7 @@ pub use route::{Route, RouteKind};
 pub use session::Link;
 pub use transfer::{
     Cancel, Decision, Incoming, ReceiveOptions, ReceiveSummary, SendItem, SendRequest, Source,
-    receive, receive_session, send, send_session, send_with_new_code,
+    receive, receive_invited, receive_session, send, send_session, send_with_new_code,
 };
 pub use transport::Options;
 pub use util::{format_bytes, sanitize_rel_path};

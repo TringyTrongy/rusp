@@ -16,6 +16,7 @@ use tokio::time::timeout;
 
 use crate::code::{Code, CodeStyle};
 use crate::crypto::{self, Role};
+use crate::direct::invite::{self, Invite};
 use crate::direct::upgrade::{self, DirectSession, Start, Upgrade};
 use crate::direct::{DirectCaps, PeerTrust, Side};
 use crate::error::{Error, Result, broke};
@@ -422,13 +423,51 @@ async fn send_with(
     if req.is_empty() {
         return Err(Error::Input("nothing to send".into()));
     }
+    // While it waits, a network for receivers that share none with this
+    // device; the transfer stays on it if the receiver came that way.
+    let mut hosted = None;
     let connect = async {
-        let (stream, via, code) = transport::sender_connect(opts, choice, events).await?;
+        let hosting = invite::host(opts, events);
+        let waiting = transport::sender_connect(opts, choice, events);
+        tokio::pin!(hosting, waiting);
+        let mut hosting_done = false;
+        let (stream, via, code) = loop {
+            tokio::select! {
+                r = &mut waiting => break r?,
+                h = &mut hosting, if !hosting_done => {
+                    hosting_done = true;
+                    hosted = h;
+                }
+            }
+        };
+        let via = match &hosted {
+            Some(h) => invite::on_link(via, &h.local_ips(), &h.info()),
+            None => via,
+        };
         events.emit(Event::Connected { via: via.clone() });
         open_link(stream, &code, Role::Sender, via).await
     };
-    let link = unless_cancelled(&opts.cancel, connect).await?;
-    send_session(link, req, opts, events).await
+    let link = unless_cancelled(&opts.cancel, connect).await;
+    let (link, hosted) = match (link, hosted) {
+        (Ok(link), Some(h)) if matches!(link.via(), Via::Direct { .. }) => (link, Some(h)),
+        (link, h) => {
+            if let Some(h) = h {
+                let _ = timeout(invite::CLOSE_WITHIN, h.close()).await;
+            }
+            (link?, None)
+        }
+    };
+    let Some(hosted) = hosted else {
+        return send_session(link, req, opts, events).await;
+    };
+    // Already on a direct link: nothing to move to.
+    let on_link = Options {
+        direct: None,
+        ..opts.clone()
+    };
+    let sent = send_session(link, req, &on_link, events).await;
+    let _ = timeout(invite::CLOSE_WITHIN, hosted.close()).await;
+    sent
 }
 
 /// Offer `req` over an authenticated link and send it once accepted. When
@@ -937,6 +976,64 @@ where
     let link = unless_cancelled(&opts.cancel, connect).await?;
     receive_session(link, ropts, opts, events, decide).await
 }
+
+/// Like [`receive`], for a code scanned from a QR code that also offered the
+/// sender's own network ([`direct::read_qr`](crate::direct::read_qr)). With
+/// a direct-link provider in `opts`, this device joins that network first
+/// and the transfer runs over it; if it can't, the code is used as always.
+pub async fn receive_invited<F, Fut>(
+    opts: &Options,
+    code: &Code,
+    invite: &Invite,
+    ropts: &ReceiveOptions,
+    events: &dyn EventSink,
+    decide: F,
+) -> Result<ReceiveSummary>
+where
+    F: FnOnce(Incoming) -> Fut,
+    Fut: Future,
+    Fut::Output: Into<Decision>,
+{
+    let Some(joined) = unless_cancelled(&opts.cancel, async {
+        Ok(invite::join(opts, invite, events).await)
+    })
+    .await?
+    else {
+        return receive(opts, code, ropts, events, decide).await;
+    };
+    // Already on a direct link, and the sender takes a moment to answer on
+    // a network that just came up.
+    let on_link = Options {
+        direct: None,
+        lan_search: opts.lan_search.max(JOINED_SEARCH),
+        ..opts.clone()
+    };
+    let (local, info) = (joined.local_ips(), joined.info());
+    let connect = async {
+        let (stream, via) = transport::receiver_connect(&on_link, code, events).await?;
+        let via = invite::on_link(via, &local, &info);
+        events.emit(Event::Connected { via: via.clone() });
+        open_link(stream, code, Role::Receiver, via).await
+    };
+    let link = unless_cancelled(&opts.cancel, connect).await;
+    let received = match link {
+        Ok(link) if matches!(link.via(), Via::Direct { .. }) => {
+            receive_session(link, ropts, &on_link, events, decide).await
+        }
+        // Found some other way: leave the network, and the transfer may
+        // still move to a direct link as usual.
+        Ok(link) => {
+            let _ = timeout(invite::CLOSE_WITHIN, joined.close()).await;
+            return receive_session(link, ropts, opts, events, decide).await;
+        }
+        Err(e) => Err(e),
+    };
+    let _ = timeout(invite::CLOSE_WITHIN, joined.close()).await;
+    received
+}
+
+/// How long a receiver that just joined the sender's network looks for it there.
+const JOINED_SEARCH: Duration = Duration::from_secs(5);
 
 /// Read the offer from an authenticated link, ask `decide` about it, and save
 /// the files. If the sender cancels or goes away before `decide` answers, the

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusp_core::direct::DirectHandle;
+use rusp_core::direct::{DirectHandle, Invite};
 use rusp_core::events::DirectStage;
 use rusp_core::nearby::{Device, NearbyMode, NearbyService, Prober};
 use rusp_core::route::Attempt;
@@ -155,6 +155,11 @@ struct Status {
     phase: Phase,
     sending: bool,
     code: Option<String>,
+    /// Sending: what the QR code holds, the code and, while there is one,
+    /// the network a receiver with no shared network can join.
+    qr: Option<String>,
+    #[serde(skip)]
+    invite: Option<rusp_core::direct::Secret>,
     /// Who is on the other end, for a Nearby transfer.
     peer: Option<PeerView>,
     /// Sending to a nearby device: its id in the list.
@@ -340,9 +345,13 @@ impl Inner {
     /// provider while "Direct connection" is on. Its cancel is kept for the
     /// Cancel button.
     fn options(&mut self) -> Options {
-        let opts = self
-            .settings
-            .with_direct(self.settings.options(), self.direct.as_ref());
+        let opts = Options {
+            // The send screen shows the QR code.
+            invite: true,
+            ..self
+                .settings
+                .with_direct(self.settings.options(), self.direct.as_ref())
+        };
         self.stop = Some(opts.cancel.clone());
         opts
     }
@@ -529,6 +538,8 @@ fn apply_event(inner: &mut Inner, ev: Event) {
     let st = &mut inner.status;
     match ev {
         Event::Code { code, changed, .. } => {
+            let invite = st.invite.as_ref().map(|i| i.expose());
+            st.qr = Some(rusp_core::direct::qr_text(&code, invite));
             st.code = Some(code);
             if changed {
                 st.warnings
@@ -543,6 +554,12 @@ fn apply_event(inner: &mut Inner, ev: Event) {
                 (Some(_), None) => "Waiting for the receiver on the relay…".into(),
                 (None, _) => "Waiting for the receiver on the local network…".into(),
             }
+        }
+        Event::Invite { invite } => {
+            if let Some(code) = &st.code {
+                st.qr = Some(rusp_core::direct::qr_text(code, Some(invite.expose())));
+            }
+            st.invite = Some(invite);
         }
         Event::Searching => st.message = "Looking for the sender…".into(),
         Event::Warning { message } => st.warnings.push(message),
@@ -1246,8 +1263,15 @@ async fn moved(service: &NearbyService, device: &Device, cancel: &Cancel) -> Opt
 }
 
 #[tauri::command]
-fn start_receive(app: AppHandle, state: State<AppState>, code: String) -> Result<(), String> {
+fn start_receive(
+    app: AppHandle,
+    state: State<AppState>,
+    code: String,
+    invite: Option<String>,
+) -> Result<(), String> {
     let code = Code::parse(&code).map_err(|e| e.to_string())?;
+    // From a scanned QR code: the sender's own network, to join first.
+    let invite = invite.as_deref().and_then(Invite::decode);
     let mut inner = state.0.lock().unwrap();
     if nearby::busy(&inner) {
         return Err(RUNNING.into());
@@ -1275,7 +1299,12 @@ fn start_receive(app: AppHandle, state: State<AppState>, code: String) -> Result
             out_dir,
             overwrite: false,
         };
-        let r = rusp_core::receive(&opts, &code, &ropts, &sink, decide).await;
+        let r = match &invite {
+            Some(invite) => {
+                rusp_core::receive_invited(&opts, &code, invite, &ropts, &sink, decide).await
+            }
+            None => rusp_core::receive(&opts, &code, &ropts, &sink, decide).await,
+        };
         finish(&app2, generation, r.map(Some));
     }));
     drop(inner);

@@ -43,6 +43,11 @@ pub struct Options {
     pub direct: Option<DirectHandle>,
     /// How long each step of setting up a direct link may take.
     pub timeouts: Timeouts,
+    /// Sender with a [`direct`](Self::direct) provider: also bring up a
+    /// network for receivers that share none with this device, announced
+    /// with [`Event::Invite`] for the QR code. Only for frontends that show
+    /// one.
+    pub invite: bool,
     /// Stops the transfer these options are given to; a fresh one per
     /// [`Options::default`], shared by clones.
     pub cancel: Cancel,
@@ -59,6 +64,7 @@ impl Default for Options {
             peer_timeout: Duration::from_secs(60),
             direct: None,
             timeouts: Timeouts::default(),
+            invite: false,
             cancel: Cancel::new(),
         }
     }
@@ -75,6 +81,7 @@ impl fmt::Debug for Options {
             .field("peer_timeout", &self.peer_timeout)
             .field("direct", &self.direct)
             .field("timeouts", &self.timeouts)
+            .field("invite", &self.invite)
             .field("cancel", &self.cancel)
             .finish()
     }

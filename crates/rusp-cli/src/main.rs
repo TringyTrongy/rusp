@@ -374,6 +374,10 @@ struct CliEvents {
     files: std::sync::atomic::AtomicUsize,
     /// Also draw the code as a QR code.
     qr: bool,
+    /// The code last shown and the invite, whichever came first, for the
+    /// QR code that offers this device's own network.
+    code: Mutex<String>,
+    invite: Mutex<Option<rusp_core::direct::Secret>>,
     /// The way the data goes, which leads the progress line.
     route: Mutex<Route>,
 }
@@ -387,6 +391,8 @@ impl CliEvents {
             bar,
             files: Default::default(),
             qr,
+            code: Mutex::default(),
+            invite: Mutex::default(),
             route: Mutex::default(),
         }
     }
@@ -440,7 +446,31 @@ impl CliEvents {
         self.bar.abandon();
     }
 
+    /// The QR code again, now also offering this device's own network to
+    /// a phone that shares none with it.
+    fn show_invite(&self) {
+        let code = self.code.lock().unwrap().clone();
+        let invite = self.invite.lock().unwrap().clone();
+        let Some(invite) = invite.filter(|_| self.qr && !code.is_empty()) else {
+            return;
+        };
+        let mut lines = vec![
+            "Or scan this one, which also works when the devices share no network:".to_string(),
+            String::new(),
+        ];
+        for row in rusp_tui::qr::rows(&rusp_core::direct::qr_text(&code, Some(invite.expose()))) {
+            lines.push(format!("    {}", console::style(row).black().on_white()));
+        }
+        lines.push(String::new());
+        self.bar.suspend(|| {
+            for line in lines {
+                eprintln!("{line}");
+            }
+        });
+    }
+
     fn show_code(&self, code: &str, display: &str, changed: bool) {
+        *self.code.lock().unwrap() = code.to_string();
         let typed = Code::parse(code).map_or_else(|_| code.to_string(), |c| c.compact().into());
         let mut lines = Vec::new();
         if changed {
@@ -452,7 +482,10 @@ impl CliEvents {
         if self.qr {
             lines.push("Or scan this in the Rusp app (Receive, then Scan code):".into());
             lines.push(String::new());
-            for row in rusp_tui::qr::rows(code) {
+            // With the invite already in, if it came first.
+            let invite = self.invite.lock().unwrap().clone();
+            let text = rusp_core::direct::qr_text(code, invite.as_ref().map(|i| i.expose()));
+            for row in rusp_tui::qr::rows(&text) {
                 lines.push(format!("    {}", console::style(row).black().on_white()));
             }
             lines.push(String::new());
@@ -539,6 +572,10 @@ impl EventSink for CliEvents {
                 display,
                 changed,
             } => self.show_code(&code, &display, changed),
+            Event::Invite { invite } => {
+                *self.invite.lock().unwrap() = Some(invite);
+                self.show_invite();
+            }
             Event::Peer(p) => {
                 for line in describe_peer(&p) {
                     say(bar, line);
@@ -607,7 +644,10 @@ async fn send(
     qr: bool,
 ) -> anyhow::Result<()> {
     let settings = net.settings;
-    let opts = net.options(true);
+    let opts = rusp_core::Options {
+        invite: qr,
+        ..net.options(true)
+    };
     let mut req = SendRequest::default();
     for p in &paths {
         req.add_path(p)?;

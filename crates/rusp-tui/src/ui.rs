@@ -651,7 +651,8 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
     // beside the log (or above it in a narrow terminal), when it fits.
     let mut rest = rest;
     if t.sending && !t.code.is_empty() && t.started.is_none() && t.outcome.is_none() {
-        let qr = crate::qr::rows(&t.code);
+        let invite = t.invite.as_ref().map(|i| i.expose());
+        let qr = crate::qr::rows(&rusp_core::direct::qr_text(&t.code, invite));
         let (w, h) = (
             qr.first().map_or(0, |r| r.chars().count()) as u16,
             qr.len() as u16,

@@ -39,12 +39,32 @@ pub fn looks_like_code(text: &str) -> bool {
             .all(|w| w.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
-/// The code as a QR code: an SVG, dark on the white card it sits on.
+/// What QR text starts with when it also offers the sender's own network.
+const INVITE: &str = "RUSP1:";
+
+/// Scanned text as a code to receive with, and the sender's network to join
+/// first if the QR code offers one (`RUSP1:<code>:<invite>`; the backend
+/// checks the invite). `None` if it isn't a Rusp code.
+pub fn read_scan(text: &str) -> Option<(String, Option<String>)> {
+    let text = text.trim();
+    let invited = text
+        .get(..INVITE.len())
+        .filter(|p| p.eq_ignore_ascii_case(INVITE))
+        .and_then(|_| text[INVITE.len()..].rsplit_once(':'));
+    let (code, invite) = match invited {
+        Some((code, invite)) => (code, Some(invite.to_string())),
+        None => (text, None),
+    };
+    looks_like_code(code).then(|| (code.to_lowercase(), invite))
+}
+
+/// The sender's QR text as a QR code: an SVG, dark on the white card it sits
+/// on. A bare code works too.
 #[component]
-pub fn CodeQr(code: String) -> impl IntoView {
+pub fn CodeQr(text: String) -> impl IntoView {
     // Two modules of margin; the card's padding makes up the rest of the quiet zone.
     const MARGIN: usize = 2;
-    let qr = QrCode::with_error_correction_level(payload(&code), EcLevel::M).ok();
+    let qr = QrCode::with_error_correction_level(payload(&text), EcLevel::M).ok();
     qr.map(|qr| qr_svg(&qr, MARGIN))
 }
 
@@ -90,7 +110,10 @@ fn qr_svg(qr: &QrCode, margin: usize) -> impl IntoView + use<> {
 
 /// Full-screen camera view that reads a code from a QR code.
 #[component]
-pub fn Scanner(on_code: Callback<String>, on_close: Callback<()>) -> impl IntoView {
+pub fn Scanner(
+    on_code: Callback<(String, Option<String>)>,
+    on_close: Callback<()>,
+) -> impl IntoView {
     let video = NodeRef::<leptos::html::Video>::new();
     let status = RwSignal::new("Point the camera at the QR code on the other device.".to_string());
     let failed = RwSignal::new(false);
@@ -147,9 +170,9 @@ pub fn Scanner(on_code: Callback<String>, on_close: Callback<()>) -> impl IntoVi
                     let Some(text) = scan_frame(&el, &canvas, &ctx2d) else {
                         return;
                     };
-                    if looks_like_code(&text) {
+                    if let Some(scanned) = read_scan(&text) {
                         stop();
-                        on_code.run(text.trim().to_lowercase());
+                        on_code.run(scanned);
                     } else if !warned.replace(true) {
                         status.set(
                             "That QR code isn't a Rusp code. Point at the one shown in Rusp."
@@ -304,15 +327,41 @@ mod tests {
     }
 
     #[test]
-    fn qr_round_trips_through_the_scanner_decoder() {
-        for code in ["482-913", "4821-abstract-zucchini-category"] {
-            round_trip(code);
-        }
+    fn reads_codes_and_invites() {
+        assert_eq!(read_scan(" 482913 "), Some(("482913".into(), None)));
+        assert_eq!(
+            read_scan("RUSP1:1303-OPEN-VOID-LIFE:AEAQCAI"),
+            Some(("1303-open-void-life".into(), Some("AEAQCAI".into())))
+        );
+        assert_eq!(
+            read_scan("rusp1:482 913:AEAQCAI"),
+            Some(("482 913".into(), Some("AEAQCAI".into())))
+        );
+        assert_eq!(read_scan("RUSP1:not-a-code:AEAQCAI"), None);
+        assert_eq!(read_scan("https://example.com/a-b-c"), None);
     }
 
-    fn round_trip(code: &str) {
+    #[test]
+    fn qr_round_trips_through_the_scanner_decoder() {
+        for code in ["482-913", "4821-abstract-zucchini-category"] {
+            let text = round_trip(code);
+            assert!(looks_like_code(&text));
+            assert_eq!(text.to_lowercase(), code);
+        }
+        // The longest invite: a Windows host's name and device address.
+        let invite = "A".repeat(150);
+        let text = round_trip(&format!("RUSP1:4821-ABSTRACT-ZUCCHINI-CATEGORY:{invite}"));
+        assert_eq!(
+            read_scan(&text),
+            Some(("4821-abstract-zucchini-category".into(), Some(invite)))
+        );
+    }
+
+    fn round_trip(code: &str) -> String {
         let qr = QrCode::with_error_correction_level(payload(code), EcLevel::M).unwrap();
-        assert!(qr.width() <= 25, "longest code should stay at version 2");
+        if looks_like_code(code) {
+            assert!(qr.width() <= 25, "longest code should stay at version 2");
+        }
         // Render at 6px per module with a 4-module quiet zone, then decode.
         let (scale, quiet) = (6, 4);
         let side = (qr.width() + 2 * quiet) * scale;
@@ -329,7 +378,6 @@ mod tests {
         });
         let grids = img.detect_grids();
         let (_, text) = grids[0].decode().unwrap();
-        assert!(looks_like_code(&text));
-        assert_eq!(text.to_lowercase(), code);
+        text
     }
 }

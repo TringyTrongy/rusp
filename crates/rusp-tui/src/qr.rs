@@ -10,7 +10,7 @@ const QUIET: usize = 2;
 /// Rows of `█`, `▀`, `▄` and spaces. A character's foreground is a dark
 /// module and its background a light one, so print them black on white.
 ///
-/// Like the app, this encodes the code in capitals: QR's alphanumeric mode
+/// Like the app, this encodes the text in capitals: QR's alphanumeric mode
 /// keeps even the longest code to a 25×25 grid, and codes ignore case.
 pub fn rows(code: &str) -> Vec<String> {
     let Ok(qr) = QrCode::with_error_correction_level(code.to_uppercase(), EcLevel::M) else {

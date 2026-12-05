@@ -224,6 +224,8 @@ pub(crate) struct Consent {
 pub(crate) struct Transfer {
     pub sending: bool,
     pub code: String,
+    /// Sending: this device's own network, offered in the QR code.
+    pub invite: Option<rusp_core::direct::Secret>,
     pub status: String,
     pub offer: Option<Offer>,
     pub decision: Option<oneshot::Sender<Decision>>,
@@ -258,6 +260,7 @@ impl Transfer {
         Transfer {
             sending,
             code,
+            invite: None,
             status: String::new(),
             offer: None,
             decision: None,
@@ -392,6 +395,7 @@ impl Transfer {
                         .push((true, "Code changed (the previous one was in use)".into()));
                 }
             }
+            Event::Invite { invite } => self.invite = Some(invite),
             Event::Waiting { relay, lan_port } => {
                 self.status = match (relay, lan_port) {
                     (Some(r), Some(_)) => {
@@ -584,7 +588,11 @@ impl App {
 
     pub fn options(&self) -> rusp_core::Options {
         let opts = self.settings.options_with(&self.overrides);
-        self.settings.with_direct(opts, self.direct.as_ref())
+        rusp_core::Options {
+            // The send screen shows the QR code where it fits.
+            invite: true,
+            ..self.settings.with_direct(opts, self.direct.as_ref())
+        }
     }
 
     async fn run(

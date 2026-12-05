@@ -91,6 +91,7 @@ struct Status {
     phase: String,
     sending: bool,
     code: Option<String>,
+    qr: Option<String>,
     peer: Option<PeerView>,
     remember: bool,
     to: Option<String>,
@@ -690,8 +691,9 @@ fn Band(busy: Memo<bool>) -> impl IntoView {
                             </div>
                             {move || {
                                 let c = code.get();
-                                (!c.is_empty())
-                                    .then(|| view! { <figure class="qr-card"><CodeQr code=c /></figure> })
+                                let text = status.with(|s| s.qr.clone()).unwrap_or(c);
+                                (!text.is_empty())
+                                    .then(|| view! { <figure class="qr-card"><CodeQr text /></figure> })
                             }}
                         </div>
                     </Show>
@@ -1188,17 +1190,19 @@ fn ReceiveView() -> impl IntoView {
     let mobile = Memo::new(move |_| ctx.snap.with(|s| s.mobile));
     let dir = Memo::new(move |_| ctx.snap.with(|s| s.settings.download_dir.clone()));
     let me = Memo::new(move |_| ctx.snap.with(|s| s.me.clone()));
-    let receive = move || {
+    // A scanned QR code can also offer the sender's own network.
+    let receive = move |invite: Option<String>| {
         #[derive(Serialize)]
         struct Args {
             code: String,
+            invite: Option<String>,
         }
         let c = code.get_untracked();
         if c.trim().is_empty() {
             ctx.notify("Enter the code shown on the sending device.");
             return;
         }
-        ctx.act("start_receive", Args { code: c });
+        ctx.act("start_receive", Args { code: c, invite });
     };
 
     view! {
@@ -1227,7 +1231,7 @@ fn ReceiveView() -> impl IntoView {
                 }
                 on:keydown=move |ev| {
                     if ev.key() == "Enter" {
-                        receive();
+                        receive(None);
                     }
                 }
             />
@@ -1251,10 +1255,10 @@ fn ReceiveView() -> impl IntoView {
         </section>
         <Show when=move || scanning.get()>
             <Scanner
-                on_code=Callback::new(move |c: String| {
+                on_code=Callback::new(move |(c, invite): (String, Option<String>)| {
                     scanning.set(false);
                     code.set(c);
-                    receive();
+                    receive(invite);
                 })
                 on_close=Callback::new(move |()| scanning.set(false))
             />
@@ -1291,7 +1295,7 @@ fn ReceiveView() -> impl IntoView {
             </div>
         </section>
         <div class="dock">
-            <button class="btn primary" on:click=move |_| receive()>
+            <button class="btn primary" on:click=move |_| receive(None)>
                 "Receive"
             </button>
         </div>

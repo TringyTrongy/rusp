@@ -2,10 +2,12 @@
 //! the credentials the host hands the joiner, and how a failure is reported.
 //! The platform part sits behind [`LinkProvider`].
 //!
-//! Credentials only ever travel inside the encrypted channel. The passphrase
+//! Credentials only ever travel inside the encrypted channel, except for the
+//! network a sender offers through its QR code ([`invite`]). The passphrase
 //! is wiped from memory when dropped and never shows up in `Debug` output.
 
 mod caps;
+pub mod invite;
 pub(crate) mod link;
 pub mod provider;
 pub(crate) mod upgrade;
@@ -25,6 +27,7 @@ pub use caps::{
     PeerTrust, Perm, PlanContext, check_plan, consents, joins, minutes_off_wifi, next_plan,
     select_plan, wanted,
 };
+pub use invite::{Invite, qr_text, read_qr};
 pub use provider::{
     BoxFut, DirectHandle, HostedLink, JoinedLink, LinkInfo, LinkProvider, Owner, Timeouts,
 };

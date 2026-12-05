@@ -2545,3 +2545,204 @@ async fn a_refused_permission_leaves_the_transfer_where_it_is() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A direct link offered through the QR code
+// ---------------------------------------------------------------------------
+
+/// Each QR test gets its own discovery port so tests can run in parallel.
+fn qr_opts(provider: &Provider) -> Options {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(39_400);
+    Options {
+        relay: None,
+        lan: true,
+        discovery_port: NEXT.fetch_add(1, Ordering::Relaxed),
+        lan_search: Duration::from_secs(3),
+        direct: Some(provider.handle.clone()),
+        timeouts: fast_timeouts(),
+        invite: true,
+        ..Options::default()
+    }
+}
+
+/// The sender's QR text, once its network is up and its code shown.
+async fn qr_of(events: &Rec) -> String {
+    for _ in 0..200 {
+        let seen = events.events();
+        let code = seen.iter().rev().find_map(|e| match e {
+            Event::Code { code, .. } => Some(code.clone()),
+            _ => None,
+        });
+        let invite = seen.iter().rev().find_map(|e| match e {
+            Event::Invite { invite } => Some(invite.clone()),
+            _ => None,
+        });
+        if let (Some(code), Some(invite)) = (code, invite) {
+            return rusp_core::direct::qr_text(&code, Some(invite.expose()));
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no code and invite: {:?}", events.events());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scanned_qr_code_joins_the_senders_network_and_leaves_it_after() {
+    let _turn = turn().await;
+    let (sp, rp) = (provider(config()), provider(config()));
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("photo.bin");
+    std::fs::write(&src, data(256 * 1024, 3)).unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let mut req = SendRequest::default();
+    req.add_path(&src).unwrap();
+
+    let s_opts = qr_opts(&sp);
+    let r_opts = Options {
+        direct: Some(rp.handle.clone()),
+        ..s_opts.clone()
+    };
+    let s_events = Rec::default();
+    let sending = {
+        let (o, e) = (s_opts.clone(), s_events.clone());
+        tokio::spawn(async move {
+            rusp_core::send_with_new_code(&o, rusp_core::CodeStyle::default(), req, &e).await
+        })
+    };
+    let text = qr_of(&s_events).await;
+    assert!(text.starts_with("RUSP1:"), "{text}");
+    let (code, invite) = rusp_core::direct::read_qr(&text);
+    let invite = invite.expect("an invite");
+    let code = Code::parse(&code).unwrap();
+    // The receiver is handed the network the sender brought up.
+    assert_eq!(sp.passphrases()[0], invite.passphrase);
+
+    let r_events = Rec::default();
+    let ropts = ReceiveOptions {
+        out_dir: dst.path().to_path_buf(),
+        overwrite: false,
+    };
+    rusp_core::receive_invited(&r_opts, &code, &invite, &ropts, &r_events, |_| async {
+        true
+    })
+    .await
+    .unwrap();
+    sending.await.unwrap().unwrap();
+    assert_eq!(
+        std::fs::read(dst.path().join("photo.bin")).unwrap(),
+        std::fs::read(&src).unwrap()
+    );
+    assert_eq!(rp.ways(), vec![(HostKind::WfdGroup, JoinKind::P2pJoin)]);
+    assert!(r_events.saw(DirectStage::Joining));
+    assert!(!r_events.failed(), "{:?}", r_events.reasons());
+    // Both networks are gone once the transfer is over, whichever way the
+    // two found each other on this machine.
+    assert_eq!((sp.networks(), sp.teardowns()), (1, 1));
+    assert_eq!((rp.networks(), rp.teardowns()), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sender_without_a_qr_code_brings_up_no_network() {
+    let _turn = turn().await;
+    let sp = provider(config());
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("note.txt");
+    std::fs::write(&src, b"hello").unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let mut req = SendRequest::default();
+    req.add_path(&src).unwrap();
+    let s_opts = Options {
+        invite: false,
+        ..qr_opts(&sp)
+    };
+    let r_opts = Options {
+        direct: None,
+        ..s_opts.clone()
+    };
+    let s_events = Rec::default();
+    let sending = {
+        let (o, e) = (s_opts.clone(), s_events.clone());
+        tokio::spawn(async move {
+            rusp_core::send_with_new_code(&o, rusp_core::CodeStyle::default(), req, &e).await
+        })
+    };
+    let code = loop {
+        let code = s_events.events().iter().find_map(|e| match e {
+            Event::Code { code, .. } => Some(code.clone()),
+            _ => None,
+        });
+        if let Some(c) = code {
+            break Code::parse(&c).unwrap();
+        }
+        sleep(Duration::from_millis(25)).await;
+    };
+    let ropts = ReceiveOptions {
+        out_dir: dst.path().to_path_buf(),
+        overwrite: false,
+    };
+    rusp_core::receive(&r_opts, &code, &ropts, &NoEvents, |_| async { true })
+        .await
+        .unwrap();
+    sending.await.unwrap().unwrap();
+    assert_eq!(sp.networks(), 0);
+    assert!(
+        !s_events
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::Invite { .. }))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_qr_code_whose_network_cant_be_joined_still_works_as_a_code() {
+    let _turn = turn().await;
+    let sp = provider(config());
+    let rp = provider(LoopbackConfig {
+        join_fail: Some("Wi-Fi Direct is busy".into()),
+        ..config()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("note.txt");
+    std::fs::write(&src, b"hello").unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let mut req = SendRequest::default();
+    req.add_path(&src).unwrap();
+
+    let s_opts = qr_opts(&sp);
+    let r_opts = Options {
+        direct: Some(rp.handle.clone()),
+        ..s_opts.clone()
+    };
+    let s_events = Rec::default();
+    let sending = {
+        let (o, e) = (s_opts.clone(), s_events.clone());
+        tokio::spawn(async move {
+            rusp_core::send_with_new_code(&o, rusp_core::CodeStyle::default(), req, &e).await
+        })
+    };
+    let (code, invite) = rusp_core::direct::read_qr(&qr_of(&s_events).await);
+    let code = Code::parse(&code).unwrap();
+    let r_events = Rec::default();
+    let ropts = ReceiveOptions {
+        out_dir: dst.path().to_path_buf(),
+        overwrite: false,
+    };
+    rusp_core::receive_invited(
+        &r_opts,
+        &code,
+        &invite.unwrap(),
+        &ropts,
+        &r_events,
+        |_| async { true },
+    )
+    .await
+    .unwrap();
+    sending.await.unwrap().unwrap();
+    assert_eq!(
+        std::fs::read(dst.path().join("note.txt")).unwrap(),
+        b"hello"
+    );
+    assert_eq!(r_events.reasons(), vec!["Wi-Fi Direct is busy".to_string()]);
+    // The sender's network went down when the receiver came another way.
+    assert_eq!((sp.networks(), sp.teardowns()), (1, 1));
+    assert_eq!(rp.networks(), 0);
+}
