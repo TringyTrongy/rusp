@@ -617,13 +617,13 @@ mod tests {
         };
         let mut known = KnownDevices::in_memory();
         let (pinned, stranger, clash, blocked) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
-        known.remember(&pinned, "Alex's Phone", Platform::Android, None);
+        known.remember(&pinned, "TringyTrongy's Phone", Platform::Android, None);
         known.block(&blocked, "Spam", Platform::Linux);
         for (mode, key, name, cooling, want) in [
             (
                 Everyone,
                 pinned,
-                "Alex's Phone",
+                "TringyTrongy's Phone",
                 false,
                 Ask(Trust::Remembered),
             ),
@@ -634,11 +634,23 @@ mod tests {
                 false,
                 Ask(Trust::Remembered),
             ),
-            (Known, pinned, "Alex's Phone", false, Ask(Trust::Remembered)),
+            (
+                Known,
+                pinned,
+                "TringyTrongy's Phone",
+                false,
+                Ask(Trust::Remembered),
+            ),
             (Everyone, stranger, "Someone's PC", false, Ask(Trust::New)),
             (Known, stranger, "Someone's PC", false, UNKNOWN),
-            (Everyone, clash, "alex's phone", false, Ask(Trust::Mismatch)),
-            (Known, clash, "Alex's Phone", false, UNKNOWN),
+            (
+                Everyone,
+                clash,
+                "tringytrongy's phone",
+                false,
+                Ask(Trust::Mismatch),
+            ),
+            (Known, clash, "TringyTrongy's Phone", false, UNKNOWN),
             (Everyone, blocked, "Spam", false, BUSY),
             (Known, blocked, "Spam", false, BUSY),
             (Everyone, stranger, "Someone's PC", true, BUSY),
@@ -652,7 +664,7 @@ mod tests {
         // A remembered device that gets blocked is refused, not asked.
         known.block(&pinned, "", Platform::Android);
         assert_eq!(
-            verdict(&known, Everyone, &pinned, "Alex's Phone", false),
+            verdict(&known, Everyone, &pinned, "TringyTrongy's Phone", false),
             BUSY
         );
     }

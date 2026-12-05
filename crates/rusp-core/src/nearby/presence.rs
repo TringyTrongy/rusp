@@ -768,7 +768,7 @@ mod tests {
                 direct: true,
             },
             key_id: [3; 8],
-            name: "Robin's PC".into(),
+            name: "TringyTrongy's PC".into(),
         }
     }
 
@@ -785,10 +785,10 @@ mod tests {
 
         let a = announce();
         let bytes = a.encode();
-        assert_eq!(bytes.len(), 55 + 10);
+        assert_eq!(bytes.len(), 55 + 17);
         assert_eq!(&bytes[..10], b"RUSPNB1!\x01\x01");
         assert_eq!(&bytes[42..46], &[0x9c, 0xbb, 2, 0b101]);
-        assert_eq!(bytes[54], 10);
+        assert_eq!(bytes[54], 17);
         assert_eq!(Announce::parse(&bytes), Some(a));
     }
 

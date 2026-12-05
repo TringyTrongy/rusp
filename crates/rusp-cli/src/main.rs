@@ -1434,19 +1434,19 @@ mod tests {
         let fingerprint = known.list()[0].fingerprint();
         let phone_id = known.list()[0].key_id().unwrap();
         let devices = [
-            ("Alex's Phone", phone_id),
-            ("Alex's PC", [2; 8]),
+            ("TringyTrongy's Phone", phone_id),
+            ("TringyTrongy's PC", [2; 8]),
             ("thinkpad", [3; 8]),
         ];
         let pick = |q: &str| pick_device(known.list(), &devices, q).map(|i| devices[i].0);
         assert_eq!(pick("thinkpad").unwrap(), "thinkpad");
         assert_eq!(pick("THINK").unwrap(), "thinkpad");
         // An exact name wins over names it starts.
-        assert_eq!(pick("alex's pc").unwrap(), "Alex's PC");
-        assert_eq!(pick(&fingerprint[..7]).unwrap(), "Alex's Phone");
-        let err = pick("alex").unwrap_err().to_string();
+        assert_eq!(pick("tringytrongy's pc").unwrap(), "TringyTrongy's PC");
+        assert_eq!(pick(&fingerprint[..7]).unwrap(), "TringyTrongy's Phone");
+        let err = pick("tringytrongy").unwrap_err().to_string();
         assert!(
-            err.contains("Alex's Phone") && err.contains("Alex's PC"),
+            err.contains("TringyTrongy's Phone") && err.contains("TringyTrongy's PC"),
             "{err}"
         );
         assert!(pick("laptop").unwrap_err().to_string().contains("thinkpad"));
