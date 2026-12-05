@@ -102,7 +102,7 @@ rusp 482 913                          # receive (same as `rusp receive …`)
 rusp config --code words:4            # make 4-word codes the default
 rusp receive -o ~/inbox -y            # choose the folder, skip the prompt
 rusp nearby                           # list the devices nearby with Rusp open
-rusp send --to "Viswe's Phone" a.pdf  # send to one of them, without a code
+rusp send --to "Alex's Phone" a.pdf   # send to one of them, without a code
 rusp listen                           # be visible nearby, take one transfer
 rusp devices                          # remembered devices (also forget, block, unblock)
 rusp config --name "Den PC" --nearby known   # your name, and who may send

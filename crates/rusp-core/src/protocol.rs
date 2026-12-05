@@ -469,7 +469,7 @@ mod tests {
             Msg::Offer(Offer {
                 features: Features::SUPPORTED.names(),
                 from: Some(PeerInfo {
-                    name: "Viswe's PC".into(),
+                    name: "Alex's PC".into(),
                     platform: Platform::Windows,
                 }),
                 direct: Some(DirectCaps::default()),

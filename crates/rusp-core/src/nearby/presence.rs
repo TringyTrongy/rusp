@@ -768,7 +768,7 @@ mod tests {
                 direct: true,
             },
             key_id: [3; 8],
-            name: "Viswe's PC".into(),
+            name: "Robin's PC".into(),
         }
     }
 

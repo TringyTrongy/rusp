@@ -575,7 +575,7 @@ mod tests {
 
     #[test]
     fn names_are_cleaned_up() {
-        assert_eq!(sanitize_name("  Viswe's PC \n"), "Viswe's PC");
+        assert_eq!(sanitize_name("  Alex's PC \n"), "Alex's PC");
         assert_eq!(sanitize_name("evil\u{202E}gnp.exe"), "evilgnp.exe");
         assert_eq!(sanitize_name("a\u{2066}b\u{200F}c\u{0007}"), "abc");
         assert_eq!(sanitize_name(&"x".repeat(40)).len(), NAME_CHARS);
@@ -593,14 +593,14 @@ mod tests {
         let mut known = KnownDevices::load(dir.path()).unwrap();
         let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
         let ip: IpAddr = "192.168.1.9".parse().unwrap();
-        assert!(known.remember(&a, "Viswe's Phone", Platform::Android, Some(ip)));
+        assert!(known.remember(&a, "Alex's Phone", Platform::Android, Some(ip)));
         assert!(known.is_remembered(&a));
-        assert_eq!(known.by_key_id(&key_id(&a)).unwrap().name, "Viswe's Phone");
+        assert_eq!(known.by_key_id(&key_id(&a)).unwrap().name, "Alex's Phone");
 
         // Another key under the same name is a clash, and can't be remembered.
-        assert!(known.name_clash(&b, "viswe's phone ").is_some());
-        assert!(known.name_clash(&a, "Viswe's Phone").is_none());
-        assert!(!known.remember(&b, "Viswe's Phone", Platform::Android, None));
+        assert!(known.name_clash(&b, "alex's phone ").is_some());
+        assert!(known.name_clash(&a, "Alex's Phone").is_none());
+        assert!(!known.remember(&b, "Alex's Phone", Platform::Android, None));
         assert!(!known.is_remembered(&b));
 
         assert!(known.rename(&a, "Phone"));
