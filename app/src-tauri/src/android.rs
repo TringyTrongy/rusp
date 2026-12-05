@@ -435,14 +435,26 @@ fn stop(running: Foreground) {
         env.call_method(&manager, "cancel", "(I)V", &[JValue::Int(NOTIFICATION_ID)])?;
         Ok(())
     });
-    for lock in running.locks {
-        with_env("lock release", |env, _| {
-            if env.call_method(&lock, "isHeld", "()Z", &[])?.z()? {
-                env.call_method(&lock, "release", "()V", &[])?;
+    // The references are let go of inside, while this thread is attached to
+    // the JVM; dropped after `with_env` detached it, jni has to attach again
+    // for each one, and warns.
+    let Foreground { builder, locks, .. } = running;
+    with_env("lock release", move |env, _| {
+        for lock in locks {
+            let released = (|| {
+                if env.call_method(&lock, "isHeld", "()Z", &[])?.z()? {
+                    env.call_method(&lock, "release", "()V", &[])?;
+                }
+                Ok::<_, jni::errors::Error>(())
+            })();
+            if let Err(e) = released {
+                let _ = env.exception_clear();
+                tracing::warn!("lock release failed: {e}");
             }
-            Ok(())
-        });
-    }
+        }
+        drop(builder);
+        Ok(())
+    });
 }
 
 fn hold(env: &mut JNIEnv, lock: JObject) -> jni::errors::Result<GlobalRef> {
