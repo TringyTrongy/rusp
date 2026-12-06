@@ -215,6 +215,8 @@ struct Visible {
     tcp_port: u16,
     /// Wakes the responder to announce a changed name or mode.
     hello: Arc<Notify>,
+    /// Closed before the bye, so the responder says nothing after it.
+    gate: Arc<presence::Gate>,
 }
 
 pub(crate) struct Shared {
@@ -329,6 +331,7 @@ impl Shared {
         let tcp_port = tcp.local_addr()?.port();
         let tcp = tokio::net::TcpListener::from_std(tcp)?;
         let hello = Arc::new(Notify::new());
+        let gate = Arc::new(presence::Gate::new());
         let responder = self
             .rt
             .spawn(presence::respond(
@@ -336,6 +339,7 @@ impl Shared {
                 sock,
                 tcp_port,
                 Arc::clone(&hello),
+                Arc::clone(&gate),
             ))
             .abort_handle();
         let listener = self
@@ -347,6 +351,7 @@ impl Shared {
             listener,
             tcp_port,
             hello,
+            gate,
         });
         Ok(())
     }
@@ -355,6 +360,9 @@ impl Shared {
         let Some(v) = self.visible.lock().unwrap().take() else {
             return;
         };
+        // Aborting stops the responder only at its next await, and not the
+        // replies it spawned: the gate keeps both quiet from here on.
+        v.gate.close();
         v.responder.abort();
         v.listener.abort();
         presence::say_bye(self, v.tcp_port);
