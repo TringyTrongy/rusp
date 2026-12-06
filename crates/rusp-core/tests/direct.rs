@@ -1,7 +1,8 @@
 //! The direct-link upgrade engine, driven over loopback with faulty streams.
 //!
 //! "Direct connection" sets a link up once at least 32 MiB remain, so every
-//! end-to-end test sends a file a little over that. The original link is
+//! end-to-end test sends a file a little over that, or more when a second
+//! plan must still find 32 MiB to go. The original link is
 //! throttled so the much faster direct link (loopback TCP) wins the race and
 //! migration lands well inside the file. Nothing here needs Wi-Fi.
 
@@ -32,6 +33,9 @@ use tokio::time::sleep;
 const MB: u64 = 1 << 20;
 /// Just over the 32 MiB that "Force direct connection" needs.
 const BIG: usize = 33 * MB as usize;
+/// Room for a second plan: the first can fail only after a slow machine sent
+/// a few MiB, and the next still needs 32 MiB to go.
+const RETRY_BIG: usize = 40 * MB as usize;
 /// Throttle that lets migration land early but keeps the whole transfer quick.
 const L0: u64 = 16 * MB;
 
@@ -1441,7 +1445,7 @@ struct Moved {
 /// with an error (or quietly), on the phone's by going quiet.
 async fn phone_and_pc(pc_sends: bool, setup: Pc, timeouts: Timeouts) -> Moved {
     let _turn = turn().await;
-    let bytes = data(BIG, 20);
+    let bytes = data(RETRY_BIG, 20);
     let cut = Arc::new(AtomicBool::new(false));
     let mut pc_config = config();
     pc_config.caps = DirectCaps {
@@ -1883,7 +1887,7 @@ impl tracing::Subscriber for Log {
 async fn no_output_leaks_the_passphrase() {
     let _turn = turn().await;
     let log = Log::get();
-    let bytes = data(BIG, 10);
+    let bytes = data(RETRY_BIG, 10);
     let mut shown = Vec::new();
     let mut passphrases = Vec::new();
     // A full upgrade, then one whose joiners fail after they got the
