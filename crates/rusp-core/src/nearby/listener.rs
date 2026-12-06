@@ -7,21 +7,25 @@
 //! in small frames only, within the handshake deadline; and the policy on the
 //! key it proved. Only then does the frontend hear of it, as a [`Request`],
 //! whose offer is read under a size cap for devices not remembered and
-//! checked before anyone is asked.
+//! checked before anyone is asked. The offer has to arrive in time, though
+//! a large one that keeps arriving earns more.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::{NearbyMode, Shared, SlotGuard};
+use super::{Limits, NearbyMode, Shared, SlotGuard};
 use crate::crypto::noise::{self, DeviceInfo};
 use crate::crypto::{FrameLimit, MAX_FRAME, Role};
 use crate::error::{Error, Result};
@@ -230,6 +234,51 @@ pub(crate) fn verdict(
     }
 }
 
+/// A connection's read half, counting the bytes that arrive on it.
+struct Counted<R> {
+    inner: R,
+    read: Arc<AtomicU64>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = Pin::new(&mut this.inner).poll_read(cx, buf);
+        let n = buf.filled().len() - before;
+        this.read.fetch_add(n as u64, Ordering::Relaxed);
+        r
+    }
+}
+
+/// When an offer nobody has been asked about is late: [`Limits::offer`]
+/// after the connection arrived, plus the time the `read` bytes so far earn
+/// at [`Limits::offer_rate`], counting no more than the largest offer `max`
+/// allows. So a device that sends nothing, stalls or trickles is cut off,
+/// one that keeps sending a large offer is not, and none holds the slot
+/// longer than the largest offer earns. Pings before the offer count too,
+/// which is why the count stops there.
+fn offer_due(arrived: Instant, limits: &Limits, read: u64, max: usize) -> Instant {
+    let counted = read.min(max as u64) as f64;
+    let earned = Duration::from_secs_f64(counted / limits.offer_rate.max(1) as f64);
+    arrived + limits.offer + earned
+}
+
+/// Ends once the offer is late, by [`offer_due`].
+async fn offer_late(arrived: Instant, limits: &Limits, read: &AtomicU64, max: usize) {
+    loop {
+        let due = offer_due(arrived, limits, read.load(Ordering::Relaxed), max);
+        if Instant::now() >= due {
+            return;
+        }
+        tokio::time::sleep_until(due.into()).await;
+    }
+}
+
 /// Take connections until aborted.
 pub(crate) async fn listen(shared: Arc<Shared>, listener: TcpListener) {
     loop {
@@ -316,6 +365,11 @@ async fn admit(
         mine.name.clear();
     }
     let (r, w) = stream.into_split();
+    let read = Arc::new(AtomicU64::new(0));
+    let r = Counted {
+        inner: r,
+        read: Arc::clone(&read),
+    };
     let mut auth = noise::handshake(
         r,
         w,
@@ -352,11 +406,12 @@ async fn admit(
         noise::check_number_listening(&mut auth.channel, trust == Trust::Remembered).await?;
 
     let limit = auth.channel.frame_limit();
-    limit.set(if trust == Trust::Remembered {
+    let offer_max = if trust == Trust::Remembered {
         MAX_FRAME
     } else {
         UNKNOWN_OFFER_MAX
-    });
+    };
+    limit.set(offer_max);
     let peer = shared.peer_view(&key, &declared, platform, trust, check);
     // A device that doesn't remember this one asks its user to compare the
     // number with this screen, so the user here is asked and sees it too.
@@ -375,7 +430,9 @@ async fn admit(
         addr: from,
         auto_accept,
         limit,
+        offer_max,
         arrived,
+        read,
         shared: Arc::clone(shared),
         _slot: slot,
     };
@@ -405,7 +462,11 @@ pub struct Request {
     addr: SocketAddr,
     auto_accept: bool,
     limit: FrameLimit,
+    /// The largest offer this device may send before it is accepted.
+    offer_max: usize,
     arrived: Instant,
+    /// Bytes that arrived on the connection so far.
+    read: Arc<AtomicU64>,
     shared: Arc<Shared>,
     _slot: SlotGuard,
 }
@@ -430,11 +491,12 @@ impl Request {
 
     /// Read the offer, ask `decide` about it with the device filled in, and
     /// save the files, like [`receive_session`]. Nobody is asked about an
-    /// offer that doesn't arrive in time, is too large from a device that
-    /// isn't remembered, or names unsafe paths. An unanswered question is
-    /// declined after a while. A device is remembered only once the
-    /// transfer finished, and only if the user said so. Only the direct-link
-    /// part of `opts` and its [`cancel`](Options::cancel) apply.
+    /// offer that doesn't arrive in time (more time for a large offer that
+    /// keeps arriving), is too large from a device that isn't remembered,
+    /// or names unsafe paths. An unanswered question is declined after a
+    /// while. A device is remembered only once the transfer finished, and
+    /// only if the user said so. Only the direct-link part of `opts` and its
+    /// [`cancel`](Options::cancel) apply.
     pub async fn receive<F, Fut>(
         self,
         ropts: &ReceiveOptions,
@@ -455,7 +517,9 @@ impl Request {
             addr,
             auto_accept,
             limit,
+            offer_max,
             arrived,
+            read,
             shared,
             _slot,
         } = self;
@@ -492,12 +556,11 @@ impl Request {
 
         let session = receive_session(link, ropts, opts, events, ask);
         tokio::pin!(session);
-        let offer_by = tokio::time::Instant::from_std(arrived + shared.limits.offer);
         // The session goes first: an offer that is already there counts.
         let result = tokio::select! {
             biased;
             r = &mut session => r,
-            () = tokio::time::sleep_until(offer_by) => {
+            () = offer_late(arrived, &shared.limits, &read, offer_max) => {
                 if asked.load(Ordering::Relaxed) {
                     session.await
                 } else {
@@ -601,6 +664,19 @@ mod tests {
         assert!(c.cooling(Who::Key(key), now + Duration::from_secs(500)));
         assert!(!c.cooling(Who::Key(key), now + Duration::from_secs(721)));
         assert!(!c.cooling(Who::Key([6; 32]), now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn an_offer_earns_time_as_it_arrives_up_to_its_largest_size() {
+        let limits = Limits::default();
+        let at = Instant::now();
+        let due = |read: u64, max: usize| offer_due(at, &limits, read, max) - at;
+        assert_eq!(due(0, MAX_FRAME), Duration::from_secs(15));
+        assert_eq!(due(1 << 20, MAX_FRAME), Duration::from_secs(19));
+        // Bytes past the largest offer earn nothing: a device not remembered
+        // has 31 s at most, any device under five minutes.
+        assert_eq!(due(1 << 30, UNKNOWN_OFFER_MAX), Duration::from_secs(31));
+        assert_eq!(due(1 << 30, MAX_FRAME), Duration::from_secs(271));
     }
 
     #[test]

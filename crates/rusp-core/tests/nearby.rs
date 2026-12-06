@@ -672,9 +672,7 @@ async fn a_sender_that_gives_up_closes_the_question() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_offer_from_a_stranger_is_refused_before_asking() {
     let a = node("Alice's PC", port(), |_| {});
-    // Moving 5 MiB is slow in a debug build; the time limit on offers isn't
-    // what this is about.
-    let mut b = visible("Bob's Phone", |c| c.limits.offer = SLOW);
+    let mut b = visible("Bob's Phone", |_| {});
     let dst = tempfile::tempdir().unwrap();
     let bob = find(&a, &b).await;
     let big = "x".repeat(5 << 20);

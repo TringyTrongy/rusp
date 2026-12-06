@@ -69,8 +69,14 @@ impl fmt::Display for NearbyMode {
 pub struct Limits {
     /// For Noise and the check number, from the moment a connection arrives.
     pub handshake: Duration,
-    /// For the offer, from the moment a connection arrives.
+    /// For the offer, from the moment a connection arrives, plus what the
+    /// bytes that arrived earn at [`offer_rate`](Self::offer_rate).
     pub offer: Duration,
+    /// The slowest an offer may keep arriving, in bytes a second. Each byte
+    /// earns time at this rate, up to the largest offer the device may
+    /// send, so a large offer on a slow link isn't cut off but one that
+    /// stalls or trickles is.
+    pub offer_rate: u64,
     /// How long a request waits for the user before it is declined.
     pub prompt: Duration,
     /// How long a sender waits for an answer before it gives up.
@@ -88,6 +94,9 @@ impl Default for Limits {
         Limits {
             handshake: Duration::from_secs(10),
             offer: Duration::from_secs(15),
+            // At most 16 s more for a device not remembered (4 MiB), and
+            // 256 s for the largest offer (64 MiB).
+            offer_rate: 256 << 10,
             prompt: Duration::from_secs(60),
             give_up: Duration::from_secs(75),
             expire: Duration::from_secs(10),
@@ -616,9 +625,12 @@ pub fn parse_address(s: &str, default_port: u16) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll};
     use std::time::Instant;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
     use tokio::net::TcpStream;
     use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
@@ -627,12 +639,12 @@ mod tests {
     use crate::crypto::noise::{self, Authenticated, DeviceInfo};
     use crate::crypto::{Role, SecureChannel};
     use crate::direct::DirectHandle;
-    use crate::direct::loopback::{LoopbackConfig, LoopbackProvider};
+    use crate::direct::loopback::{Fault, FaultyStream, LoopbackConfig, LoopbackProvider};
     use crate::error::Error;
     use crate::events::{NoEvents, Via};
     use crate::protocol::{Features, Msg, Offer, PROTOCOL_VERSION};
     use crate::session::Link;
-    use crate::transfer::{ReceiveOptions, receive_session, send_session};
+    use crate::transfer::{ReceiveOptions, ReceiveSummary, receive_session, send_session};
 
     /// A visible service that counts loopback as local, and its listener's port.
     fn listening(
@@ -671,6 +683,15 @@ mod tests {
 
     /// Dial `svc` as a device it has never met, through Noise.
     async fn shake(svc: &NearbyService, port: u16) -> Authenticated<OwnedReadHalf, OwnedWriteHalf> {
+        shake_through(svc, port, |w| w).await
+    }
+
+    /// The same, writing through what `wrap` makes of the connection.
+    async fn shake_through<W: AsyncWrite + Unpin>(
+        svc: &NearbyService,
+        port: u16,
+        wrap: impl FnOnce(OwnedWriteHalf) -> W,
+    ) -> Authenticated<OwnedReadHalf, W> {
         let (s, hello) = knock(svc, port).await;
         let (secret, _) = noise::generate_keypair();
         let info = DeviceInfo {
@@ -680,9 +701,83 @@ mod tests {
         };
         let (r, w) = s.into_split();
         let prologue = listener::prologue(&hello, listener::Status::Ok);
-        noise::handshake(r, w, &secret, &prologue, &info, Role::Sender, |_| Ok(()))
+        noise::handshake(r, wrap(w), &secret, &prologue, &info, Role::Sender, |_| {
+            Ok(())
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Dial `svc` through `wrap` and get past the check number: the dialer's
+    /// channel, and the request it made.
+    async fn request_through<W: AsyncWrite + Unpin>(
+        svc: &NearbyService,
+        requests: &mut Requests,
+        port: u16,
+        wrap: impl FnOnce(OwnedWriteHalf) -> W,
+    ) -> (SecureChannel<OwnedReadHalf, W>, Request) {
+        let mut auth = shake_through(svc, port, wrap).await;
+        let (check, request) = tokio::join!(
+            noise::check_number_dialing(&mut auth.channel, false),
+            requests.next()
+        );
+        check.unwrap();
+        (auth.channel, request.unwrap())
+    }
+
+    /// Receive `request`, saying yes to any offer: how that ended, and
+    /// whether anyone was asked.
+    async fn answer(request: Request) -> (Result<ReceiveSummary>, bool) {
+        let out = tempfile::tempdir().unwrap();
+        let ropts = ReceiveOptions {
+            out_dir: out.path().into(),
+            overwrite: false,
+        };
+        let opts = Options::default();
+        let asked = AtomicBool::new(false);
+        let asked_ref = &asked;
+        let receiving = request.receive(&ropts, &opts, &NoEvents, move |_| async move {
+            asked_ref.store(true, Ordering::Relaxed);
+            true
+        });
+        let got = tokio::time::timeout(Duration::from_secs(30), receiving)
             .await
-            .unwrap()
+            .expect("the request ends by itself");
+        (got, asked.load(Ordering::Relaxed))
+    }
+
+    /// A writer that passes on bytes until `left` runs out, then goes quiet
+    /// for good without closing.
+    struct Quiet<W> {
+        inner: W,
+        left: Arc<AtomicUsize>,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for Quiet<W> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let left = this.left.load(Ordering::Relaxed);
+            if left == 0 {
+                return Poll::Pending;
+            }
+            let r = Pin::new(&mut this.inner).poll_write(cx, &buf[..buf.len().min(left)]);
+            if let Poll::Ready(Ok(n)) = &r {
+                this.left.fetch_sub(*n, Ordering::Relaxed);
+            }
+            r
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
     }
 
     /// Whether `svc`'s slot is given back within a moment.
@@ -841,6 +936,117 @@ mod tests {
         );
         assert!(!asked.load(Ordering::Relaxed));
         assert!(!svc.shared().slot.busy());
+    }
+
+    #[tokio::test]
+    async fn a_large_offer_that_keeps_arriving_gets_the_time_it_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        // Room for a handshake on a busy machine to reach the offer.
+        let offer_within = Duration::from_secs(4);
+        let (svc, mut requests, port) = listening(dir.path(), |c| {
+            c.limits.offer = offer_within;
+            c.limits.offer_rate = 32 << 10;
+        });
+        // 640 KiB at 128 KiB/s, at most a second's worth at once: longer
+        // than the time any offer has, however soon it starts.
+        let slow = Fault {
+            throttle_bps: Some(128 << 10),
+            ..Fault::default()
+        };
+        let start = Instant::now();
+        let (mut ch, request) =
+            request_through(&svc, &mut requests, port, |w| FaultyStream::new(w, slow)).await;
+        let text = "x".repeat(640 << 10);
+        let offer = Offer {
+            text: Some(text.clone()),
+            ..text_offer()
+        };
+        let sending = tokio::spawn(async move {
+            ch.send_msg(&Msg::Offer(offer)).await.unwrap();
+            ch.flush().await.unwrap();
+            assert!(matches!(ch.recv_msg().await.unwrap(), Msg::Ping));
+            assert!(matches!(ch.recv_msg().await.unwrap(), Msg::Accept { .. }));
+            ch.send_msg(&Msg::Done).await.unwrap();
+            ch.flush().await.unwrap();
+            assert!(matches!(ch.recv_msg().await.unwrap(), Msg::Finished));
+        });
+        let (got, asked) = answer(request).await;
+        assert_eq!(got.unwrap().text, Some(text));
+        assert!(asked);
+        assert!(start.elapsed() > offer_within);
+        sending.await.unwrap();
+        assert!(freed(&svc).await);
+    }
+
+    #[tokio::test]
+    async fn an_offer_that_stops_arriving_is_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        // Room for a handshake on a busy machine to reach the offer.
+        let offer_within = Duration::from_secs(4);
+        let (svc, mut requests, port) = listening(dir.path(), |c| {
+            c.limits.offer = offer_within;
+            c.limits.offer_rate = 128 << 10;
+        });
+        let left = Arc::new(AtomicUsize::new(usize::MAX));
+        let quiet = Arc::clone(&left);
+        let start = Instant::now();
+        let (mut ch, request) = request_through(&svc, &mut requests, port, |w| Quiet {
+            inner: w,
+            left: quiet,
+        })
+        .await;
+        // Half the offer, worth a second more, then nothing at all.
+        left.store(128 << 10, Ordering::Relaxed);
+        let offer = Offer {
+            text: Some("x".repeat(256 << 10)),
+            ..text_offer()
+        };
+        let sending = tokio::spawn(async move {
+            let _ = ch.send_msg(&Msg::Offer(offer)).await;
+            let _ = ch.flush().await;
+        });
+        let (got, asked) = answer(request).await;
+        assert!(
+            matches!(&got, Err(Error::Protocol(m)) if m.contains("offer in time")),
+            "{got:?}"
+        );
+        assert!(!asked);
+        assert!(start.elapsed() >= offer_within + Duration::from_secs(1));
+        assert!(freed(&svc).await);
+        sending.abort();
+    }
+
+    #[tokio::test]
+    async fn an_offer_that_only_trickles_in_is_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, mut requests, port) = listening(dir.path(), |c| {
+            c.limits.offer = Duration::from_secs(1);
+            c.limits.offer_rate = 256 << 10;
+        });
+        // A sixteenth of the rate: each second of it earns a sixteenth of one,
+        // so the deadline comes long before the offer would.
+        let trickle = Fault {
+            throttle_bps: Some(16 << 10),
+            ..Fault::default()
+        };
+        let (mut ch, request) =
+            request_through(&svc, &mut requests, port, |w| FaultyStream::new(w, trickle)).await;
+        let offer = Offer {
+            text: Some("x".repeat(64 << 10)),
+            ..text_offer()
+        };
+        let sending = tokio::spawn(async move {
+            let _ = ch.send_msg(&Msg::Offer(offer)).await;
+            let _ = ch.flush().await;
+        });
+        let (got, asked) = answer(request).await;
+        assert!(
+            matches!(&got, Err(Error::Protocol(m)) if m.contains("offer in time")),
+            "{got:?}"
+        );
+        assert!(!asked);
+        assert!(freed(&svc).await);
+        sending.abort();
     }
 
     #[tokio::test]
