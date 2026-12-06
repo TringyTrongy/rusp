@@ -662,18 +662,28 @@ async fn a_quick_transfer_tears_a_half_built_link_down() {
     // un-throttled transfer finishes on L0 first, and the half-built network
     // is torn down.
     let bytes = data(BIG, 7);
+    // Nothing gives up on the attempt before the transfer ends, however slow
+    // the machine. Were the join to time out while 32 MiB were still to go,
+    // the next plan, with the roles swapped, could rightly move the transfer.
+    let never = Duration::from_secs(300);
+    let timeouts = Timeouts {
+        host: never,
+        join: never,
+        upgrade: never,
+        ..fast_timeouts()
+    };
     let mut rc = config();
     rc.host_delay = Duration::from_millis(20);
     let mut sc = config();
-    sc.join_delay = Duration::from_secs(30);
+    sc.join_delay = never;
     let s = provider(sc);
     let r = provider(rc);
     let send_events = Rec::default();
     let out = transfer(
         None,
         &bytes,
-        &opts(&s, fast_timeouts()),
-        &opts(&r, fast_timeouts()),
+        &opts(&s, timeouts.clone()),
+        &opts(&r, timeouts),
         &send_events,
         &NoEvents,
     )
