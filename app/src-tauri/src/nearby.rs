@@ -192,9 +192,10 @@ fn ask_for_bluetooth(service: &NearbyService, direct_on: bool) {
 
 /// Look for devices while the Send screen is open, or stop.
 pub(crate) fn scan(app: &AppHandle, on: bool) {
-    {
-        let state = app.state::<AppState>();
+    let state = app.state::<AppState>();
+    let start = {
         let mut inner = state.0.lock().unwrap();
+        inner.scan_wanted = on;
         if on == inner.scan.is_some() {
             return;
         }
@@ -203,9 +204,20 @@ pub(crate) fn scan(app: &AppHandle, on: bool) {
             inner.devices.clear();
             inner.prober = None;
         }
-        if on && let Some(service) = inner.nearby.clone() {
-            ask_for_bluetooth(&service, inner.settings.direct);
-            let mut scan = service.scan();
+        if on {
+            inner.nearby.clone().map(|s| (s, inner.settings.direct))
+        } else {
+            None
+        }
+    };
+    // Outside the lock: starting a scan asks the slot whether the app is
+    // busy, and that takes the lock.
+    if let Some((service, direct_on)) = start {
+        ask_for_bluetooth(&service, direct_on);
+        let mut scan = service.scan();
+        let mut inner = state.0.lock().unwrap();
+        // Turned off, or started again, meanwhile.
+        if inner.scan_wanted && inner.scan.is_none() {
             inner.prober = Some(scan.prober());
             #[cfg(target_os = "android")]
             let lock = super::android::MulticastLock::acquire();

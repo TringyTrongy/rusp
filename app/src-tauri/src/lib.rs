@@ -332,6 +332,8 @@ struct Inner {
     /// Updates `devices` while the Send screen is open.
     scan: Option<tauri::async_runtime::JoinHandle<()>>,
     prober: Option<Prober>,
+    /// Whether the Send screen wants the scan running.
+    scan_wanted: bool,
     devices: Vec<Device>,
     /// The device the last nearby send went to, to send to again.
     target: Option<Device>,
@@ -1409,7 +1411,7 @@ fn save_settings(
     state: State<AppState>,
     settings: SettingsView,
 ) -> Result<(), String> {
-    let (saved, service, name, mode) = {
+    let (saved, service, name, mode, direct) = {
         let mut inner = state.0.lock().unwrap();
         let opt = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
         let mut new = Settings {
@@ -1440,11 +1442,18 @@ fn save_settings(
                 .map_err(|e| format!("Could not save settings: {e}")),
             None => Ok(()),
         };
-        (saved, inner.nearby.clone(), name, mode)
+        (
+            saved,
+            inner.nearby.clone(),
+            name,
+            mode,
+            nearby::direct_for(&inner),
+        )
     };
-    // Outside the lock: hiding says bye, and showing announces the new name.
+    // Outside the lock: hiding says bye, showing announces the new name, and
+    // both ask the slot whether the app is busy, which takes the lock.
     if let Some(service) = service {
-        service.set_direct(nearby::direct_for(&state.0.lock().unwrap()));
+        service.set_direct(direct);
         service.set_name(&name);
         if let Err(e) = service.set_mode(mode) {
             tracing::warn!("can't be visible to nearby devices: {e}");
