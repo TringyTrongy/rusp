@@ -5,7 +5,7 @@
 //! id hears others. Advertising needs an adapter that supports the
 //! peripheral role; one that doesn't still scans. No permission is needed.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusp_core::nearby::advert::COMPANY_ID;
@@ -13,10 +13,12 @@ use rusp_core::nearby::{Radio, RadioState};
 use rusp_core::{Error, Result};
 use tokio::sync::mpsc;
 use windows::Devices::Bluetooth::Advertisement::{
-    BluetoothLEAdvertisementPublisher, BluetoothLEAdvertisementReceivedEventArgs,
-    BluetoothLEAdvertisementWatcher, BluetoothLEManufacturerData, BluetoothLEScanningMode,
+    BluetoothLEAdvertisementPublisher, BluetoothLEAdvertisementPublisherStatus,
+    BluetoothLEAdvertisementPublisherStatusChangedEventArgs,
+    BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
+    BluetoothLEManufacturerData, BluetoothLEScanningMode,
 };
-use windows::Devices::Bluetooth::BluetoothAdapter;
+use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothError};
 use windows::Devices::Radios::RadioState as WinRadioState;
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, DataWriter};
@@ -38,6 +40,8 @@ struct Seen {
 pub(crate) struct WinRadio {
     seen: Mutex<Option<Seen>>,
     publisher: Mutex<Option<BluetoothLEAdvertisementPublisher>>,
+    /// Why Windows stopped the publisher, once it did.
+    stopped: Arc<Mutex<Option<String>>>,
     watcher: Mutex<Option<(BluetoothLEAdvertisementWatcher, i64)>>,
 }
 
@@ -46,6 +50,7 @@ pub(crate) fn radio() -> Option<WinRadio> {
     let r = WinRadio {
         seen: Mutex::default(),
         publisher: Mutex::default(),
+        stopped: Arc::default(),
         watcher: Mutex::default(),
     };
     (r.look().state != RadioState::Unavailable(NONE.into())).then_some(r)
@@ -92,6 +97,23 @@ fn adapter_state() -> Seen {
     })
 }
 
+/// Why Windows stopped advertising, for the log.
+fn aborted(e: BluetoothError) -> String {
+    match e {
+        BluetoothError::RadioNotAvailable => "Bluetooth is off".into(),
+        BluetoothError::DisabledByPolicy | BluetoothError::DisabledByUser => {
+            "Bluetooth advertising is turned off on this PC".into()
+        }
+        BluetoothError::NotSupported => "this PC's Bluetooth can't advertise".into(),
+        // Seen with a MediaTek adapter that reports it can advertise, with
+        // no other app advertising.
+        _ => format!(
+            "Windows stopped advertising (Bluetooth error {}); this PC's Bluetooth driver may not support it, or another app may be using it",
+            e.0
+        ),
+    }
+}
+
 fn failed(what: &str, e: windows::core::Error) -> Error {
     tracing::debug!("Bluetooth {what} failed: {e}");
     Error::Input(format!("Bluetooth {what} failed"))
@@ -104,6 +126,7 @@ impl Radio for WinRadio {
 
     fn advertise(&self, data: Option<Vec<u8>>) -> Result<()> {
         let mut publisher = self.publisher.lock().unwrap();
+        *self.stopped.lock().unwrap() = None;
         if let Some(p) = publisher.take() {
             let _ = p.Stop();
         }
@@ -125,12 +148,27 @@ impl Radio for WinRadio {
             w.WriteBytes(&data)?;
             md.SetData(&w.DetachBuffer()?)?;
             p.Advertisement()?.ManufacturerData()?.Append(&md)?;
+            let stopped = Arc::clone(&self.stopped);
+            p.StatusChanged(&TypedEventHandler::new(
+                move |_: Ref<BluetoothLEAdvertisementPublisher>,
+                      args: Ref<BluetoothLEAdvertisementPublisherStatusChangedEventArgs>| {
+                    let args = args.ok()?;
+                    if args.Status()? == BluetoothLEAdvertisementPublisherStatus::Aborted {
+                        *stopped.lock().unwrap() = Some(aborted(args.Error()?));
+                    }
+                    Ok(())
+                },
+            ))?;
             p.Start()?;
             Ok(p)
         })()
         .map_err(|e| failed("advertising", e))?;
         *publisher = Some(p);
         Ok(())
+    }
+
+    fn advert_stopped(&self) -> Option<String> {
+        self.stopped.lock().unwrap().take()
     }
 
     fn scan(&self, heard: mpsc::UnboundedSender<Vec<u8>>) -> Result<()> {

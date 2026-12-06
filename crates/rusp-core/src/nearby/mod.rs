@@ -539,6 +539,13 @@ impl NearbyService {
         bluetooth::refresh(self.shared());
     }
 
+    /// Why this device, though visible, can't be found over Bluetooth, such
+    /// as a PC whose adapter won't advertise. Devices on the same network
+    /// still find it.
+    pub fn bluetooth_problem(&self) -> Option<String> {
+        self.shared().bluetooth.as_ref()?.problem()
+    }
+
     /// Whether Bluetooth is in use; `None` without a radio.
     pub fn bluetooth(&self) -> Option<RadioState> {
         self.shared().bluetooth.as_ref().map(|bt| bt.radio_state())

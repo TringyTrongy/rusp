@@ -81,6 +81,10 @@ struct State {
     quiet_until: Option<Instant>,
     /// Why Bluetooth isn't working, once said.
     warned: bool,
+    /// When the advert last started.
+    advertised_at: Option<Instant>,
+    /// Why this device can't be found over Bluetooth now, for the user.
+    problem: Option<String>,
 }
 
 pub(crate) struct Bluetooth {
@@ -110,6 +114,11 @@ impl Bluetooth {
 
     fn direct(&self) -> Option<DirectHandle> {
         self.state.lock().unwrap().direct.clone()
+    }
+
+    /// Why this device can't be found over Bluetooth now, if it can't.
+    pub(crate) fn problem(&self) -> Option<String> {
+        self.state.lock().unwrap().problem.clone()
     }
 
     pub(crate) fn radio_state(&self) -> RadioState {
@@ -174,14 +183,35 @@ pub(crate) fn refresh(shared: &Arc<Shared>) {
     } else {
         None
     };
+    if st.advertised.is_some() {
+        match bt.radio.0.advert_stopped() {
+            Some(why) => {
+                if !st.warned {
+                    tracing::info!("can't advertise over Bluetooth: {why}");
+                    st.warned = true;
+                }
+                st.problem = Some(why);
+                st.advertised = None;
+            }
+            // Up for a while: whatever stopped it before is gone.
+            None if st.advertised_at.is_some_and(|t| t.elapsed() >= REFRESH) => {
+                st.problem = None;
+            }
+            None => {}
+        }
+    }
     if want_ad != st.advertised {
         match bt.radio.0.advertise(want_ad.clone()) {
-            Ok(()) => st.advertised = want_ad,
+            Ok(()) => {
+                st.advertised = want_ad;
+                st.advertised_at = Some(Instant::now());
+            }
             Err(e) => {
                 if !st.warned {
                     tracing::info!("can't advertise over Bluetooth: {e}");
                     st.warned = true;
                 }
+                st.problem = Some(e.to_string());
                 st.advertised = None;
             }
         }

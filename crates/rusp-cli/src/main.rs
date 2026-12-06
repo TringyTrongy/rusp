@@ -1050,6 +1050,18 @@ async fn receive_nearby(
         service.name(),
         service.fingerprint()
     );
+    {
+        // Said once the advert had time to fail.
+        let service = service.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            if let Some(why) = service.bluetooth_problem() {
+                eprintln!(
+                    "Devices that share no network with this one can't find it over Bluetooth: {why}."
+                );
+            }
+        });
+    }
     if settings.nearby == NearbyMode::Known {
         eprintln!(
             "Only devices you remembered can send (`rusp config --nearby everyone` lets anyone ask)."

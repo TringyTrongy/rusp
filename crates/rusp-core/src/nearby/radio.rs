@@ -28,6 +28,12 @@ pub trait Radio: Send + Sync {
     /// `None` stops advertising.
     fn advertise(&self, data: Option<Vec<u8>>) -> Result<()>;
 
+    /// Why the system stopped the advert [`advertise`](Self::advertise)
+    /// started, if it did: it is then advertised again on the next refresh.
+    fn advert_stopped(&self) -> Option<String> {
+        None
+    }
+
     /// Hear adverts into `heard` until [`stop_scan`](Self::stop_scan), or
     /// until `heard` is closed.
     fn scan(&self, heard: mpsc::UnboundedSender<Vec<u8>>) -> Result<()>;
