@@ -44,6 +44,15 @@ const STATE_FOR: Duration = Duration::from_secs(5);
 /// A publisher that failed isn't tried again sooner, and one tried again is
 /// trusted after advertising that long.
 const RETRY_PUBLISHER: Duration = Duration::from_secs(60);
+/// Set to anything, the PC acts as if it can't advertise, so the writes
+/// carry the advert: a way to test them on a PC whose adapter advertises.
+const NO_ADVERT_VAR: &str = "RUSP_NO_BLE_ADVERT";
+
+/// Whether [`NO_ADVERT_VAR`] is set.
+fn advert_turned_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os(NO_ADVERT_VAR).is_some())
+}
 
 /// What the adapter can do, as last looked at.
 #[derive(Clone)]
@@ -201,7 +210,7 @@ fn adapter_state() -> Seen {
             } else {
                 RadioState::Unavailable(OFF.into())
             },
-            advertises: adapter.IsPeripheralRoleSupported()?,
+            advertises: adapter.IsPeripheralRoleSupported()? && !advert_turned_off(),
             at,
         })
     })();
@@ -272,7 +281,11 @@ impl Radio for WinRadio {
         }
         self.writes.set(Some(data.clone()));
         if !seen.advertises {
-            return self.fall_back("this PC's Bluetooth can't advertise".into());
+            return self.fall_back(if advert_turned_off() {
+                format!("{NO_ADVERT_VAR} is set")
+            } else {
+                "this PC's Bluetooth can't advertise".into()
+            });
         }
         if wait {
             return Ok(());
