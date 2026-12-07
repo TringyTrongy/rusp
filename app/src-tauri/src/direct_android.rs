@@ -331,11 +331,12 @@ enum Prompted {
     Ignored,
 }
 
-/// Ask for what `need` takes, unless it's granted. The prompt asks for
-/// everything Rusp needs that isn't granted yet, so one prompt does.
+/// Ask for what `need` takes, and what it can do more with, unless they're
+/// granted. The prompt asks for everything Rusp needs that isn't granted
+/// yet, so one prompt does. The answer is about what `need` takes.
 pub(crate) async fn request(need: Need) -> Perm {
     let has = || with_env("permission", |env, ctx| granted(env, ctx, need)) == Some(true);
-    if has() {
+    if has() && !extras_missing(need) {
         return Perm::Granted;
     }
     let mut prompted = {
@@ -1057,6 +1058,37 @@ fn permissions(env: &mut JNIEnv, need: Need) -> jni::errors::Result<&'static [&'
     })
 }
 
+/// What `need` can do more with, asked along with what it takes but not
+/// needed to use it. Bluetooth connects from Android 12 for the GATT server
+/// a PC that can't advertise writes to, in the same Nearby devices group;
+/// before, installing grants it.
+fn extras(env: &mut JNIEnv, need: Need) -> jni::errors::Result<&'static [&'static str]> {
+    let sdk = sdk(env)?;
+    Ok(match need {
+        Need::Bluetooth if sdk >= 31 => &["android.permission.BLUETOOTH_CONNECT"],
+        _ => &[],
+    })
+}
+
+/// Whether the extras `need` can do more with are granted.
+pub(crate) fn extras_granted(
+    env: &mut JNIEnv,
+    ctx: &JObject,
+    need: Need,
+) -> jni::errors::Result<bool> {
+    for p in extras(env, need)? {
+        if !has(env, ctx, p)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether something `need` can do more with isn't granted.
+pub(crate) fn extras_missing(need: Need) -> bool {
+    with_env("permission", |env, ctx| extras_granted(env, ctx, need)) == Some(false)
+}
+
 fn has(env: &mut JNIEnv, ctx: &JObject, permission: &str) -> jni::errors::Result<bool> {
     let permission = env.new_string(permission)?;
     let state = env
@@ -1115,8 +1147,9 @@ fn show_prompt(env: &mut JNIEnv, activity: &JObject) -> jni::errors::Result<Opti
     }
     let mut missing: Vec<&str> = Vec::new();
     for need in [Need::WifiDirect, Need::Bluetooth] {
-        for p in permissions(env, need)? {
-            if !missing.contains(p) && !has(env, activity, p)? {
+        let wanted = [permissions(env, need)?, extras(env, need)?];
+        for &p in wanted.iter().flat_map(|w| w.iter()) {
+            if !missing.contains(&p) && !has(env, activity, p)? {
                 missing.push(p);
             }
         }

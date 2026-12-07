@@ -24,6 +24,12 @@
 //! asks it to bring one up and answer with a `JOIN` to `from`. The network's
 //! name and passphrase come from the seed ([`seed_credentials`]).
 //!
+//! Some PCs' Bluetooth can scan but not advertise. Such a PC hands its
+//! advert to the devices it hears instead: it writes the same bytes to the
+//! [`GATT_ADVERT`] characteristic of their [`GATT_SERVICE`], which phones
+//! run while they use the radio, and a write counts as an advert heard
+//! ([`accept_write`]).
+//!
 //! Like presence packets, adverts are never trusted: anyone nearby can send
 //! them. They only lead to a network on which the device still proves its
 //! key in the handshake, and the user still sees the check number.
@@ -43,6 +49,22 @@ const VERSION: u8 = 1;
 pub const MAX_ADVERT: usize = 24;
 /// The most of a name an advert carries.
 const NAME_BYTES: usize = 15;
+/// The GATT service that takes adverts written to it, for a device nearby
+/// that can't advertise: `ed53af90-7bad-4ec6-bd1d-68bf0169eb48`.
+pub const GATT_SERVICE: u128 = 0xed53af90_7bad_4ec6_bd1d_68bf0169eb48;
+/// The service's one characteristic, `03877541-12c5-45e9-b0e4-be9e5b95269d`:
+/// each write to it is an advert.
+pub const GATT_ADVERT: u128 = 0x03877541_12c5_45e9_b0e4_be9e5b95269d;
+/// The most a write may hold to be taken: an advert, with room to spare
+/// for a later version's.
+const MAX_WRITTEN: usize = MAX_ADVERT + 8;
+
+/// Whether bytes written to [`GATT_ADVERT`] are taken as an advert heard:
+/// not much longer than one, and starting with [`MAGIC`]. Anything else is
+/// dropped; what is taken is still decoded strictly, like any advert.
+pub fn accept_write(b: &[u8]) -> bool {
+    b.len() <= MAX_WRITTEN && b.starts_with(&MAGIC)
+}
 
 /// A device's short id over Bluetooth: the start of its presence instance.
 pub type Tag = [u8; 4];
@@ -391,6 +413,29 @@ mod tests {
         assert!(Advert::decode(&unknown_kind).is_none());
         assert!(Advert::decode(&[0xff; 30]).is_none());
         assert!(Advert::decode(b"RB\x10\x01\x02\x03\x04\x01\x00\xff").is_none());
+    }
+
+    #[test]
+    fn only_writes_that_may_be_adverts_are_taken() {
+        let presence = Advert::Presence {
+            tag: [1, 2, 3, 4],
+            platform: Platform::Windows,
+            caps: Caps::default(),
+            name: "DESKTOP-ABCDEFG".into(),
+        }
+        .encode();
+        assert!(accept_write(&presence));
+        assert!(accept_write(b"RB"), "short, but decoding drops it");
+        assert!(accept_write(&[b'R', b'B', 0x20, 0, 0]), "a later version");
+        let mut longest = b"RB".to_vec();
+        longest.resize(MAX_WRITTEN, 0);
+        assert!(accept_write(&longest));
+        longest.push(0);
+        assert!(!accept_write(&longest), "too long");
+        assert!(!accept_write(b""));
+        assert!(!accept_write(b"R"));
+        assert!(!accept_write(b"XB\x10\x01\x02\x03\x04"), "wrong magic");
+        assert_ne!(GATT_SERVICE, GATT_ADVERT);
     }
 
     #[test]

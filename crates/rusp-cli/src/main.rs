@@ -236,6 +236,13 @@ fn rewrite_args(mut args: Vec<String>) -> Vec<String> {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse_from(rewrite_args(std::env::args().collect()));
+    // RUST_LOG shows what a command does, on stderr; the relay logs anyway.
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
     if let Err(e) = run(cli).await {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -1059,6 +1066,10 @@ async fn receive_nearby(
                 eprintln!(
                     "Devices that share no network with this one can't find it over Bluetooth: {why}."
                 );
+            } else if let Some(why) = service.bluetooth_limited() {
+                eprintln!(
+                    "Of the devices that share no network with this one, only phones running Rusp can find it over Bluetooth: {why}."
+                );
             }
         });
     }
@@ -1295,11 +1306,11 @@ fn prompt_within(question: &str, secs: u32) -> Option<String> {
 }
 
 async fn relay(listen: Vec<String>, cfg: RelayConfig) -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
-        .init();
+        .try_init();
     let protected = cfg.password.is_some();
     let relay = Relay::bind(&listen, cfg)
         .await

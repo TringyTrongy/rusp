@@ -2,32 +2,48 @@
 //!
 //! A `BluetoothLEAdvertisementPublisher` advertises the manufacturer data,
 //! and a passive `BluetoothLEAdvertisementWatcher` filtered on the company
-//! id hears others. Advertising needs an adapter that supports the
-//! peripheral role; one that doesn't still scans. No permission is needed.
+//! id hears others. No permission is needed.
+//!
+//! Advertising needs an adapter that supports the peripheral role, and
+//! Windows aborts every advert on some that claim to (a MediaTek MT7922).
+//! Once the publisher fails, the advert is written to the phones running
+//! Rusp that the watcher hears instead ([`write`]): only they find the PC
+//! then, which [`Radio::advert_limited`] says. The publisher is tried again
+//! every [`RETRY_PUBLISHER`] while the writes go on, and once one has
+//! advertised that long the writes stop. An advert Windows stops because
+//! Bluetooth or advertising is turned off isn't written: it is advertised
+//! again once it can be, as [`Radio::advert_stopped`] has it.
+
+mod write;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusp_core::nearby::advert::COMPANY_ID;
+use rusp_core::nearby::advert::{COMPANY_ID, MAGIC};
 use rusp_core::nearby::{Radio, RadioState};
 use rusp_core::{Error, Result};
 use tokio::sync::mpsc;
 use windows::Devices::Bluetooth::Advertisement::{
     BluetoothLEAdvertisementPublisher, BluetoothLEAdvertisementPublisherStatus,
     BluetoothLEAdvertisementPublisherStatusChangedEventArgs,
-    BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
-    BluetoothLEManufacturerData, BluetoothLEScanningMode,
+    BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementType,
+    BluetoothLEAdvertisementWatcher, BluetoothLEManufacturerData, BluetoothLEScanningMode,
 };
-use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothError};
+use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothAddressType, BluetoothError};
 use windows::Devices::Radios::RadioState as WinRadioState;
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, DataWriter};
 use windows::core::Ref;
 
+use self::write::Writes;
+
 const OFF: &str = "Bluetooth is off";
 const NONE: &str = "This PC has no Bluetooth LE";
 /// How long a look at the adapter is trusted.
 const STATE_FOR: Duration = Duration::from_secs(5);
+/// A publisher that failed isn't tried again sooner, and one tried again is
+/// trusted after advertising that long.
+const RETRY_PUBLISHER: Duration = Duration::from_secs(60);
 
 /// What the adapter can do, as last looked at.
 #[derive(Clone)]
@@ -40,8 +56,8 @@ struct Seen {
 pub(crate) struct WinRadio {
     seen: Mutex<Option<Seen>>,
     publisher: Mutex<Option<BluetoothLEAdvertisementPublisher>>,
-    /// Why Windows stopped the publisher, once it did.
-    stopped: Arc<Mutex<Option<String>>>,
+    /// Hands the advert to the phones heard, once the publisher failed.
+    writes: Arc<Writes>,
     watcher: Mutex<Option<(BluetoothLEAdvertisementWatcher, i64)>>,
 }
 
@@ -50,7 +66,7 @@ pub(crate) fn radio() -> Option<WinRadio> {
     let r = WinRadio {
         seen: Mutex::default(),
         publisher: Mutex::default(),
-        stopped: Arc::default(),
+        writes: Writes::new(),
         watcher: Mutex::default(),
     };
     (r.look().state != RadioState::Unavailable(NONE.into())).then_some(r)
@@ -65,6 +81,105 @@ impl WinRadio {
         let fresh = adapter_state();
         *seen = Some(fresh.clone());
         fresh
+    }
+
+    /// Look at the adapter now, whatever was seen before.
+    fn look_again(&self) -> Seen {
+        self.seen.lock().unwrap().take();
+        self.look()
+    }
+
+    /// Start publisher number `n` advertising `data`. Windows may still
+    /// abort it, which falls back to the writes.
+    fn publish(
+        &self,
+        data: &[u8],
+        n: u64,
+    ) -> windows::core::Result<BluetoothLEAdvertisementPublisher> {
+        let p = BluetoothLEAdvertisementPublisher::new()?;
+        let md = BluetoothLEManufacturerData::new()?;
+        md.SetCompanyId(COMPANY_ID)?;
+        let w = DataWriter::new()?;
+        w.WriteBytes(data)?;
+        md.SetData(&w.DetachBuffer()?)?;
+        p.Advertisement()?.ManufacturerData()?.Append(&md)?;
+        let writes = Arc::clone(&self.writes);
+        p.StatusChanged(&TypedEventHandler::new(
+            move |_: Ref<BluetoothLEAdvertisementPublisher>,
+                  args: Ref<BluetoothLEAdvertisementPublisherStatusChangedEventArgs>| {
+                let args = args.ok()?;
+                match args.Status()? {
+                    BluetoothLEAdvertisementPublisherStatus::Started => writes.advertising(n),
+                    BluetoothLEAdvertisementPublisherStatus::Aborted => {
+                        let e = args.Error()?;
+                        if turned_off(e) {
+                            writes.turned_off(n, aborted(e));
+                        } else {
+                            writes.fall_back(Some(n), aborted(e));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+        ))?;
+        p.Start()?;
+        Ok(p)
+    }
+
+    /// Start publisher `n` advertising `data`, in place of `publisher`.
+    /// If it can't, the writes carry the advert, unless Bluetooth was
+    /// turned off meanwhile.
+    fn start(
+        &self,
+        publisher: &mut Option<BluetoothLEAdvertisementPublisher>,
+        data: &[u8],
+        n: u64,
+    ) -> Result<()> {
+        match self.publish(data, n) {
+            Ok(p) => {
+                *publisher = Some(p);
+                Ok(())
+            }
+            Err(e) => {
+                tracing::debug!("Bluetooth advertising failed: {e}");
+                if self.look_again().state != RadioState::Ready {
+                    self.writes.set(None);
+                    return Err(Error::Input(OFF.into()));
+                }
+                self.fall_back("Windows couldn't start advertising".into())
+            }
+        }
+    }
+
+    /// The publisher can't advertise, for `why`: the writes carry the
+    /// advert from now on, unless they can't run either.
+    fn fall_back(&self, why: String) -> Result<()> {
+        if self.writes.fall_back(None, why.clone()) {
+            Ok(())
+        } else {
+            Err(Error::Input(why))
+        }
+    }
+
+    /// While the writes carry the advert, try the publisher again once it
+    /// is due: whatever stopped it may have passed, and the advert may not
+    /// change for a long while.
+    fn retry(&self) {
+        let mut publisher = self.publisher.lock().unwrap();
+        let Some(data) = self.writes.retry(RETRY_PUBLISHER, Instant::now()) else {
+            return;
+        };
+        let seen = self.look();
+        if seen.state != RadioState::Ready || !seen.advertises {
+            return;
+        }
+        if let Some(p) = publisher.take() {
+            let _ = p.Stop();
+        }
+        tracing::debug!("trying to advertise over Bluetooth again");
+        let n = self.writes.publisher();
+        let _ = self.start(&mut publisher, &data, n);
     }
 }
 
@@ -97,7 +212,18 @@ fn adapter_state() -> Seen {
     })
 }
 
-/// Why Windows stopped advertising, for the log.
+/// Whether Windows stopped the advert because Bluetooth or advertising is
+/// turned off, rather than because the adapter can't advertise.
+fn turned_off(e: BluetoothError) -> bool {
+    matches!(
+        e,
+        BluetoothError::RadioNotAvailable
+            | BluetoothError::DisabledByPolicy
+            | BluetoothError::DisabledByUser
+    )
+}
+
+/// Why Windows stopped advertising, for the log and the user.
 fn aborted(e: BluetoothError) -> String {
     match e {
         BluetoothError::RadioNotAvailable => "Bluetooth is off".into(),
@@ -126,49 +252,42 @@ impl Radio for WinRadio {
 
     fn advertise(&self, data: Option<Vec<u8>>) -> Result<()> {
         let mut publisher = self.publisher.lock().unwrap();
-        *self.stopped.lock().unwrap() = None;
+        // Unless the one going advertises, a publisher that failed lately
+        // would most likely fail again: the writes carry the advert, and
+        // the publisher is tried again once due.
+        let wait = self.writes.failed_within(RETRY_PUBLISHER);
         if let Some(p) = publisher.take() {
             let _ = p.Stop();
         }
+        // What the one stopped says from now on doesn't count.
+        let n = self.writes.publisher();
         let Some(data) = data else {
+            self.writes.set(None);
             return Ok(());
         };
         let seen = self.look();
         if seen.state != RadioState::Ready {
+            self.writes.set(None);
             return Err(Error::Input(OFF.into()));
         }
+        self.writes.set(Some(data.clone()));
         if !seen.advertises {
-            return Err(Error::Input("This PC's Bluetooth can't advertise".into()));
+            return self.fall_back("this PC's Bluetooth can't advertise".into());
         }
-        let p = (|| -> windows::core::Result<BluetoothLEAdvertisementPublisher> {
-            let p = BluetoothLEAdvertisementPublisher::new()?;
-            let md = BluetoothLEManufacturerData::new()?;
-            md.SetCompanyId(COMPANY_ID)?;
-            let w = DataWriter::new()?;
-            w.WriteBytes(&data)?;
-            md.SetData(&w.DetachBuffer()?)?;
-            p.Advertisement()?.ManufacturerData()?.Append(&md)?;
-            let stopped = Arc::clone(&self.stopped);
-            p.StatusChanged(&TypedEventHandler::new(
-                move |_: Ref<BluetoothLEAdvertisementPublisher>,
-                      args: Ref<BluetoothLEAdvertisementPublisherStatusChangedEventArgs>| {
-                    let args = args.ok()?;
-                    if args.Status()? == BluetoothLEAdvertisementPublisherStatus::Aborted {
-                        *stopped.lock().unwrap() = Some(aborted(args.Error()?));
-                    }
-                    Ok(())
-                },
-            ))?;
-            p.Start()?;
-            Ok(p)
-        })()
-        .map_err(|e| failed("advertising", e))?;
-        *publisher = Some(p);
-        Ok(())
+        if wait {
+            return Ok(());
+        }
+        self.start(&mut publisher, &data, n)
     }
 
     fn advert_stopped(&self) -> Option<String> {
-        self.stopped.lock().unwrap().take()
+        // Asked on each refresh while advertising.
+        self.retry();
+        self.writes.stopped()
+    }
+
+    fn advert_limited(&self) -> Option<String> {
+        self.writes.limited()
     }
 
     fn scan(&self, heard: mpsc::UnboundedSender<Vec<u8>>) -> Result<()> {
@@ -176,6 +295,7 @@ impl Radio for WinRadio {
         if self.look().state != RadioState::Ready {
             return Err(Error::Input(OFF.into()));
         }
+        let writes = Arc::clone(&self.writes);
         let started = (|| -> windows::core::Result<(BluetoothLEAdvertisementWatcher, i64)> {
             let w = BluetoothLEAdvertisementWatcher::new()?;
             w.SetScanningMode(BluetoothLEScanningMode::Passive)?;
@@ -188,12 +308,22 @@ impl Radio for WinRadio {
             let token = w.Received(&TypedEventHandler::new(
                 move |_: Ref<BluetoothLEAdvertisementWatcher>,
                       args: Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
-                    let ad = args.ok()?.Advertisement()?;
+                    let args = args.ok()?;
+                    let ad = args.Advertisement()?;
+                    let mut rusp = false;
                     for md in ad.GetManufacturerDataByCompanyId(COMPANY_ID)? {
                         let buf = md.Data()?;
                         let mut bytes = vec![0u8; buf.Length()? as usize];
                         DataReader::FromBuffer(&buf)?.ReadBytes(&mut bytes)?;
-                        let _ = heard.send(bytes);
+                        if bytes.starts_with(&MAGIC) {
+                            rusp = true;
+                            let _ = heard.send(bytes);
+                        }
+                    }
+                    // A phone running Rusp, which takes the advert written
+                    // to it while this PC can't advertise.
+                    if rusp && connectable(args) {
+                        writes.heard(args.BluetoothAddress()?, random(args));
                     }
                     Ok(())
                 },
@@ -214,10 +344,33 @@ impl Radio for WinRadio {
     }
 }
 
+/// Whether an advert heard can be connected to: phones running Rusp
+/// advertise so, PCs and older versions don't.
+fn connectable(args: &BluetoothLEAdvertisementReceivedEventArgs) -> bool {
+    args.IsConnectable()
+        .or_else(|_| {
+            args.AdvertisementType().map(|t| {
+                t == BluetoothLEAdvertisementType::ConnectableUndirected
+                    || t == BluetoothLEAdvertisementType::ConnectableDirected
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Whether the advert came from a random address, if Windows says.
+fn random(args: &BluetoothLEAdvertisementReceivedEventArgs) -> Option<bool> {
+    match args.BluetoothAddressType().ok()? {
+        BluetoothAddressType::Public => Some(false),
+        BluetoothAddressType::Random => Some(true),
+        _ => None,
+    }
+}
+
 impl Drop for WinRadio {
     fn drop(&mut self) {
         let _ = self.advertise(None);
         self.stop_scan();
+        self.writes.quit();
     }
 }
 
@@ -246,6 +399,9 @@ mod tests {
             }
         }
         println!("heard {n} adverts under the company id");
+        // A PC that can't advertise writes to the phones running Rusp heard.
+        println!("limited: {:?}", r.advert_limited());
+        println!("stopped: {:?}", r.advert_stopped());
         r.stop_scan();
         println!("stop advertising: {:?}", r.advertise(None));
     }

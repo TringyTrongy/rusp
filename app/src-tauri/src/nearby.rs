@@ -172,13 +172,27 @@ pub(crate) fn direct_for(inner: &super::Inner) -> Option<rusp_core::direct::Dire
 
 /// Ask once per run for what Bluetooth needs, when it is the only thing
 /// missing and "Direct connection" is on: without it, devices that share no
-/// network don't show up.
+/// network don't show up. On Android, Bluetooth that works may still lack
+/// the connect permission, which PCs that can't advertise need: that is
+/// asked for the same way.
 fn ask_for_bluetooth(service: &NearbyService, direct_on: bool) {
     use rusp_core::direct::Perm;
     use rusp_core::nearby::RadioState;
     use std::sync::atomic::{AtomicBool, Ordering};
     static ASKED: AtomicBool = AtomicBool::new(false);
-    if !direct_on || service.bluetooth() != Some(RadioState::Permission(Perm::Askable)) {
+    if !direct_on {
+        return;
+    }
+    let missing = match service.bluetooth() {
+        Some(RadioState::Permission(Perm::Askable)) => true,
+        #[cfg(target_os = "android")]
+        Some(RadioState::Ready) => {
+            use crate::direct_android::{Need, extras_missing};
+            extras_missing(Need::Bluetooth)
+        }
+        _ => false,
+    };
+    if !missing {
         return;
     }
     if ASKED.swap(true, Ordering::Relaxed) {

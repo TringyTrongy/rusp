@@ -121,6 +121,12 @@ impl Bluetooth {
         self.state.lock().unwrap().problem.clone()
     }
 
+    /// Why only some devices can find this one over Bluetooth now, if so.
+    pub(crate) fn limited(&self) -> Option<String> {
+        let advertising = self.state.lock().unwrap().advertised.is_some();
+        advertising.then(|| self.radio.0.advert_limited()).flatten()
+    }
+
     pub(crate) fn radio_state(&self) -> RadioState {
         self.radio.0.state()
     }
@@ -858,6 +864,9 @@ mod tests {
     struct Pretend {
         advert: Mutex<Option<Vec<u8>>>,
         heard: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+        /// Why only some devices hear the advert, like a PC that writes it
+        /// to the phones it hears.
+        limited: Mutex<Option<String>>,
     }
 
     struct PretendRadio(Arc<Pretend>);
@@ -869,6 +878,9 @@ mod tests {
         fn advertise(&self, data: Option<Vec<u8>>) -> Result<()> {
             *self.0.advert.lock().unwrap() = data;
             Ok(())
+        }
+        fn advert_limited(&self) -> Option<String> {
+            self.0.limited.lock().unwrap().clone()
         }
         fn scan(&self, heard: mpsc::UnboundedSender<Vec<u8>>) -> Result<()> {
             *self.0.heard.lock().unwrap() = Some(heard);
@@ -1080,5 +1092,21 @@ mod tests {
         // Hidden again: its advert goes, and so does it, once not heard for a while.
         b.svc.set_visible(false).unwrap();
         assert!(air.0.lock().unwrap()[1].advert.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_advert_only_some_devices_hear_is_no_problem_but_said() {
+        let air = Arc::new(Air::default());
+        let a = node(&air, port(), "Alice", fast());
+        *air.0.lock().unwrap()[0].limited.lock().unwrap() = Some("can't advertise".into());
+        assert_eq!(a.svc.bluetooth_limited(), None, "nothing advertised");
+        a.svc.set_visible(true).unwrap();
+        assert_eq!(
+            a.svc.bluetooth_limited().as_deref(),
+            Some("can't advertise")
+        );
+        assert_eq!(a.svc.bluetooth_problem(), None);
+        a.svc.set_visible(false).unwrap();
+        assert_eq!(a.svc.bluetooth_limited(), None, "hidden");
     }
 }

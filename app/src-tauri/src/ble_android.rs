@@ -1,25 +1,36 @@
 //! Android: Nearby's Bluetooth LE radio.
 //!
 //! Adverts go out through the adapter's `BluetoothLeAdvertiser`,
-//! non-connectable and at balanced power, with the data as manufacturer data
+//! connectable and at balanced power, with the data as manufacturer data
 //! and nothing else. The `BluetoothLeScanner` scans with a filter on the
 //! company id and the data's magic, which also keeps it scanning while the
 //! screen is off. Both answer through the small callback classes in
 //! `DirectLink.kt`, which hand what they hear to
 //! [`Java_dev_rusp_app_DirectLink_onHeard`].
 //!
+//! Some PCs' Bluetooth scans but can't advertise. Such a PC connects to the
+//! phones it hears instead, which is what the adverts are connectable for,
+//! and writes its advert to the [`GATT_ADVERT`] characteristic of the
+//! [`GATT_SERVICE`] the phone runs while it scans or advertises. `BleGatt`
+//! in `DirectLink.kt` answers the writes and hands each to
+//! [`Java_dev_rusp_app_DirectLink_onWritten`], which passes it on like an
+//! advert heard.
+//!
 //! Android 12 and up need the Bluetooth scan and advertise permissions, in
 //! the same Nearby devices group as Wi-Fi Direct's, so one prompt asks for
-//! both (see [`direct_android::request`]). Before that, scanning needs fine
-//! location, which direct links ask for too.
+//! all of them (see [`direct_android::request`]). The GATT server also
+//! needs the connect permission, asked in the same prompt; without it the
+//! radio still works, and only PCs that advertise find the phone. Before
+//! Android 12, scanning needs fine location, which direct links ask for too.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JValue};
-use jni::sys::jint;
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong};
 use rusp_core::direct::{BoxFut, Perm};
-use rusp_core::nearby::advert::{COMPANY_ID, MAGIC};
+use rusp_core::nearby::advert::{self, COMPANY_ID, GATT_ADVERT, GATT_SERVICE, MAGIC};
 use rusp_core::nearby::{Radio, RadioHandle, RadioState};
 use rusp_core::{Error, Result};
 use tokio::sync::mpsc;
@@ -33,6 +44,8 @@ const SCANNER: &str = "()Landroid/bluetooth/le/BluetoothLeScanner;";
 
 /// Where heard adverts go while scanning.
 static HEARD: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> = Mutex::new(None);
+/// A write reached the GATT server, once logged.
+static WRITTEN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct Running {
@@ -40,6 +53,9 @@ struct Running {
     advert: Option<GlobalRef>,
     /// The `BleScan` callback of the scan running.
     scan: Option<GlobalRef>,
+    /// The `BluetoothGattServer` taking written adverts, while the radio is
+    /// in use.
+    gatt: Option<GlobalRef>,
 }
 
 pub(crate) struct AndroidRadio(Mutex<Running>);
@@ -132,7 +148,8 @@ impl AndroidRadio {
                 ("setAdvertiseMode", "I", &[JValue::Int(1)]),
                 // ADVERTISE_TX_POWER_MEDIUM
                 ("setTxPowerLevel", "I", &[JValue::Int(2)]),
-                ("setConnectable", "Z", &[JValue::Bool(0)]),
+                // For a PC that can't advertise, to write its advert.
+                ("setConnectable", "Z", &[JValue::Bool(1)]),
                 ("setTimeout", "I", &[JValue::Int(0)]),
             ],
         )?;
@@ -236,6 +253,140 @@ impl AndroidRadio {
         self.0.lock().unwrap().scan = Some(env.new_global_ref(&cb)?);
         Ok(true)
     }
+
+    /// Run the GATT server while the radio scans or advertises, and close
+    /// it once it does neither. It needs the connect permission, which
+    /// scanning and advertising don't: without it, only PCs that advertise
+    /// find the phone.
+    fn serve(&self, env: &mut JNIEnv, ctx: &JObject) -> jni::errors::Result<()> {
+        let mut running = self.0.lock().unwrap();
+        let wanted = running.advert.is_some() || running.scan.is_some();
+        if wanted
+            && running.gatt.is_none()
+            && direct_android::extras_granted(env, ctx, Need::Bluetooth)?
+        {
+            running.gatt = open_gatt(env, ctx)?;
+            if running.gatt.is_some() {
+                tracing::debug!("Bluetooth GATT server open, for PCs that can't advertise");
+            }
+        } else if !wanted && let Some(server) = running.gatt.take() {
+            close_gatt(env, &server)?;
+            tracing::debug!("Bluetooth GATT server closed");
+        }
+        Ok(())
+    }
+
+    /// Bring the GATT server in line with the scan and the advert. Its
+    /// failing leaves them be.
+    fn sync_gatt(&self) {
+        with_env("Bluetooth GATT server", |env, ctx| self.serve(env, ctx));
+    }
+}
+
+/// `new UUID(…)` for `uuid`.
+fn java_uuid<'a>(env: &mut JNIEnv<'a>, uuid: u128) -> jni::errors::Result<JObject<'a>> {
+    let most = (uuid >> 64) as u64 as jlong;
+    let least = uuid as u64 as jlong;
+    env.new_object(
+        "java/util/UUID",
+        "(JJ)V",
+        &[JValue::Long(most), JValue::Long(least)],
+    )
+}
+
+/// Open a GATT server with the rusp service on it, answered by a `BleGatt`.
+/// `None` while Bluetooth is off.
+fn open_gatt(env: &mut JNIEnv, ctx: &JObject) -> jni::errors::Result<Option<GlobalRef>> {
+    let manager = system_service(env, ctx, "bluetooth")?;
+    if manager.is_null() {
+        return Ok(None);
+    }
+    let characteristic = java_uuid(env, GATT_ADVERT)?;
+    let class = load(env, ctx, "BleGatt")?;
+    let class = JClass::from(env.new_local_ref(class.as_obj())?);
+    let cb = env.new_object(
+        class,
+        "(Ljava/util/UUID;)V",
+        &[JValue::Object(&characteristic)],
+    )?;
+    let server = env
+        .call_method(
+            &manager,
+            "openGattServer",
+            "(Landroid/content/Context;Landroid/bluetooth/BluetoothGattServerCallback;)Landroid/bluetooth/BluetoothGattServer;",
+            &[JValue::Object(ctx), JValue::Object(&cb)],
+        )?
+        .l()?;
+    if server.is_null() {
+        return Ok(None);
+    }
+    let server = env.new_global_ref(server)?;
+    match add_service(env, &cb, &server, &characteristic) {
+        Ok(true) => Ok(Some(server)),
+        Ok(false) => {
+            close_gatt(env, &server)?;
+            Ok(None)
+        }
+        Err(e) => {
+            // Closed even so, with the exception out of the way.
+            let _ = env.exception_clear();
+            let _ = close_gatt(env, &server);
+            Err(e)
+        }
+    }
+}
+
+/// Hand `server` to its callback `cb`, and add the rusp service with its
+/// one characteristic, which takes writes with a response. False if the
+/// server turned it down.
+fn add_service(
+    env: &mut JNIEnv,
+    cb: &JObject,
+    server: &GlobalRef,
+    characteristic: &JObject,
+) -> jni::errors::Result<bool> {
+    env.call_method(
+        cb,
+        "setServer",
+        "(Landroid/bluetooth/BluetoothGattServer;)V",
+        &[JValue::Object(server.as_obj())],
+    )?;
+    let uuid = java_uuid(env, GATT_SERVICE)?;
+    let service = env.new_object(
+        "android/bluetooth/BluetoothGattService",
+        "(Ljava/util/UUID;I)V",
+        // SERVICE_TYPE_PRIMARY
+        &[JValue::Object(&uuid), JValue::Int(0)],
+    )?;
+    let advert = env.new_object(
+        "android/bluetooth/BluetoothGattCharacteristic",
+        "(Ljava/util/UUID;II)V",
+        &[
+            JValue::Object(characteristic),
+            // PROPERTY_WRITE
+            JValue::Int(0x08),
+            // PERMISSION_WRITE
+            JValue::Int(0x10),
+        ],
+    )?;
+    env.call_method(
+        &service,
+        "addCharacteristic",
+        "(Landroid/bluetooth/BluetoothGattCharacteristic;)Z",
+        &[JValue::Object(&advert)],
+    )?;
+    env.call_method(
+        server.as_obj(),
+        "addService",
+        "(Landroid/bluetooth/BluetoothGattService;)Z",
+        &[JValue::Object(&service)],
+    )?
+    .z()
+}
+
+fn close_gatt(env: &mut JNIEnv, server: &GlobalRef) -> jni::errors::Result<()> {
+    env.call_method(server.as_obj(), "close", "()V", &[])?;
+    Ok(())
 }
 
 impl Radio for AndroidRadio {
@@ -264,6 +415,7 @@ impl Radio for AndroidRadio {
                 None => Ok(true),
             }
         });
+        self.sync_gatt();
         match started {
             Some(true) => Ok(()),
             Some(false) => Err(Error::Input(
@@ -279,6 +431,7 @@ impl Radio for AndroidRadio {
             self.stop_scanning(env, ctx)?;
             self.start_scanning(env, ctx)
         });
+        self.sync_gatt();
         match started {
             Some(true) => Ok(()),
             Some(false) => Err(Error::Input(OFF.into())),
@@ -288,11 +441,17 @@ impl Radio for AndroidRadio {
 
     fn stop_scan(&self) {
         with_env("Bluetooth scan", |env, ctx| self.stop_scanning(env, ctx));
+        self.sync_gatt();
         *HEARD.lock().unwrap() = None;
     }
 
     fn request_permission(&self) -> BoxFut<'_, Perm> {
-        Box::pin(direct_android::request(Need::Bluetooth))
+        Box::pin(async move {
+            let perm = direct_android::request(Need::Bluetooth).await;
+            // Connecting may be granted now: the GATT server can open.
+            self.sync_gatt();
+            perm
+        })
     }
 }
 
@@ -309,6 +468,30 @@ pub extern "system" fn Java_dev_rusp_app_DirectLink_onHeard<'l>(
     if let Some(tx) = HEARD.lock().ok().and_then(|h| h.clone()) {
         let _ = tx.send(bytes);
     }
+}
+
+/// An advert a PC nearby wrote to the GATT server, from `DirectLink.BleGatt`
+/// on a binder thread. Passed on like one heard, if it may be one; true if
+/// it was taken.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rusp_app_DirectLink_onWritten<'l>(
+    env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    data: JByteArray<'l>,
+) -> jboolean {
+    let Ok(bytes) = env.convert_byte_array(&data) else {
+        return JNI_FALSE;
+    };
+    if !advert::accept_write(&bytes) {
+        return JNI_FALSE;
+    }
+    if !WRITTEN.swap(true, Ordering::Relaxed) {
+        tracing::info!("a device nearby wrote its Bluetooth advert to this phone");
+    }
+    if let Some(tx) = HEARD.lock().ok().and_then(|h| h.clone()) {
+        let _ = tx.send(bytes);
+    }
+    JNI_TRUE
 }
 
 /// Scanning (kind 1) or advertising (kind 2) failed, with Android's code.

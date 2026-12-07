@@ -16,10 +16,12 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 zeroize = "1"
 # Wi-Fi Direct hosting through WinRT, and joining a network as a plain
-# client through the Native Wifi API.
+# client through the Native Wifi API. Bluetooth LE for Nearby, with GATT
+# writes for a PC that can't advertise.
 windows = { version = "0.62", features = [
     "Devices_Bluetooth",
     "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
     "Devices_Enumeration",
     "Devices_Radios",
     "Devices_WiFiDirect",

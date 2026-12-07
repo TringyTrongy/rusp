@@ -546,6 +546,13 @@ impl NearbyService {
         self.shared().bluetooth.as_ref()?.problem()
     }
 
+    /// Why only some of the devices nearby can find this one over
+    /// Bluetooth, such as a PC whose adapter won't advertise and so hands
+    /// its advert to the phones running Rusp that it hears instead.
+    pub fn bluetooth_limited(&self) -> Option<String> {
+        self.shared().bluetooth.as_ref()?.limited()
+    }
+
     /// Whether Bluetooth is in use; `None` without a radio.
     pub fn bluetooth(&self) -> Option<RadioState> {
         self.shared().bluetooth.as_ref().map(|bt| bt.radio_state())
