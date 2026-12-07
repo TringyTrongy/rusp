@@ -13,36 +13,58 @@
 //! as Windows may well abort that one too.
 //!
 //! The writes run on a thread of their own, one phone at a time, so
-//! advertising never waits on them. The service is looked up over the air
-//! once per connection, and the connection and characteristic are kept
-//! while the phone is written to; they are closed once it is forgotten, a
-//! write fails, or the writes stop. A device without the service is left
-//! alone for [`NO_SERVICE_FOR`]; one that fails is tried again later each
-//! time, up to [`MOST_BACKOFF`].
+//! advertising never waits on them. The connection is held open in a GATT
+//! session, which Windows connects again by itself when it drops; the
+//! service is looked up once per connection, in the system's cache first,
+//! and over the air when Windows closed it or the phone's services changed.
+//! While this PC sends or receives the connections aren't held: each write
+//! connects, so the link doesn't take airtime from Wi-Fi in between.
+//! The connection and characteristic are kept while the phone is written
+//! to; they are closed once it is forgotten, writes fail twice in a row, or
+//! the writes stop. A phone the writes reached is tried again [`SOON`]
+//! after a failure. A device without the service is left alone for
+//! [`NO_SERVICE_FIRST`], doubling up to [`NO_SERVICE_FOR`]; one that fails
+//! is tried again later each time, up to [`MOST_BACKOFF`].
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rusp_core::nearby::advert::{GATT_ADVERT, GATT_SERVICE};
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
-    GattCharacteristic, GattCommunicationStatus, GattDeviceService, GattWriteOption,
+    GattCharacteristic, GattCommunicationStatus, GattDeviceService, GattSession, GattWriteOption,
 };
-use windows::Devices::Bluetooth::{BluetoothAddressType, BluetoothCacheMode, BluetoothLEDevice};
+use windows::Devices::Bluetooth::{
+    BluetoothAddressType, BluetoothCacheMode, BluetoothConnectionStatus, BluetoothLEDevice,
+};
+use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::DataWriter;
-use windows::core::{GUID, RuntimeType};
+use windows::Win32::Foundation::RO_E_CLOSED;
+use windows::core::{GUID, IInspectable, Ref, RuntimeType};
 use windows_future::{AsyncOperationCompletedHandler, IAsyncOperation};
 
 /// How long a phone is written to after it was last heard or reached.
 const HEARD_FOR: Duration = Duration::from_secs(10);
 /// How often the advert is written again to each phone.
 const EVERY: Duration = Duration::from_secs(3);
-/// How long a device without the service is left alone.
+/// How soon a phone the writes reached is tried again after a failure, or
+/// looked at again while Windows connects to it.
+const SOON: Duration = Duration::from_secs(1);
+/// How long a held connection that dropped is left to Windows to connect
+/// again, before writing anyway.
+const RECONNECT_FOR: Duration = Duration::from_secs(5);
+/// How long a device without the service is first left alone: the phone
+/// may have started advertising just before its service.
+const NO_SERVICE_FIRST: Duration = Duration::from_secs(5);
+/// The longest a device without the service is left alone.
 const NO_SERVICE_FOR: Duration = Duration::from_secs(60);
 /// The longest wait after failures in a row.
 const MOST_BACKOFF: Duration = Duration::from_secs(30);
+/// The longest wait before trying a publisher that keeps failing again.
+const MOST_PUBLISHER_WAIT: Duration = Duration::from_secs(600);
 /// The most phones kept track of.
 const MAX_PEERS: usize = 16;
 /// How long each step of connecting or writing may take.
@@ -54,7 +76,7 @@ pub(super) struct Writes {
     /// Wakes the thread when there is something to do.
     wake: Condvar,
     /// What the thread runs: [`run`], but for tests.
-    run: fn(&Writes),
+    run: fn(&Arc<Writes>),
 }
 
 #[derive(Default)]
@@ -69,6 +91,9 @@ struct State {
     /// Why the publisher can't advertise, and when it last failed; `None`
     /// until it first failed.
     failed: Option<(String, Instant)>,
+    /// How many publishers Windows aborted since one last advertised for a
+    /// while: each is tried again later than the one before.
+    aborts: u32,
     /// The latest publisher says it advertises.
     advertising: bool,
     /// When a publisher first said it advertises, with no failure since.
@@ -91,6 +116,17 @@ impl State {
     fn writing(&self) -> bool {
         self.running && self.failed.is_some() && self.data.is_some()
     }
+
+    /// How long to wait before trying the publisher again, asked to wait
+    /// `every`: doubling with each abort in a row, up to
+    /// [`MOST_PUBLISHER_WAIT`]. Starting a publisher that Windows aborts
+    /// again only stirs the adapter up, writes and all.
+    fn publisher_wait(&self, every: Duration) -> Duration {
+        let doublings = self.aborts.saturating_sub(1).min(8);
+        every
+            .saturating_mul(1 << doublings)
+            .min(MOST_PUBLISHER_WAIT.max(every))
+    }
 }
 
 /// What the thread is to do next.
@@ -102,6 +138,9 @@ struct Job {
     targets: Vec<Target>,
     /// Every phone tracked: connections to any other close.
     tracked: Vec<u64>,
+    /// Whether to hold the connections open: not while this PC sends or
+    /// receives.
+    hold: bool,
 }
 
 impl Writes {
@@ -109,7 +148,7 @@ impl Writes {
         Writes::running(run)
     }
 
-    fn running(run: fn(&Writes)) -> Arc<Writes> {
+    fn running(run: fn(&Arc<Writes>)) -> Arc<Writes> {
         Arc::new(Writes {
             state: Mutex::default(),
             wake: Condvar::new(),
@@ -193,6 +232,9 @@ impl Writes {
                 "can't advertise over Bluetooth: {why}; writing the advert to the phones running Rusp heard instead"
             );
         }
+        if n.is_some() {
+            st.aborts = st.aborts.saturating_add(1);
+        }
         st.failed = Some((why, Instant::now()));
         st.advertising = false;
         st.steady_since = None;
@@ -200,11 +242,12 @@ impl Writes {
         true
     }
 
-    /// Whether the publisher failed within `within`, and none advertises
-    /// now, so trying it again would most likely fail too. The writes carry
-    /// the advert meanwhile.
+    /// Whether the publisher failed within `within`, longer after aborts in
+    /// a row, and none advertises now, so trying it again would most likely
+    /// fail too. The writes carry the advert meanwhile.
     pub(super) fn failed_within(&self, within: Duration) -> bool {
         let st = self.state.lock().unwrap();
+        let within = st.publisher_wait(within);
         !st.advertising
             && st
                 .failed
@@ -215,8 +258,8 @@ impl Writes {
     /// Asked on each refresh, at `now`. Once a publisher has advertised for
     /// `every` with no failure, advertising works again and the writes
     /// stop. Until then, gives the advert when the publisher is due another
-    /// try: none advertises, and it last failed or was tried `every` ago.
-    /// The try counts from `now`.
+    /// try: none advertises, and it last failed or was tried `every` ago,
+    /// longer after aborts in a row. The try counts from `now`.
     pub(super) fn retry(&self, every: Duration, now: Instant) -> Option<Vec<u8>> {
         let mut st = self.state.lock().unwrap();
         if st.advertising {
@@ -227,17 +270,26 @@ impl Writes {
                 tracing::info!(
                     "advertising over Bluetooth works again; no longer writing the advert to phones"
                 );
+                st.aborts = 0;
                 self.changed(&mut st);
             }
             return None;
         }
+        let wait = st.publisher_wait(every);
         let data = st.data.clone()?;
         let (_, at) = st.failed.as_mut()?;
-        if now.saturating_duration_since(*at) < every {
+        if now.saturating_duration_since(*at) < wait {
             return None;
         }
         *at = now;
         Some(data)
+    }
+
+    /// The writes carry the advert to a phone, which is forgotten unless it
+    /// is heard or reached: worth hearing at full pace.
+    pub(super) fn reaching(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.writing() && !st.advertising && !st.peers.is_empty()
     }
 
     /// Why the advert reaches only the phones written to, while it does.
@@ -260,6 +312,16 @@ impl Writes {
     pub(super) fn heard(&self, addr: u64, random: Option<bool>) {
         let mut st = self.state.lock().unwrap();
         if st.writing() && st.peers.heard(addr, random, Instant::now()) {
+            tracing::debug!(addr = %format_addr(addr), "heard a phone running Rusp");
+            self.wake.notify_one();
+        }
+    }
+
+    /// Windows connected to `addr` again, holding the connection: what
+    /// waits on it goes out now.
+    fn reconnected(&self, addr: u64) {
+        let mut st = self.state.lock().unwrap();
+        if st.writing() && st.peers.reconnected(addr) {
             self.wake.notify_one();
         }
     }
@@ -308,6 +370,7 @@ impl Writes {
                     version: st.version,
                     targets,
                     tracked: st.peers.addrs(),
+                    hold: !super::busy(st.data.as_deref()),
                 });
             }
             st = if st.peers.is_empty() {
@@ -320,8 +383,9 @@ impl Writes {
         }
     }
 
-    /// How writing `version` to `addr` went.
-    fn done(&self, addr: u64, version: u64, written: Result<(), Failure>) {
+    /// How writing `version` to `addr` went. True to keep the connection
+    /// for the next try.
+    fn done(&self, addr: u64, version: u64, written: Result<(), Failure>) -> bool {
         let mut st = self.state.lock().unwrap();
         let now = Instant::now();
         match written {
@@ -331,25 +395,37 @@ impl Writes {
                     st.reached = true;
                 }
                 st.peers.wrote(addr, version, now);
+                true
+            }
+            // Nothing was tried: Windows is connecting again.
+            Err(Failure::Down) => {
+                st.peers.down(addr, now);
+                true
             }
             Err(failure) => {
                 let addr_text = format_addr(addr);
-                let first = st.peers.failed(addr, &failure, now) == Some(1);
+                let reached = st.peers.reached(addr);
+                let failures = st.peers.failed(addr, &failure, now);
                 // Said once per phone, until a write reaches it again. A
                 // device without the service, such as a phone running an
                 // older Rusp, is no news.
-                if first && !matches!(failure, Failure::NoService) {
+                if failures == Some(1) && !matches!(failure, Failure::NoService) {
                     tracing::info!(addr = %addr_text, "writing the Bluetooth advert failed: {failure}");
                 } else {
                     tracing::debug!(addr = %addr_text, "writing the Bluetooth advert failed: {failure}");
                 }
+                // A connection that worked a moment ago is kept for one more
+                // try: Windows connects it again by itself.
+                reached
+                    && failures == Some(1)
+                    && matches!(failure, Failure::Unreachable(_) | Failure::Failed(_))
             }
         }
     }
 }
 
 /// Write the advert to the phones due it, until the radio goes.
-fn run(writes: &Writes) {
+fn run(writes: &Arc<Writes>) {
     let mut links: HashMap<u64, Link> = HashMap::new();
     while let Some(job) = writes.next() {
         links.retain(|addr, link| {
@@ -359,6 +435,9 @@ fn run(writes: &Writes) {
             }
             keep
         });
+        for link in links.values_mut() {
+            link.hold(job.hold);
+        }
         let Some(data) = job.data else {
             continue;
         };
@@ -367,13 +446,14 @@ fn run(writes: &Writes) {
             if !writes.current(job.version) {
                 break;
             }
-            let written = write_to(&mut links, target, &data);
-            if written.is_err()
+            let written = write_to(writes, &mut links, target, &data, job.hold);
+            let failed = written.is_err();
+            if !writes.done(target.addr, job.version, written)
+                && failed
                 && let Some(link) = links.remove(&target.addr)
             {
                 link.close();
             }
-            writes.done(target.addr, job.version, written);
         }
     }
     for link in links.values() {
@@ -381,13 +461,28 @@ fn run(writes: &Writes) {
     }
 }
 
-/// Write `data` to `target`, connecting to it first if need be.
-fn write_to(links: &mut HashMap<u64, Link>, target: Target, data: &[u8]) -> Result<(), Failure> {
+/// Write `data` to `target`, connecting to it first if need be, and
+/// holding the connection if `hold`. A service Windows closed meanwhile is
+/// looked up again, and the write tried once more.
+fn write_to(
+    writes: &Arc<Writes>,
+    links: &mut HashMap<u64, Link>,
+    target: Target,
+    data: &[u8],
+    hold: bool,
+) -> Result<(), Failure> {
     let link = match links.entry(target.addr) {
         Entry::Occupied(e) => e.into_mut(),
-        Entry::Vacant(e) => e.insert(Link::open(target)?),
+        Entry::Vacant(e) => e.insert(Link::open(target, writes, hold)?),
     };
-    link.write(data)
+    match link.write(data) {
+        Err(Failure::Stale(why)) => {
+            tracing::debug!(addr = %format_addr(target.addr), "looking the phone's service up again: {why}");
+            link.refind()?;
+            link.write(data)
+        }
+        written => written,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -400,6 +495,9 @@ struct Target {
     addr: u64,
     /// Whether its address is a random one, if Windows said.
     random: Option<bool>,
+    /// Writes to it failed lately, so the system's cache of its services
+    /// isn't trusted: they are looked up over the air.
+    fresh: bool,
 }
 
 /// Why a write didn't reach a phone.
@@ -407,6 +505,14 @@ struct Target {
 enum Failure {
     /// The device has no rusp service: not a phone running Rusp.
     NoService,
+    /// The device couldn't be reached, or didn't answer in time.
+    Unreachable(&'static str),
+    /// Windows closed the service it handed out, as the connection dropped
+    /// or the phone's services changed.
+    Stale(String),
+    /// The connection held dropped and Windows is connecting it again:
+    /// nothing was written, and nothing failed.
+    Down,
     Failed(String),
 }
 
@@ -414,19 +520,27 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Failure::NoService => f.write_str("it has no rusp service"),
-            Failure::Failed(why) => f.write_str(why),
+            Failure::Unreachable(why) => f.write_str(why),
+            Failure::Stale(why) | Failure::Failed(why) => f.write_str(why),
+            Failure::Down => f.write_str("the connection dropped"),
         }
     }
 }
 
 impl From<windows::core::Error> for Failure {
     fn from(e: windows::core::Error) -> Failure {
-        Failure::Failed(e.to_string())
+        if e.code() == RO_E_CLOSED {
+            Failure::Stale(e.to_string())
+        } else {
+            Failure::Failed(e.to_string())
+        }
     }
 }
 
 struct Peer {
     random: Option<bool>,
+    /// When it was first heard, for the log.
+    heard_at: Instant,
     /// When it was last heard, or a write last reached it.
     seen: Instant,
     /// The version of the advert last written to it, and when.
@@ -475,6 +589,7 @@ impl Peers {
             addr,
             Peer {
                 random,
+                heard_at: now,
                 seen: now,
                 written: None,
                 wait_until: None,
@@ -519,6 +634,7 @@ impl Peers {
             .map(|(&addr, p)| Target {
                 addr,
                 random: p.random,
+                fresh: p.failures > 0,
             })
             .collect()
     }
@@ -532,7 +648,12 @@ impl Peers {
     fn wrote(&mut self, addr: u64, version: u64, now: Instant) {
         if let Some(p) = self.0.get_mut(&addr) {
             if !p.found {
-                tracing::debug!(addr = %format_addr(addr), "writing the Bluetooth advert to a phone");
+                tracing::debug!(
+                    addr = %format_addr(addr),
+                    first = p.written.is_none(),
+                    since_heard_ms = now.saturating_duration_since(p.heard_at).as_millis() as u64,
+                    "writing the Bluetooth advert to a phone"
+                );
             }
             p.seen = p.seen.max(now);
             p.written = Some((version, now));
@@ -542,14 +663,35 @@ impl Peers {
         }
     }
 
-    /// Writing to `addr` failed at `now`. It is looked up afresh next time.
-    /// Returns how many writes to it failed in a row, if it is tracked.
+    /// Whether a write ever reached `addr`.
+    fn reached(&self, addr: u64) -> bool {
+        self.0.get(&addr).is_some_and(|p| p.written.is_some())
+    }
+
+    /// The connection to `addr` is down at `now` while Windows connects it
+    /// again: looked at again [`SOON`], with no failure counted.
+    fn down(&mut self, addr: u64, now: Instant) {
+        if let Some(p) = self.0.get_mut(&addr) {
+            p.wait_until = Some(now + SOON);
+        }
+    }
+
+    /// Windows connected to `addr` again: due at once if it waited. True if
+    /// it did.
+    fn reconnected(&mut self, addr: u64) -> bool {
+        self.0
+            .get_mut(&addr)
+            .is_some_and(|p| p.wait_until.take().is_some())
+    }
+
+    /// Writing to `addr` failed at `now`. Returns how many writes to it
+    /// failed in a row, if it is tracked.
     fn failed(&mut self, addr: u64, how: &Failure, now: Instant) -> Option<u32> {
         let p = self.0.get_mut(&addr)?;
         p.failures = p.failures.saturating_add(1);
         let wait = match how {
-            Failure::NoService => NO_SERVICE_FOR,
-            Failure::Failed(_) => backoff(p.failures),
+            Failure::NoService => no_service_wait(p.failures),
+            _ => retry_wait(p.failures, p.written.is_some()),
         };
         p.wait_until = Some(now + wait);
         p.found = false;
@@ -562,6 +704,28 @@ impl Peers {
 fn backoff(failures: u32) -> Duration {
     let doublings = failures.saturating_sub(1).min(8);
     EVERY.saturating_mul(1 << doublings).min(MOST_BACKOFF)
+}
+
+/// How long to wait after `failures` in a row, for a phone the writes
+/// `reached` before or not. A connection that worked a moment ago most
+/// likely comes back at once: the first failure after one waits only
+/// [`SOON`], and the backoff starts from the second.
+fn retry_wait(failures: u32, reached: bool) -> Duration {
+    match failures.saturating_sub(u32::from(reached)) {
+        0 => SOON,
+        n => backoff(n),
+    }
+}
+
+/// How long to leave a device without the service alone after `failures`
+/// in a row: [`NO_SERVICE_FIRST`], doubling each time, up to
+/// [`NO_SERVICE_FOR`]. Only a phone running Rusp advertises connectably,
+/// so its service is most likely on its way.
+fn no_service_wait(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(8);
+    NO_SERVICE_FIRST
+        .saturating_mul(1 << doublings)
+        .min(NO_SERVICE_FOR)
 }
 
 fn format_addr(addr: u64) -> String {
@@ -579,13 +743,97 @@ fn format_addr(addr: u64) -> String {
 /// A connection to a phone's advert characteristic.
 struct Link {
     device: BluetoothLEDevice,
+    /// Holds the connection open, and has Windows connect it again when it
+    /// drops; `None` if Windows can't.
+    session: Option<GattSession>,
+    /// The session holds the connection now.
+    held: bool,
     service: GattDeviceService,
     characteristic: GattCharacteristic,
+    /// Windows said the phone's services changed: they are looked up again
+    /// before the next write.
+    stale: Arc<AtomicBool>,
+    /// Since when the connection held is down, as last looked at.
+    down_since: Option<Instant>,
+    /// A write went through: the connection held was up once. Before
+    /// then, a link found in the system's cache may not be connected yet,
+    /// and the first write connects it.
+    wrote: bool,
+    /// The handlers on `device`, to remove.
+    on_connection: Option<i64>,
+    on_services: Option<i64>,
 }
 
 impl Link {
-    fn open(target: Target) -> Result<Link, Failure> {
-        let device = match target.random {
+    /// Connect to `target` and find its advert characteristic, holding the
+    /// connection if `held`. Windows' word that it connected again wakes
+    /// `writes`.
+    fn open(target: Target, writes: &Arc<Writes>, held: bool) -> Result<Link, Failure> {
+        let start = Instant::now();
+        let device = Link::device(target)?;
+        let got_device = start.elapsed();
+        // Held before the lookup, so the lookup and every write after it
+        // share one connection.
+        let session = session(&device, held);
+        let lookup = if target.fresh {
+            Lookup::Fresh
+        } else {
+            Lookup::CachedFirst
+        };
+        let (service, characteristic) = match find(&device, lookup) {
+            Ok(found) => found,
+            Err(e) => {
+                if let Some(s) = &session {
+                    let _ = s.Close();
+                }
+                let _ = device.Close();
+                return Err(e);
+            }
+        };
+        let addr = target.addr;
+        let weak = Arc::downgrade(writes);
+        let on_connection = device
+            .ConnectionStatusChanged(&TypedEventHandler::new(
+                move |device: Ref<BluetoothLEDevice>, _: Ref<IInspectable>| {
+                    connection_changed(device.ok()?, addr, &weak)
+                },
+            ))
+            .ok();
+        let flag = Arc::new(AtomicBool::new(false));
+        let stale = Arc::clone(&flag);
+        let on_services = device
+            .GattServicesChanged(&TypedEventHandler::new(
+                move |_: Ref<BluetoothLEDevice>, _: Ref<IInspectable>| {
+                    stale.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+            ))
+            .ok();
+        tracing::debug!(
+            addr = %format_addr(addr),
+            device_ms = got_device.as_millis() as u64,
+            lookup_ms = (start.elapsed() - got_device).as_millis() as u64,
+            held = held && session.is_some(),
+            connected = device.ConnectionStatus().ok() == Some(BluetoothConnectionStatus::Connected),
+            max_pdu = session.as_ref().and_then(|s| s.MaxPduSize().ok()),
+            "found the rusp service on a phone"
+        );
+        Ok(Link {
+            device,
+            held: held && session.is_some(),
+            session,
+            service,
+            characteristic,
+            stale: flag,
+            down_since: None,
+            wrote: false,
+            on_connection,
+            on_services,
+        })
+    }
+
+    fn device(target: Target) -> Result<BluetoothLEDevice, Failure> {
+        Ok(match target.random {
             Some(random) => {
                 let kind = if random {
                     BluetoothAddressType::Random
@@ -600,21 +848,38 @@ impl Link {
                 )?
             }
             None => wait(BluetoothLEDevice::FromBluetoothAddressAsync(target.addr)?)?,
+        })
+    }
+
+    /// Hold the connection open, or let it go between writes.
+    fn hold(&mut self, on: bool) {
+        let Some(s) = &self.session else {
+            return;
         };
-        match find(&device) {
-            Ok((service, characteristic)) => Ok(Link {
-                device,
-                service,
-                characteristic,
-            }),
-            Err(e) => {
-                let _ = device.Close();
-                Err(e)
-            }
+        if self.held != on && s.SetMaintainConnection(on).is_ok() {
+            self.held = on;
+            self.down_since = None;
         }
     }
 
-    fn write(&self, data: &[u8]) -> Result<(), Failure> {
+    /// Write `data`. While the connection held is down after a write went
+    /// through, Windows connects it again: nothing is written for up to
+    /// [`RECONNECT_FOR`].
+    fn write(&mut self, data: &[u8]) -> Result<(), Failure> {
+        if self.wrote
+            && self.held
+            && self.device.ConnectionStatus()? == BluetoothConnectionStatus::Disconnected
+        {
+            let since = *self.down_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < RECONNECT_FOR {
+                return Err(Failure::Down);
+            }
+        } else {
+            self.down_since = None;
+        }
+        if self.stale.swap(false, Ordering::Relaxed) {
+            self.refind()?;
+        }
         let w = DataWriter::new()?;
         w.WriteBytes(data)?;
         let buffer = w.DetachBuffer()?;
@@ -622,20 +887,107 @@ impl Link {
             self.characteristic
                 .WriteValueWithResultAndOptionAsync(&buffer, GattWriteOption::WriteWithResponse)?,
         )?;
-        through(result.Status()?)
+        through(result.Status()?)?;
+        self.wrote = true;
+        Ok(())
+    }
+
+    /// Look the service and characteristic up again, as Windows closed
+    /// them or the phone's services changed. Over the air: the system's
+    /// cache is what may be out of date then.
+    fn refind(&mut self) -> Result<(), Failure> {
+        let (service, characteristic) = find(&self.device, Lookup::Fresh)?;
+        let _ = self.service.Close();
+        self.service = service;
+        self.characteristic = characteristic;
+        Ok(())
     }
 
     fn close(&self) {
+        if let Some(token) = self.on_connection {
+            let _ = self.device.RemoveConnectionStatusChanged(token);
+        }
+        if let Some(token) = self.on_services {
+            let _ = self.device.RemoveGattServicesChanged(token);
+        }
+        if let Some(s) = &self.session {
+            let _ = s.Close();
+        }
         let _ = self.service.Close();
         let _ = self.device.Close();
     }
 }
 
-/// The rusp service on `device` and its advert characteristic, looked up
-/// over the air rather than in the system's cache: a phone's service comes
-/// and goes with Nearby.
-fn find(device: &BluetoothLEDevice) -> Result<(GattDeviceService, GattCharacteristic), Failure> {
-    let mode = BluetoothCacheMode::Uncached;
+/// A session on `device` that keeps the connection up if `held`, and has
+/// Windows connect it again when it drops. Without that, Windows connects
+/// to a device that isn't paired only while a GATT exchange runs, and lets
+/// the connection go between writes. `None` if Windows can't hold it.
+fn session(device: &BluetoothLEDevice, held: bool) -> Option<GattSession> {
+    let held = (|| -> Result<GattSession, Failure> {
+        let session = wait(GattSession::FromDeviceIdAsync(
+            &device.BluetoothDeviceId()?,
+        )?)?;
+        if !session.CanMaintainConnection()? {
+            let _ = session.Close();
+            return Err(Failure::Failed("not supported".into()));
+        }
+        session.SetMaintainConnection(held)?;
+        Ok(session)
+    })();
+    match held {
+        Ok(session) => Some(session),
+        Err(e) => {
+            tracing::debug!("can't hold the connection to a phone: {e}");
+            None
+        }
+    }
+}
+
+/// Windows connected to `device` at `addr`, or lost it.
+fn connection_changed(
+    device: &BluetoothLEDevice,
+    addr: u64,
+    writes: &Weak<Writes>,
+) -> windows::core::Result<()> {
+    let connected = device.ConnectionStatus()? == BluetoothConnectionStatus::Connected;
+    tracing::debug!(addr = %format_addr(addr), connected, "a phone's connection changed");
+    if connected && let Some(writes) = writes.upgrade() {
+        writes.reconnected(addr);
+    }
+    Ok(())
+}
+
+/// How to look the rusp service up.
+#[derive(Debug, Clone, Copy)]
+enum Lookup {
+    /// In the system's cache when it has the service, which saves going
+    /// over the air; over the air when it doesn't.
+    CachedFirst,
+    /// Over the air only: after a failure, the cache may be out of date.
+    Fresh,
+}
+
+/// The rusp service on `device` and its advert characteristic.
+fn find(
+    device: &BluetoothLEDevice,
+    lookup: Lookup,
+) -> Result<(GattDeviceService, GattCharacteristic), Failure> {
+    if let Lookup::CachedFirst = lookup {
+        match find_in(device, BluetoothCacheMode::Cached) {
+            // The phone's service may have come since the cache was filled.
+            Err(Failure::NoService | Failure::Failed(_)) => {}
+            found => return found,
+        }
+    }
+    find_in(device, BluetoothCacheMode::Uncached)
+}
+
+/// The rusp service on `device` and its advert characteristic, both looked
+/// up in `mode`.
+fn find_in(
+    device: &BluetoothLEDevice,
+    mode: BluetoothCacheMode,
+) -> Result<(GattDeviceService, GattCharacteristic), Failure> {
     let services = wait(
         device.GetGattServicesForUuidWithCacheModeAsync(GUID::from_u128(GATT_SERVICE), mode)?,
     )?;
@@ -670,7 +1022,7 @@ fn find(device: &BluetoothLEDevice) -> Result<(GattDeviceService, GattCharacteri
 fn through(status: GattCommunicationStatus) -> Result<(), Failure> {
     let why = match status {
         GattCommunicationStatus::Success => return Ok(()),
-        GattCommunicationStatus::Unreachable => "unreachable",
+        GattCommunicationStatus::Unreachable => return Err(Failure::Unreachable("unreachable")),
         GattCommunicationStatus::ProtocolError => "protocol error",
         GattCommunicationStatus::AccessDenied => "access denied",
         _ => "failed",
@@ -688,7 +1040,7 @@ fn wait<T: RuntimeType + 'static>(op: IAsyncOperation<T>) -> Result<T, Failure> 
     }))?;
     if rx.recv_timeout(STEP).is_err() {
         let _ = op.Cancel();
-        return Err(Failure::Failed("timed out".into()));
+        return Err(Failure::Unreachable("timed out"));
     }
     Ok(op.GetResults()?)
 }
@@ -762,15 +1114,23 @@ mod tests {
 
     #[test]
     fn a_device_without_the_service_is_left_alone_for_a_while() {
+        assert_eq!(no_service_wait(1), NO_SERVICE_FIRST);
+        assert_eq!(no_service_wait(2), NO_SERVICE_FIRST * 2);
+        assert_eq!(no_service_wait(10), NO_SERVICE_FOR);
+        assert_eq!(no_service_wait(u32::MAX), NO_SERVICE_FOR);
         let t0 = Instant::now();
         let mut peers = Peers::default();
         peers.heard(PHONE, Some(false), t0);
         peers.failed(PHONE, &Failure::NoService, t0);
-        let later = t0 + NO_SERVICE_FOR - Duration::from_secs(1);
+        let later = t0 + NO_SERVICE_FIRST - Duration::from_secs(1);
         peers.heard(PHONE, Some(false), later);
         assert!(due(&peers, 1, later).is_empty());
         assert!(due(&peers, 2, later).is_empty(), "even with a new advert");
-        assert_eq!(due(&peers, 1, t0 + NO_SERVICE_FOR), [PHONE]);
+        let again = t0 + NO_SERVICE_FIRST;
+        assert_eq!(due(&peers, 1, again), [PHONE]);
+        assert!(peers.due(1, again)[0].fresh, "looked up over the air");
+        peers.failed(PHONE, &Failure::NoService, again);
+        assert_eq!(peers.next_due(1), Some(again + NO_SERVICE_FIRST * 2));
     }
 
     #[test]
@@ -783,15 +1143,119 @@ mod tests {
         let t0 = Instant::now();
         let mut peers = Peers::default();
         peers.heard(PHONE, Some(true), t0);
-        let failed = Failure::Failed("unreachable".into());
+        assert!(!peers.due(1, t0)[0].fresh, "the cache is tried first");
+        let failed = Failure::Unreachable("unreachable");
         assert_eq!(peers.failed(PHONE, &failed, t0), Some(1));
         assert_eq!(peers.failed(PHONE, &failed, t0), Some(2));
         assert_eq!(peers.failed(OTHER, &failed, t0), None, "not tracked");
         assert!(due(&peers, 2, t0 + EVERY).is_empty(), "waits twice as long");
         assert_eq!(due(&peers, 2, t0 + EVERY * 2), [PHONE]);
         peers.wrote(PHONE, 2, t0 + EVERY * 2);
-        peers.failed(PHONE, &failed, t0 + EVERY * 2);
-        assert_eq!(peers.next_due(2), Some(t0 + EVERY * 3), "counted anew");
+        assert!(!peers.due(3, t0 + EVERY * 2)[0].fresh, "counted anew");
+    }
+
+    #[test]
+    fn a_phone_the_writes_reached_is_tried_again_soon_after_a_failure() {
+        assert_eq!(retry_wait(1, false), EVERY);
+        assert_eq!(retry_wait(1, true), SOON);
+        assert_eq!(retry_wait(2, true), EVERY);
+        assert_eq!(retry_wait(3, true), EVERY * 2);
+        let t0 = Instant::now();
+        let mut peers = Peers::default();
+        peers.heard(PHONE, Some(false), t0);
+        assert!(!peers.reached(PHONE));
+        peers.wrote(PHONE, 1, t0);
+        assert!(peers.reached(PHONE));
+        let t1 = t0 + EVERY;
+        let failed = Failure::Unreachable("unreachable");
+        assert_eq!(peers.failed(PHONE, &failed, t1), Some(1));
+        assert_eq!(peers.next_due(1), Some(t1 + SOON), "not after EVERY");
+        assert_eq!(peers.failed(PHONE, &failed, t1 + SOON), Some(2));
+        assert_eq!(peers.next_due(1), Some(t1 + SOON + EVERY), "backs off");
+    }
+
+    #[test]
+    fn a_dropped_connection_is_waited_on_without_failing() {
+        let t0 = Instant::now();
+        let mut peers = Peers::default();
+        peers.heard(PHONE, Some(false), t0);
+        peers.wrote(PHONE, 1, t0);
+        let t1 = t0 + EVERY;
+        peers.down(PHONE, t1);
+        assert!(due(&peers, 1, t1).is_empty(), "Windows connects it again");
+        assert_eq!(peers.next_due(1), Some(t1 + SOON));
+        assert!(!peers.due(1, t1 + SOON)[0].fresh, "nothing failed");
+        // It connected again before then: due at once.
+        assert!(peers.reconnected(PHONE));
+        assert_eq!(due(&peers, 1, t1), [PHONE]);
+        assert!(!peers.reconnected(PHONE), "nothing waits on it");
+        assert!(!peers.reconnected(OTHER), "not tracked");
+        // Down, it isn't reached: forgotten once it isn't heard either.
+        peers.down(PHONE, t1);
+        assert!(peers.forget(t0 + HEARD_FOR));
+    }
+
+    #[test]
+    fn a_connection_that_worked_is_kept_for_one_more_try() {
+        let writes = Writes::running(|_| {});
+        writes.set(Some(b"RB\x10".to_vec()));
+        assert!(writes.fall_back(None, "can't advertise".into()));
+        writes.heard(PHONE, Some(false));
+        let unreachable = || Err(Failure::Unreachable("unreachable"));
+        assert!(!writes.done(PHONE, 1, unreachable()), "never reached");
+        assert!(writes.done(PHONE, 1, Ok(())));
+        assert!(writes.done(PHONE, 1, Err(Failure::Down)), "not a failure");
+        assert!(writes.done(PHONE, 1, unreachable()), "kept once");
+        assert!(!writes.done(PHONE, 1, unreachable()), "twice in a row");
+        assert!(writes.done(PHONE, 1, Ok(())));
+        let closed = Err(Failure::Stale("closed".into()));
+        assert!(!writes.done(PHONE, 1, closed), "looked up again already");
+        assert!(writes.done(PHONE, 1, Ok(())));
+        assert!(!writes.done(PHONE, 1, Err(Failure::NoService)));
+        writes.quit();
+    }
+
+    #[test]
+    fn a_closed_object_is_told_apart() {
+        let closed = windows::core::Error::from_hresult(RO_E_CLOSED);
+        assert!(matches!(Failure::from(closed), Failure::Stale(_)));
+        let other =
+            windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32));
+        assert!(matches!(Failure::from(other), Failure::Failed(_)));
+    }
+
+    #[test]
+    fn a_publisher_windows_keeps_aborting_is_tried_less_often() {
+        let every = Duration::from_secs(60);
+        let writes = Writes::running(|_| {});
+        writes.set(Some(b"RB\x10".to_vec()));
+        let wait = || writes.state.lock().unwrap().publisher_wait(every);
+        assert_eq!(wait(), every, "never aborted");
+        let first = writes.publisher();
+        assert!(writes.fall_back(Some(first), "aborted".into()));
+        assert_eq!(wait(), every);
+        let second = writes.publisher();
+        assert!(writes.fall_back(Some(second), "aborted".into()));
+        assert_eq!(wait(), every * 2);
+        assert!(writes.failed_within(every + Duration::from_secs(1)));
+        let t0 = Instant::now();
+        assert_eq!(writes.retry(every, t0 + every), None, "not due yet");
+        assert!(writes.retry(every, t0 + every * 2).is_some());
+        // Superseded, or failing before it started: not an abort.
+        assert!(writes.fall_back(Some(first), "late".into()));
+        assert!(writes.fall_back(None, "can't start".into()));
+        assert_eq!(wait(), every * 2);
+        for _ in 0..20 {
+            let n = writes.publisher();
+            writes.fall_back(Some(n), "aborted".into());
+        }
+        assert_eq!(wait(), MOST_PUBLISHER_WAIT);
+        // Trusted once one advertises for a while: tried at once again.
+        let n = writes.publisher();
+        writes.advertising(n);
+        assert_eq!(writes.retry(every, Instant::now() + every), None);
+        assert_eq!(wait(), every);
+        writes.quit();
     }
 
     #[test]
@@ -849,6 +1313,34 @@ mod tests {
         writes.set(Some(b"RB\x11".to_vec()));
         assert_eq!(writes.limited().as_deref(), Some("can't advertise"));
         assert_eq!(writes.stopped(), None, "the writes carry it");
+        writes.quit();
+    }
+
+    #[test]
+    fn connections_are_held_only_while_this_pc_neither_sends_nor_receives() {
+        use rusp_core::Platform;
+        use rusp_core::nearby::advert::{Advert, Caps};
+        let presence = |busy| {
+            Advert::Presence {
+                tag: [0; 4],
+                platform: Platform::Windows,
+                caps: Caps {
+                    busy,
+                    ..Caps::default()
+                },
+                name: "PC".into(),
+            }
+            .encode()
+        };
+        let writes = Writes::running(|_| {});
+        assert!(writes.fall_back(None, "can't advertise".into()));
+        writes.set(Some(presence(false)));
+        assert!(!writes.reaching(), "no phone to reach yet");
+        writes.heard(PHONE, Some(true));
+        assert!(writes.reaching());
+        assert!(writes.next().unwrap().hold);
+        writes.set(Some(presence(true)));
+        assert!(!writes.next().unwrap().hold, "sending or receiving");
         writes.quit();
     }
 

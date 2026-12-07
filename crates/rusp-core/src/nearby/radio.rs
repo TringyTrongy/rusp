@@ -55,6 +55,11 @@ pub trait Radio: Send + Sync {
 
     fn stop_scan(&self);
 
+    /// Whether something waits to hear devices now: the Send screen, or a
+    /// send waiting on an answer. Told on each refresh, so a radio that
+    /// scans at less than full pace otherwise can change pace then.
+    fn listening(&self, _on: bool) {}
+
     /// Ask the user for the permissions Bluetooth needs.
     fn request_permission(&self) -> BoxFut<'_, Perm> {
         Box::pin(async { Perm::NotNeeded })

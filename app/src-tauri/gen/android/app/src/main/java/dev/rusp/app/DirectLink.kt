@@ -25,7 +25,8 @@ import java.util.UUID
  * answer only through listener classes, which JNI can't implement, so each
  * of these hands its callbacks to Rust (src-tauri/src/direct_android.rs and
  * ble_android.rs), the Wi-Fi Direct ones with the token Rust made them with.
- * All the logic is in Rust, but for answering GATT writes.
+ * All the logic is in Rust, but for answering GATT writes and holding the
+ * links they come over.
  */
 object DirectLink {
   @JvmStatic external fun onEvent(token: Long, kind: Int, code: Int, a: String?, b: String?)
@@ -71,6 +72,9 @@ object DirectLink {
   /** An advert a PC that can't advertise wrote to this phone; false if it was turned down. */
   @JvmStatic external fun onWritten(data: ByteArray): Boolean
 
+  /** A device connected to the GATT server, or left it, with Android's status; only logged. */
+  @JvmStatic external fun onLink(connected: Boolean, status: Int)
+
   class BleScan(private val company: Int) : ScanCallback() {
     override fun onScanResult(callbackType: Int, result: ScanResult?) = hear(result)
     override fun onBatchScanResults(results: MutableList<ScanResult>?) {
@@ -91,6 +95,11 @@ object DirectLink {
    * Answers writes to the [advert] characteristic of the GATT server Rust
    * opens with this, handing each to [onWritten]. A write longer than the
    * link's packets comes in parts, put together here first.
+   *
+   * The server holds each link a PC has written an advert over. Android
+   * may let go of a link no app on the phone holds once it is idle, and the
+   * PC writes only every few seconds. Other links, a watch's or another
+   * app's, are left alone: every GATT server hears of them.
    */
   @SuppressLint("MissingPermission")
   class BleGatt(private val advert: UUID) : BluetoothGattServerCallback() {
@@ -98,6 +107,8 @@ object DirectLink {
     @Volatile var server: BluetoothGattServer? = null
     /** The parts of long writes so far, by device address. */
     private val parts = HashMap<String, ByteArray>()
+    /** The devices whose links are held, by address. */
+    private val held = HashSet<String>()
 
     override fun onCharacteristicWriteRequest(
       device: BluetoothDevice?, requestId: Int, characteristic: BluetoothGattCharacteristic?,
@@ -105,6 +116,7 @@ object DirectLink {
     ) {
       if (device == null) return
       val ok = characteristic?.uuid == advert && value != null && take(device.address, preparedWrite, offset, value)
+      if (ok) hold(device)
       if (responseNeeded) respond(device, requestId, ok, offset, if (preparedWrite) value else null)
     }
 
@@ -115,9 +127,20 @@ object DirectLink {
     }
 
     override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
-      if (device != null && newState == BluetoothProfile.STATE_DISCONNECTED) {
-        synchronized(parts) { parts.remove(device.address) }
+      if (device == null) return
+      when (newState) {
+        BluetoothProfile.STATE_CONNECTED -> onLink(true, status)
+        BluetoothProfile.STATE_DISCONNECTED -> {
+          onLink(false, status)
+          synchronized(held) { held.remove(device.address) }
+          synchronized(parts) { parts.remove(device.address) }
+        }
       }
+    }
+
+    /** Hold a link that carried an advert, once: holding it may report it connected again. */
+    private fun hold(device: BluetoothDevice) {
+      if (synchronized(held) { held.add(device.address) }) runCatching { server?.connect(device, false) }
     }
 
     /** A whole write goes to Rust; a part of a long one is kept until it is done. */

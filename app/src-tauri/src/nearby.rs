@@ -8,7 +8,8 @@
 //! everything else that starts a transfer, so two at once get one question.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusp_core::nearby::{NearbyConfig, NearbyService, Request, Requests, Slot};
 use rusp_core::{Event, Platform, ReceiveOptions, Settings};
@@ -249,8 +250,63 @@ pub(crate) fn scan(app: &AppHandle, on: bool) {
     publish(app);
 }
 
-/// Android: visible only while Rusp is on screen. Desktop apps stay visible
-/// while they run.
+/// How long Android stays visible after Rusp leaves the screen. Picking a
+/// file or answering a permission prompt takes Rusp off screen for a
+/// moment; hiding at once would end the Bluetooth advert, scan and GATT
+/// server, drop a PC writing its advert to the phone, and forget the
+/// devices heard.
+const HIDE_AFTER: Duration = Duration::from_secs(30);
+
+/// The hide waiting out [`HIDE_AFTER`], called off if Rusp comes back.
+static HIDING: Mutex<Grace> = Mutex::new(Grace::new());
+
+/// Something done after a while, unless called off meanwhile.
+#[derive(Debug, Default)]
+struct Grace {
+    /// Bumped whenever a wait ends, so an older one can't go ahead.
+    generation: u64,
+    waiting: bool,
+}
+
+impl Grace {
+    const fn new() -> Grace {
+        Grace {
+            generation: 0,
+            waiting: false,
+        }
+    }
+
+    /// Start waiting: what to hand [`fire`](Self::fire) when the time is
+    /// up, or `None` if a wait already runs.
+    fn start(&mut self) -> Option<u64> {
+        if self.waiting {
+            return None;
+        }
+        self.waiting = true;
+        Some(self.generation)
+    }
+
+    fn cancel(&mut self) {
+        if self.waiting {
+            self.waiting = false;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// The time is up for the wait `due`: whether to go ahead, which is
+    /// once, and only if it wasn't called off.
+    fn fire(&mut self, due: u64) -> bool {
+        let go = self.waiting && self.generation == due;
+        if go {
+            self.waiting = false;
+            self.generation = self.generation.wrapping_add(1);
+        }
+        go
+    }
+}
+
+/// Android: visible while Rusp is on screen, and [`HIDE_AFTER`] longer.
+/// Desktop apps stay visible while they run.
 pub(crate) fn foreground(app: &AppHandle, on: bool) {
     if !on {
         scan(app, false);
@@ -258,6 +314,31 @@ pub(crate) fn foreground(app: &AppHandle, on: bool) {
     if !MOBILE {
         return;
     }
+    if on {
+        // Held while showing, so a hide that is due can't come after.
+        let mut hiding = HIDING.lock().unwrap();
+        hiding.cancel();
+        show(app, true);
+        return;
+    }
+    let Some(due) = HIDING.lock().unwrap().start() else {
+        return;
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(HIDE_AFTER).await;
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let mut hiding = HIDING.lock().unwrap();
+            if hiding.fire(due) {
+                show(&app, false);
+            }
+        })
+        .await;
+    });
+}
+
+/// Be visible to devices nearby, or not.
+fn show(app: &AppHandle, on: bool) {
     let service = app.state::<AppState>().0.lock().unwrap().nearby.clone();
     let Some(service) = service else {
         return;
@@ -343,5 +424,56 @@ mod netlist {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Grace;
+
+    #[test]
+    fn a_hide_goes_ahead_once_when_not_called_off() {
+        let mut g = Grace::new();
+        let due = g.start().unwrap();
+        assert!(g.fire(due));
+        assert!(!g.fire(due));
+    }
+
+    #[test]
+    fn coming_back_calls_the_hide_off() {
+        let mut g = Grace::new();
+        let due = g.start().unwrap();
+        g.cancel();
+        assert!(!g.fire(due));
+    }
+
+    #[test]
+    fn an_old_hide_does_not_cut_a_new_wait_short() {
+        let mut g = Grace::new();
+        let old = g.start().unwrap();
+        g.cancel();
+        let new = g.start().unwrap();
+        assert!(!g.fire(old));
+        assert!(g.fire(new));
+    }
+
+    #[test]
+    fn leaving_twice_keeps_the_first_wait() {
+        let mut g = Grace::new();
+        let due = g.start().unwrap();
+        assert_eq!(g.start(), None);
+        assert!(g.fire(due));
+    }
+
+    #[test]
+    fn calling_off_with_nothing_waiting_changes_nothing() {
+        let mut g = Grace::new();
+        g.cancel();
+        let due = g.start().unwrap();
+        g.cancel();
+        g.cancel();
+        let again = g.start().unwrap();
+        assert!(!g.fire(due));
+        assert!(g.fire(again));
     }
 }

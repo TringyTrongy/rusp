@@ -1472,8 +1472,9 @@ fn scan_nearby(app: AppHandle, on: bool) {
     nearby::scan(&app, on);
 }
 
-/// Whether the app is on screen. Android is only visible to devices nearby
-/// meanwhile, and nothing scans while it is hidden.
+/// Whether the app is on screen. Android is visible to devices nearby
+/// meanwhile and for a short while after, so a trip to the file picker
+/// doesn't drop it; the Send screen stops looking as soon as it is hidden.
 #[tauri::command]
 fn nearby_active(app: AppHandle, on: bool) {
     nearby::foreground(&app, on);

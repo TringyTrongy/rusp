@@ -2,7 +2,12 @@
 //!
 //! A `BluetoothLEAdvertisementPublisher` advertises the manufacturer data,
 //! and a passive `BluetoothLEAdvertisementWatcher` filtered on the company
-//! id hears others. No permission is needed.
+//! id hears others. No permission is needed. The watcher scans as often as
+//! the adapter lets it while something waits on it, so phones are heard at
+//! once: the Send screen or a send waiting on an answer, the first
+//! [`FAST_FOR`] after it starts or hears a device new to it, and the writes
+//! carrying the advert to a phone. Otherwise, and always while this PC
+//! sends or receives, it leaves room for Wi-Fi, which shares the radio.
 //!
 //! Advertising needs an adapter that supports the peripheral role, and
 //! Windows aborts every advert on some that claim to (a MediaTek MT7922).
@@ -16,18 +21,21 @@
 
 mod write;
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusp_core::nearby::advert::{COMPANY_ID, MAGIC};
+use rusp_core::nearby::advert::{Advert, COMPANY_ID, MAGIC};
 use rusp_core::nearby::{Radio, RadioState};
 use rusp_core::{Error, Result};
 use tokio::sync::mpsc;
 use windows::Devices::Bluetooth::Advertisement::{
     BluetoothLEAdvertisementPublisher, BluetoothLEAdvertisementPublisherStatus,
     BluetoothLEAdvertisementPublisherStatusChangedEventArgs,
-    BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementType,
-    BluetoothLEAdvertisementWatcher, BluetoothLEManufacturerData, BluetoothLEScanningMode,
+    BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementScanParameters,
+    BluetoothLEAdvertisementType, BluetoothLEAdvertisementWatcher, BluetoothLEManufacturerData,
+    BluetoothLEScanningMode,
 };
 use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothAddressType, BluetoothError};
 use windows::Devices::Radios::RadioState as WinRadioState;
@@ -47,6 +55,11 @@ const RETRY_PUBLISHER: Duration = Duration::from_secs(60);
 /// Set to anything, the PC acts as if it can't advertise, so the writes
 /// carry the advert: a way to test them on a PC whose adapter advertises.
 const NO_ADVERT_VAR: &str = "RUSP_NO_BLE_ADVERT";
+/// How long the watcher scans at full pace after it starts or hears a
+/// device new to it, with nothing else waiting on it.
+const FAST_FOR: Duration = Duration::from_secs(30);
+/// The most devices [`Fresh`] keeps track of before forgetting old ones.
+const MAX_FRESH: usize = 64;
 
 /// Whether [`NO_ADVERT_VAR`] is set.
 fn advert_turned_off() -> bool {
@@ -67,7 +80,63 @@ pub(crate) struct WinRadio {
     publisher: Mutex<Option<BluetoothLEAdvertisementPublisher>>,
     /// Hands the advert to the phones heard, once the publisher failed.
     writes: Arc<Writes>,
-    watcher: Mutex<Option<(BluetoothLEAdvertisementWatcher, i64)>>,
+    watcher: Mutex<Option<Watching>>,
+    /// This PC sends or receives, as its advert says: the watcher leaves
+    /// the radio to Wi-Fi meanwhile.
+    busy: AtomicBool,
+    /// Something waits to hear devices, as Nearby says on each refresh.
+    listening: AtomicBool,
+    /// The devices heard lately, for how long to scan at full pace.
+    fresh: Arc<Mutex<Fresh>>,
+}
+
+/// The devices the watcher heard lately, and until when it scans at full
+/// pace for them.
+#[derive(Default)]
+struct Fresh {
+    /// When each was last heard, by address.
+    heard: HashMap<u64, Instant>,
+    until: Option<Instant>,
+}
+
+impl Fresh {
+    /// The watcher starts at `now`.
+    fn starting(&mut self, now: Instant) {
+        self.until = Some(now + FAST_FOR);
+    }
+
+    /// A Rusp advert from `addr` at `now`. A device not heard for
+    /// [`FAST_FOR`] is new: someone may be about to use it.
+    fn heard(&mut self, addr: u64, now: Instant) {
+        let last = self.heard.insert(addr, now);
+        if last.is_none_or(|t| now.saturating_duration_since(t) >= FAST_FOR) {
+            self.until = Some(now + FAST_FOR);
+        }
+        if self.heard.len() > MAX_FRESH {
+            self.heard
+                .retain(|_, t| now.saturating_duration_since(*t) < FAST_FOR);
+        }
+    }
+
+    fn fast(&self, now: Instant) -> bool {
+        self.until.is_some_and(|t| now < t)
+    }
+}
+
+/// A watcher hearing adverts.
+struct Watching {
+    watcher: BluetoothLEAdvertisementWatcher,
+    token: i64,
+    heard: mpsc::UnboundedSender<Vec<u8>>,
+    /// It was asked to scan as often as the adapter lets it.
+    fast: bool,
+}
+
+impl Watching {
+    fn stop(self) {
+        let _ = self.watcher.Stop();
+        let _ = self.watcher.RemoveReceived(self.token);
+    }
 }
 
 /// The PC's radio, or `None` without a Bluetooth LE adapter.
@@ -77,6 +146,9 @@ pub(crate) fn radio() -> Option<WinRadio> {
         publisher: Mutex::default(),
         writes: Writes::new(),
         watcher: Mutex::default(),
+        busy: AtomicBool::new(false),
+        listening: AtomicBool::new(false),
+        fresh: Arc::default(),
     };
     (r.look().state != RadioState::Unavailable(NONE.into())).then_some(r)
 }
@@ -190,6 +262,131 @@ impl WinRadio {
         let n = self.writes.publisher();
         let _ = self.start(&mut publisher, &data, n);
     }
+
+    /// Hear adverts into `heard`, scanning as often as the adapter lets it
+    /// if `fast`, else leaving room for Wi-Fi. Windows before 11 24H2 scans
+    /// at its own pace either way.
+    fn watch(
+        &self,
+        heard: mpsc::UnboundedSender<Vec<u8>>,
+        fast: bool,
+    ) -> windows::core::Result<Watching> {
+        match self.watch_paced(heard.clone(), fast, true) {
+            Ok(w) => Ok(w),
+            Err(e) => {
+                tracing::debug!("Bluetooth scanning at a set pace failed: {e}");
+                self.watch_paced(heard, fast, false)
+            }
+        }
+    }
+
+    fn watch_paced(
+        &self,
+        heard: mpsc::UnboundedSender<Vec<u8>>,
+        fast: bool,
+        paced: bool,
+    ) -> windows::core::Result<Watching> {
+        let writes = Arc::clone(&self.writes);
+        let fresh = Arc::clone(&self.fresh);
+        let w = BluetoothLEAdvertisementWatcher::new()?;
+        w.SetScanningMode(BluetoothLEScanningMode::Passive)?;
+        if paced {
+            let pace = if fast {
+                BluetoothLEAdvertisementScanParameters::LowLatency()
+            } else {
+                BluetoothLEAdvertisementScanParameters::CoexistenceOptimized()
+            };
+            // Missing before Windows 11 24H2.
+            if let Ok(pace) = pace {
+                let _ = w.SetScanParameters(&pace);
+            }
+        }
+        let md = BluetoothLEManufacturerData::new()?;
+        md.SetCompanyId(COMPANY_ID)?;
+        w.AdvertisementFilter()?
+            .Advertisement()?
+            .ManufacturerData()?
+            .Append(&md)?;
+        let sender = heard.clone();
+        let token = w.Received(&TypedEventHandler::new(
+            move |_: Ref<BluetoothLEAdvertisementWatcher>,
+                  args: Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
+                let args = args.ok()?;
+                let ad = args.Advertisement()?;
+                let mut rusp = false;
+                for md in ad.GetManufacturerDataByCompanyId(COMPANY_ID)? {
+                    let buf = md.Data()?;
+                    let mut bytes = vec![0u8; buf.Length()? as usize];
+                    DataReader::FromBuffer(&buf)?.ReadBytes(&mut bytes)?;
+                    if bytes.starts_with(&MAGIC) {
+                        rusp = true;
+                        let _ = sender.send(bytes);
+                    }
+                }
+                if !rusp {
+                    return Ok(());
+                }
+                let addr = args.BluetoothAddress()?;
+                fresh.lock().unwrap().heard(addr, Instant::now());
+                // A phone running Rusp, which takes the advert written
+                // to it while this PC can't advertise.
+                if connectable(args) {
+                    writes.heard(addr, random(args));
+                }
+                Ok(())
+            },
+        ))?;
+        if let Err(e) = w.Start() {
+            let _ = w.RemoveReceived(token);
+            return Err(e);
+        }
+        Ok(Watching {
+            watcher: w,
+            token,
+            heard,
+            fast,
+        })
+    }
+
+    /// Whether to scan at full pace at `now`: never while this PC sends or
+    /// receives, else while something waits on it.
+    fn fast(&self, now: Instant) -> bool {
+        !self.busy.load(Ordering::Relaxed)
+            && (self.listening.load(Ordering::Relaxed)
+                || self.writes.reaching()
+                || self.fresh.lock().unwrap().fast(now))
+    }
+
+    /// Scan at the pace wanted now: a watcher at the other pace is replaced.
+    /// The old one stops once the new one runs.
+    fn pace(&self) {
+        let fast = self.fast(Instant::now());
+        let mut watching = self.watcher.lock().unwrap();
+        let Some(heard) = watching
+            .as_ref()
+            .filter(|w| w.fast != fast)
+            .map(|w| w.heard.clone())
+        else {
+            return;
+        };
+        tracing::debug!(fast, "Bluetooth scanning changes pace");
+        match self.watch(heard, fast) {
+            Ok(new) => {
+                if let Some(old) = watching.replace(new) {
+                    old.stop();
+                }
+            }
+            Err(e) => tracing::debug!("Bluetooth scanning couldn't change pace: {e}"),
+        }
+    }
+}
+
+/// Whether `advert` says this PC sends or receives.
+fn busy(advert: Option<&[u8]>) -> bool {
+    matches!(
+        advert.and_then(Advert::decode),
+        Some(Advert::Presence { caps, .. }) if caps.busy
+    )
 }
 
 fn adapter_state() -> Seen {
@@ -260,6 +457,8 @@ impl Radio for WinRadio {
     }
 
     fn advertise(&self, data: Option<Vec<u8>>) -> Result<()> {
+        self.busy.store(busy(data.as_deref()), Ordering::Relaxed);
+        self.pace();
         let mut publisher = self.publisher.lock().unwrap();
         // Unless the one going advertises, a publisher that failed lately
         // would most likely fail again: the writes carry the advert, and
@@ -308,52 +507,24 @@ impl Radio for WinRadio {
         if self.look().state != RadioState::Ready {
             return Err(Error::Input(OFF.into()));
         }
-        let writes = Arc::clone(&self.writes);
-        let started = (|| -> windows::core::Result<(BluetoothLEAdvertisementWatcher, i64)> {
-            let w = BluetoothLEAdvertisementWatcher::new()?;
-            w.SetScanningMode(BluetoothLEScanningMode::Passive)?;
-            let md = BluetoothLEManufacturerData::new()?;
-            md.SetCompanyId(COMPANY_ID)?;
-            w.AdvertisementFilter()?
-                .Advertisement()?
-                .ManufacturerData()?
-                .Append(&md)?;
-            let token = w.Received(&TypedEventHandler::new(
-                move |_: Ref<BluetoothLEAdvertisementWatcher>,
-                      args: Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
-                    let args = args.ok()?;
-                    let ad = args.Advertisement()?;
-                    let mut rusp = false;
-                    for md in ad.GetManufacturerDataByCompanyId(COMPANY_ID)? {
-                        let buf = md.Data()?;
-                        let mut bytes = vec![0u8; buf.Length()? as usize];
-                        DataReader::FromBuffer(&buf)?.ReadBytes(&mut bytes)?;
-                        if bytes.starts_with(&MAGIC) {
-                            rusp = true;
-                            let _ = heard.send(bytes);
-                        }
-                    }
-                    // A phone running Rusp, which takes the advert written
-                    // to it while this PC can't advertise.
-                    if rusp && connectable(args) {
-                        writes.heard(args.BluetoothAddress()?, random(args));
-                    }
-                    Ok(())
-                },
-            ))?;
-            w.Start()?;
-            Ok((w, token))
-        })()
-        .map_err(|e| failed("scanning", e))?;
+        let now = Instant::now();
+        self.fresh.lock().unwrap().starting(now);
+        let started = self
+            .watch(heard, self.fast(now))
+            .map_err(|e| failed("scanning", e))?;
         *self.watcher.lock().unwrap() = Some(started);
         Ok(())
     }
 
     fn stop_scan(&self) {
-        if let Some((w, token)) = self.watcher.lock().unwrap().take() {
-            let _ = w.Stop();
-            let _ = w.RemoveReceived(token);
+        if let Some(w) = self.watcher.lock().unwrap().take() {
+            w.stop();
         }
+    }
+
+    fn listening(&self, on: bool) {
+        self.listening.store(on, Ordering::Relaxed);
+        self.pace();
     }
 }
 
@@ -381,8 +552,8 @@ fn random(args: &BluetoothLEAdvertisementReceivedEventArgs) -> Option<bool> {
 
 impl Drop for WinRadio {
     fn drop(&mut self) {
-        let _ = self.advertise(None);
         self.stop_scan();
+        let _ = self.advertise(None);
         self.writes.quit();
     }
 }
@@ -390,6 +561,36 @@ impl Drop for WinRadio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scans_at_full_pace_a_while_after_starting_or_hearing_a_new_device() {
+        let t0 = Instant::now();
+        let mut f = Fresh::default();
+        assert!(!f.fast(t0), "nothing yet");
+        f.starting(t0);
+        assert!(f.fast(t0 + FAST_FOR / 2));
+        assert!(!f.fast(t0 + FAST_FOR), "the while is over");
+        let t1 = t0 + FAST_FOR;
+        f.heard(1, t1);
+        assert!(f.fast(t1), "a new device");
+        f.heard(1, t1 + FAST_FOR / 2);
+        assert!(!f.fast(t1 + FAST_FOR), "heard on, not new");
+        let t2 = t1 + FAST_FOR * 3;
+        f.heard(1, t2);
+        assert!(f.fast(t2), "new again once unheard for a while");
+    }
+
+    #[test]
+    fn forgets_old_devices_past_the_most_kept() {
+        let t0 = Instant::now();
+        let mut f = Fresh::default();
+        for addr in 0..MAX_FRESH as u64 {
+            f.heard(addr, t0);
+        }
+        let later = t0 + FAST_FOR;
+        f.heard(u64::MAX, later);
+        assert_eq!(f.heard.len(), 1);
+    }
 
     /// On a PC with Bluetooth: `cargo test -p rusp-direct ble -- --ignored --nocapture`.
     #[test]

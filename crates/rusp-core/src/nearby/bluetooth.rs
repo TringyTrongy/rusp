@@ -223,6 +223,7 @@ pub(crate) fn refresh(shared: &Arc<Shared>) {
         }
     }
     let listen = ready && (visible || st.listeners > 0);
+    bt.radio.0.listening(ready && st.listeners > 0);
     match (&st.task, listen) {
         (None, true) => {
             let (tx, rx) = mpsc::unbounded_channel();
