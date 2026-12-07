@@ -330,7 +330,11 @@ fn draw_prompt(
     error: Option<&str>,
     note: Option<&str>,
 ) {
-    let box_area = centered(area, 70, if note.is_some() { 10 } else { 8 });
+    // The note's lines, wrapped inside the border and margin.
+    let note_h = note.map_or(0, |n| {
+        wrapped_lines(n, usize::from(area.width.min(70)).saturating_sub(4))
+    });
+    let box_area = centered(area, 70, note_h.saturating_add(8));
     f.render_widget(Clear, box_area);
     let block = panel(title);
     let inner = block.inner(box_area).inner(Margin::new(1, 1));
@@ -356,6 +360,36 @@ fn draw_prompt(
             note_area,
         );
     }
+}
+
+/// How many lines `text` takes when wrapped at spaces to `width`, as a
+/// trimmed [`Wrap`] lays it out. A word longer than a line takes several.
+fn wrapped_lines(text: &str, width: usize) -> u16 {
+    let width = width.max(1);
+    let lines: usize = text
+        .lines()
+        .map(|line| {
+            let mut lines = 1;
+            let mut used = 0;
+            for word in line.split_whitespace() {
+                let w = word.chars().count();
+                if used > 0 && used + 1 + w > width {
+                    lines += 1;
+                    used = w;
+                } else if used > 0 {
+                    used += 1 + w;
+                } else {
+                    used = w;
+                }
+                while used > width {
+                    lines += 1;
+                    used -= width;
+                }
+            }
+            lines
+        })
+        .sum();
+    u16::try_from(lines).unwrap_or(u16::MAX)
 }
 
 fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
@@ -843,4 +877,41 @@ fn draw_offer(
     let inner = block.inner(popup).inner(Margin::new(1, 1));
     f.render_widget(block, popup);
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn wrapping_counts_lines_like_the_paragraph_does() {
+        assert_eq!(wrapped_lines("", 10), 0);
+        assert_eq!(wrapped_lines("one two", 7), 1);
+        assert_eq!(wrapped_lines("one two", 6), 2);
+        assert_eq!(wrapped_lines("one\ntwo", 20), 2, "each line of its own");
+        assert_eq!(wrapped_lines("abcdefghij", 4), 3, "a long word breaks");
+    }
+
+    #[test]
+    fn a_long_note_shows_whole() {
+        let note = "Devices nearby see this one as Desk (K7QF-2MXD-9PJA-R4TE) and can send to it without a code.\nDevices that share no network with this one can't find it over Bluetooth: Bluetooth advertising failed.";
+        let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        let field = TextField::new("");
+        term.draw(|f| {
+            draw_prompt(f, f.area(), " Receive ", "Code:", &field, None, Some(note));
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push(' ');
+        }
+        // The last word of each line of the note.
+        assert!(out.contains("code."), "{out}");
+        assert!(out.contains("failed."), "{out}");
+    }
 }

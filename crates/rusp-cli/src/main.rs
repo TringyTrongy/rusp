@@ -284,7 +284,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 bail!("the interactive UI needs a terminal; see `rusp --help`");
             }
             let direct = net.direct.clone();
-            rusp_tui::run(settings, settings_path, overrides, direct).await
+            rusp_tui::run(
+                settings,
+                settings_path,
+                overrides,
+                direct,
+                rusp_direct::radio(),
+            )
+            .await
         }
         Some(Command::Send {
             to: Some(to),
@@ -1062,14 +1069,8 @@ async fn receive_nearby(
         let service = service.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-            if let Some(why) = service.bluetooth_problem() {
-                eprintln!(
-                    "Devices that share no network with this one can't find it over Bluetooth: {why}."
-                );
-            } else if let Some(why) = service.bluetooth_limited() {
-                eprintln!(
-                    "Of the devices that share no network with this one, only phones running Rusp can find it over Bluetooth: {why}."
-                );
+            if let Some(note) = service.bluetooth_note() {
+                eprintln!("{note}");
             }
         });
     }

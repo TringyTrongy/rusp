@@ -175,6 +175,9 @@ struct MeView {
     fingerprint: String,
     visible: bool,
     public_network: bool,
+    /// Why devices that share no network can't all find this one over
+    /// Bluetooth, if so.
+    bluetooth: Option<String>,
     unavailable: Option<String>,
 }
 
@@ -463,6 +466,25 @@ fn PublicNetwork() -> impl IntoView {
                 </button>
             </div>
         </Show>
+    }
+}
+
+/// What to say about being found over Bluetooth: only while visible, as
+/// the note is about who finds this device.
+fn bluetooth_note(me: &MeView) -> Option<String> {
+    me.bluetooth.clone().filter(|_| me.visible)
+}
+
+/// Says when devices that share no network can't all find this one over
+/// Bluetooth, and goes once they can.
+#[component]
+fn BluetoothNote() -> impl IntoView {
+    let ctx = ctx();
+    let note = Memo::new(move |_| ctx.snap.with(|s| bluetooth_note(&s.me)));
+    move || {
+        note.get().map(|n| {
+            view! { <p class="hint" role="note">{n}</p> }
+        })
     }
 }
 
@@ -1138,6 +1160,7 @@ fn Nearby(send_to: Callback<String>) -> impl IntoView {
                         .into_any()
                 }
             }}
+            <BluetoothNote />
             <PublicNetwork />
             <Show
                 when=move || adding.get()
@@ -1280,6 +1303,7 @@ fn ReceiveView() -> impl IntoView {
                                 <div class="kv">
                                     <span class="kv-key">"Visible nearby as"</span>
                                     <span class="kv-value path">{m.name.clone()}</span>
+                                    <BluetoothNote />
                                 </div>
                             }
                                 .into_any()
@@ -2592,5 +2616,26 @@ fn TransferView() -> impl IntoView {
                 </Show>
             </Show>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bluetooth_note_shows_only_while_visible() {
+        let mut me = MeView {
+            visible: true,
+            ..MeView::default()
+        };
+        assert_eq!(bluetooth_note(&me), None, "nothing to say");
+        me.bluetooth = Some("Only phones running Rusp can find it.".into());
+        assert_eq!(
+            bluetooth_note(&me).as_deref(),
+            Some("Only phones running Rusp can find it.")
+        );
+        me.visible = false;
+        assert_eq!(bluetooth_note(&me), None, "hidden");
     }
 }

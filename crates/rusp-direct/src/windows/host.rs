@@ -264,16 +264,28 @@ fn aborted(error: Option<WiFiDirectError>) -> &'static str {
 }
 
 /// Take connection requests until the group comes down, keeping each
-/// device that connected. Aborted when the group comes down: whatever
+/// device that connected. The link is one-to-one: once a device is in, only
+/// it may connect again. Aborted when the group comes down: whatever
 /// pairing or connecting is under way is cancelled then (see [`within`]).
 async fn admit_all(
     mut incoming: mpsc::UnboundedReceiver<WiFiDirectConnectionRequest>,
     devices: Arc<Mutex<Vec<WiFiDirectDevice>>>,
 ) {
+    let mut admitted: Option<HSTRING> = None;
     while let Some(request) = incoming.recv().await {
         let request = Closing(request);
+        let id = request.0.DeviceInformation().and_then(|i| i.Id()).ok();
+        if admitted.is_some() && id != admitted {
+            tracing::debug!("refused a second Wi-Fi Direct device");
+            continue;
+        }
         match admit(&request.0).await {
-            Ok(device) => devices.lock().unwrap().push(device),
+            Ok(device) => {
+                if admitted.is_none() {
+                    admitted = id;
+                }
+                devices.lock().unwrap().push(device);
+            }
             Err(e) => tracing::debug!("a Wi-Fi Direct device couldn't connect: {e}"),
         }
     }

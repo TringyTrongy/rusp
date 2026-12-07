@@ -70,6 +70,31 @@ impl fmt::Display for NearbyMode {
     }
 }
 
+/// What to tell the user when devices that share no network with this one
+/// can't all find it over Bluetooth. Shown as a sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BluetoothNote {
+    /// None of them can, and why.
+    Unseen(String),
+    /// Only phones running Rusp can, and why.
+    PhonesOnly(String),
+}
+
+impl fmt::Display for BluetoothNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BluetoothNote::Unseen(why) => write!(
+                f,
+                "Devices that share no network with this one can't find it over Bluetooth: {why}."
+            ),
+            BluetoothNote::PhonesOnly(why) => write!(
+                f,
+                "Of the devices that share no network with this one, only phones running Rusp can find it over Bluetooth: {why}."
+            ),
+        }
+    }
+}
+
 /// Time limits, shorter in tests.
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -551,6 +576,18 @@ impl NearbyService {
     /// its advert to the phones running Rusp that it hears instead.
     pub fn bluetooth_limited(&self) -> Option<String> {
         self.shared().bluetooth.as_ref()?.limited()
+    }
+
+    /// What to tell the user about being found over Bluetooth while
+    /// visible; `None` while hidden or when nothing stands in the way.
+    pub fn bluetooth_note(&self) -> Option<BluetoothNote> {
+        if !self.is_visible() {
+            return None;
+        }
+        match self.bluetooth_problem() {
+            Some(why) => Some(BluetoothNote::Unseen(why)),
+            None => self.bluetooth_limited().map(BluetoothNote::PhonesOnly),
+        }
     }
 
     /// Whether Bluetooth is in use; `None` without a radio.

@@ -95,6 +95,9 @@ pub(crate) fn start(app: &AppHandle, dir: PathBuf) {
     if !MOBILE && let Err(e) = service.set_visible(true) {
         tracing::warn!("can't be visible to nearby devices: {e}");
     }
+    if service.bluetooth().is_some() {
+        watch_bluetooth(app.clone(), service.clone());
+    }
     app.state::<AppState>().0.lock().unwrap().nearby = Some(service);
     tauri::async_runtime::spawn(serve(app.clone(), requests));
     #[cfg(windows)]
@@ -351,7 +354,35 @@ fn show(app: &AppHandle, on: bool) {
         let held = (on && service.is_visible()).then(super::android::MulticastLock::acquire);
         app.state::<AppState>().0.lock().unwrap().visible_lock = held;
     }
+    note_bluetooth(app, &service);
     publish(app);
+}
+
+/// How often the Bluetooth note is brought up to date.
+const BLUETOOTH_CHECK: Duration = Duration::from_secs(2);
+
+/// Keep the note on being found over Bluetooth up to date: the advert can
+/// fail or come back at any time, and nothing announces it.
+fn watch_bluetooth(app: AppHandle, service: NearbyService) {
+    std::thread::spawn(move || {
+        loop {
+            if note_bluetooth(&app, &service) {
+                publish(&app);
+            }
+            std::thread::sleep(BLUETOOTH_CHECK);
+        }
+    });
+}
+
+/// Take what the service says about being found over Bluetooth into the
+/// app's state; whether that changed it. Asks the service before taking
+/// the app's lock: the service may hold its own while it asks the slot,
+/// which takes the app's.
+fn note_bluetooth(app: &AppHandle, service: &NearbyService) -> bool {
+    let note = service.bluetooth_note().map(|n| n.to_string());
+    let state = app.state::<AppState>();
+    let mut inner = state.0.lock().unwrap();
+    std::mem::replace(&mut inner.bluetooth_note, note.clone()) != note
 }
 
 /// Whether Windows treats a network this device is on as Public, which its

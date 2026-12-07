@@ -34,8 +34,8 @@ use windows::Devices::Bluetooth::Advertisement::{
     BluetoothLEAdvertisementPublisher, BluetoothLEAdvertisementPublisherStatus,
     BluetoothLEAdvertisementPublisherStatusChangedEventArgs,
     BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementScanParameters,
-    BluetoothLEAdvertisementType, BluetoothLEAdvertisementWatcher, BluetoothLEManufacturerData,
-    BluetoothLEScanningMode,
+    BluetoothLEAdvertisementType, BluetoothLEAdvertisementWatcher,
+    BluetoothLEAdvertisementWatcherStatus, BluetoothLEManufacturerData, BluetoothLEScanningMode,
 };
 use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothAddressType, BluetoothError};
 use windows::Devices::Radios::RadioState as WinRadioState;
@@ -136,6 +136,16 @@ impl Watching {
     fn stop(self) {
         let _ = self.watcher.Stop();
         let _ = self.watcher.RemoveReceived(self.token);
+    }
+
+    /// Whether Windows stopped it, as it does when Bluetooth is turned off
+    /// or the PC sleeps.
+    fn stopped(&self) -> bool {
+        matches!(
+            self.watcher.Status(),
+            Ok(BluetoothLEAdvertisementWatcherStatus::Aborted
+                | BluetoothLEAdvertisementWatcherStatus::Stopped)
+        )
     }
 }
 
@@ -313,13 +323,16 @@ impl WinRadio {
                   args: Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
                 let args = args.ok()?;
                 let ad = args.Advertisement()?;
-                let mut rusp = false;
+                let (mut rusp, mut valid, mut presence) = (false, false, false);
                 for md in ad.GetManufacturerDataByCompanyId(COMPANY_ID)? {
                     let buf = md.Data()?;
                     let mut bytes = vec![0u8; buf.Length()? as usize];
                     DataReader::FromBuffer(&buf)?.ReadBytes(&mut bytes)?;
                     if bytes.starts_with(&MAGIC) {
                         rusp = true;
+                        let decoded = Advert::decode(&bytes);
+                        valid |= decoded.is_some();
+                        presence |= matches!(decoded, Some(Advert::Presence { .. }));
                         let _ = sender.send(bytes);
                     }
                 }
@@ -329,9 +342,14 @@ impl WinRadio {
                 let addr = args.BluetoothAddress()?;
                 fresh.lock().unwrap().heard(addr, Instant::now());
                 // A phone running Rusp, which takes the advert written
-                // to it while this PC can't advertise.
+                // to it while this PC can't advertise. One is taken on by
+                // its presence advert, and kept while it asks for a link.
                 if connectable(args) {
-                    writes.heard(addr, random(args));
+                    if presence {
+                        writes.heard(addr, random(args));
+                    } else if valid {
+                        writes.still_heard(addr);
+                    }
                 }
                 Ok(())
             },
@@ -357,26 +375,31 @@ impl WinRadio {
                 || self.fresh.lock().unwrap().fast(now))
     }
 
-    /// Scan at the pace wanted now: a watcher at the other pace is replaced.
-    /// The old one stops once the new one runs.
+    /// Scan at the pace wanted now: a watcher at the other pace, or one
+    /// Windows stopped, is replaced. The old one stops once the new one
+    /// runs.
     fn pace(&self) {
         let fast = self.fast(Instant::now());
         let mut watching = self.watcher.lock().unwrap();
-        let Some(heard) = watching
+        let Some((heard, stopped)) = watching
             .as_ref()
-            .filter(|w| w.fast != fast)
-            .map(|w| w.heard.clone())
+            .map(|w| (w, w.stopped()))
+            .filter(|(w, stopped)| w.fast != fast || *stopped)
+            .map(|(w, stopped)| (w.heard.clone(), stopped))
         else {
             return;
         };
-        tracing::debug!(fast, "Bluetooth scanning changes pace");
+        if stopped && self.look().state != RadioState::Ready {
+            return;
+        }
+        tracing::debug!(fast, stopped, "Bluetooth scanning starts again");
         match self.watch(heard, fast) {
             Ok(new) => {
                 if let Some(old) = watching.replace(new) {
                     old.stop();
                 }
             }
-            Err(e) => tracing::debug!("Bluetooth scanning couldn't change pace: {e}"),
+            Err(e) => tracing::debug!("Bluetooth scanning couldn't start again: {e}"),
         }
     }
 }

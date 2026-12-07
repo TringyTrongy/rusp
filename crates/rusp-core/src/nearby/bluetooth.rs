@@ -12,7 +12,10 @@
 //!
 //! A visible device that hears a request for itself joins or hosts as asked,
 //! one at a time, and keeps that network until the transfer over it ends, or
-//! for [`UNUSED`] if none starts.
+//! for [`UNUSED`] if none starts. Anyone nearby can ask, so each network that
+//! goes unused makes it wait longer before it answers again ([`quiet`]). A
+//! device that only takes transfers from known devices isn't listed by others
+//! over Bluetooth, so it doesn't advertise or answer there at all.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -21,7 +24,7 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, interval, sleep, timeout};
+use tokio::time::{Instant, interval_at, sleep, timeout};
 
 use super::advert::{self, Advert, Caps, Network, Tag, Who};
 use super::radio::{RadioHandle, RadioState};
@@ -41,8 +44,12 @@ const REFRESH: Duration = Duration::from_secs(3);
 /// How long a network brought up for an incoming request waits for the
 /// transfer over it to start.
 pub(crate) const UNUSED: Duration = Duration::from_secs(40);
-/// After an incoming request's network went, requests are ignored this long.
+/// After an incoming request's network went, requests are ignored at least
+/// this long.
 const QUIET: Duration = Duration::from_secs(5);
+/// The longest requests are ignored, after many networks in a row went
+/// unused.
+const MOST_QUIET: Duration = Duration::from_secs(600);
 /// How long the tapping device waits for the other to answer a `HOST`.
 const ANSWER_WITHIN: Duration = Duration::from_secs(20);
 /// How long the tapping device looks for the other on the new network.
@@ -71,6 +78,9 @@ struct State {
     listeners: usize,
     /// Reads what the radio hears.
     task: Option<AbortHandle>,
+    /// Brings the radio up to date now and then, while findable or
+    /// listening.
+    ticker: Option<AbortHandle>,
     /// What is advertised in place of the presence advert while a link is
     /// being set up.
     request: Option<Vec<u8>>,
@@ -79,12 +89,16 @@ struct State {
     /// A network brought up for an incoming request.
     incoming: Option<AbortHandle>,
     quiet_until: Option<Instant>,
+    /// Networks for incoming requests that went unused, in a row.
+    unused: u32,
     /// Why Bluetooth isn't working, once said.
     warned: bool,
     /// When the advert last started.
     advertised_at: Option<Instant>,
     /// Why this device can't be found over Bluetooth now, for the user.
     problem: Option<String>,
+    /// The problem is the radio not being ready.
+    unready: bool,
 }
 
 pub(crate) struct Bluetooth {
@@ -159,16 +173,23 @@ fn own_tag(shared: &Shared) -> Tag {
     advert::tag_of(&shared.instance)
 }
 
-/// Bring the radio in line with what is wanted: listen while visible or
+/// Bring the radio in line with what is wanted: listen while findable or
 /// while something waits on it, and advertise a pending request, else the
-/// presence advert while visible.
+/// presence advert while findable. Findable is visible to everyone: others
+/// don't list a known-only device heard over Bluetooth.
 pub(crate) fn refresh(shared: &Arc<Shared>) {
     let Some(bt) = &shared.bluetooth else {
         return;
     };
     let visible = shared.visible.lock().unwrap().is_some();
-    let ready = bt.radio.0.state() == RadioState::Ready;
+    let findable = visible && shared.mode() != NearbyMode::Known;
+    let radio = bt.radio.0.state();
+    let ready = radio == RadioState::Ready;
     let mut st = bt.state.lock().unwrap();
+    if ready && std::mem::take(&mut st.unready) {
+        // Back on: a failure from now on says so anew.
+        st.problem = None;
+    }
     let presence = || {
         let caps = own_caps(shared, st.direct.as_ref());
         let name = if caps.known_only {
@@ -185,7 +206,7 @@ pub(crate) fn refresh(shared: &Arc<Shared>) {
         .encode()
     };
     let want_ad = if ready {
-        st.request.clone().or_else(|| visible.then(presence))
+        st.request.clone().or_else(|| findable.then(presence))
     } else {
         None
     };
@@ -222,9 +243,21 @@ pub(crate) fn refresh(shared: &Arc<Shared>) {
             }
         }
     }
-    let listen = ready && (visible || st.listeners > 0);
+    if !findable {
+        // A new showing starts with a clean note.
+        st.problem = None;
+        st.unready = false;
+        st.warned = false;
+    } else if !ready {
+        st.problem = Some(not_ready(&radio));
+        st.unready = true;
+    }
+    let wanted = findable || st.listeners > 0;
+    let listen = ready && wanted;
     bt.radio.0.listening(ready && st.listeners > 0);
-    match (&st.task, listen) {
+    // A scan the radio ended counts as none.
+    let scanning = st.task.as_ref().filter(|t| !t.is_finished());
+    match (scanning, listen) {
         (None, true) => {
             let (tx, rx) = mpsc::unbounded_channel();
             match bt.radio.0.scan(tx) {
@@ -249,6 +282,29 @@ pub(crate) fn refresh(shared: &Arc<Shared>) {
         }
         _ => {}
     }
+    // Kept up whether the radio is ready or not: nothing says when
+    // Bluetooth comes back on.
+    match (&st.ticker, wanted) {
+        (None, true) => {
+            let _rt = shared.rt.enter();
+            st.ticker = Some(shared.rt.spawn(tick(Arc::clone(shared))).abort_handle());
+        }
+        (Some(_), false) => {
+            if let Some(t) = st.ticker.take() {
+                t.abort();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Why a radio that isn't ready can't be used, for the user.
+fn not_ready(state: &RadioState) -> String {
+    match state {
+        RadioState::Unavailable(why) => why.clone(),
+        RadioState::Permission(_) => "Rusp isn't allowed to use Bluetooth".into(),
+        RadioState::Ready => String::new(),
+    }
 }
 
 /// Stop everything, as the service goes.
@@ -262,6 +318,9 @@ pub(crate) fn shut(shared: &Shared) {
     }
     if let Some(t) = st.task.take() {
         bt.radio.0.stop_scan();
+        t.abort();
+    }
+    if let Some(t) = st.ticker.take() {
         t.abort();
     }
     if let Some(t) = st.incoming.take() {
@@ -314,42 +373,70 @@ impl Drop for Requesting {
     }
 }
 
-/// Read what the radio hears, and keep the presence advert up to date.
+/// Read what the radio hears.
 async fn hear(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Vec<u8>>) {
     let Some(bt) = &shared.bluetooth else {
         return;
     };
     let own = own_tag(&shared);
-    let mut tick = interval(REFRESH);
-    loop {
-        tokio::select! {
-            data = rx.recv() => {
-                let Some(data) = data else { return };
-                match Advert::decode(&data) {
-                    Some(Advert::Presence { tag, platform, caps, name }) if tag != own => {
-                        let mut heard = bt.heard.lock().unwrap();
-                        if heard.len() < presence::MAX_SEEN || heard.contains_key(&tag) {
-                            heard.insert(tag, Heard { platform, caps, name, at: Instant::now() });
-                        }
-                    }
-                    Some(Advert::Join { target, network }) if target == own => {
-                        // A send of this device's own that asked for it, or
-                        // else a request to join.
-                        if bt.joins.send(network.clone()).is_err() {
-                            incoming(&shared, Incoming::Join(network));
-                        }
-                    }
-                    Some(Advert::Host { target, from, caps }) if target == own => {
-                        incoming(&shared, Incoming::Host { from, caps });
-                    }
-                    _ => {}
+    while let Some(data) = rx.recv().await {
+        match Advert::decode(&data) {
+            Some(Advert::Presence {
+                tag,
+                platform,
+                caps,
+                name,
+            }) if tag != own => {
+                let at = Instant::now();
+                let h = Heard {
+                    platform,
+                    caps,
+                    name,
+                    at,
+                };
+                note_heard(&mut bt.heard.lock().unwrap(), tag, h);
+            }
+            Some(Advert::Join { target, network }) if target == own => {
+                // A send of this device's own that asked for it, or else a
+                // request to join.
+                if bt.joins.send(network.clone()).is_err() {
+                    incoming(&shared, Incoming::Join(network));
                 }
             }
-            _ = tick.tick() => {
-                bt.heard.lock().unwrap().retain(|_, h| h.at.elapsed() < HEARD_FOR);
-                refresh(&shared);
+            Some(Advert::Host { target, from, caps }) if target == own => {
+                incoming(&shared, Incoming::Host { from, caps });
             }
+            _ => {}
         }
+    }
+}
+
+/// Keep `h`, heard from `tag`. When full, the one heard longest ago makes
+/// room, so many adverts at once can't keep a device out for good.
+fn note_heard(heard: &mut HashMap<Tag, Heard>, tag: Tag, h: Heard) {
+    if heard.len() >= presence::MAX_SEEN && !heard.contains_key(&tag) {
+        let oldest = heard.iter().min_by_key(|(_, h)| h.at).map(|(t, _)| *t);
+        if let Some(t) = oldest {
+            heard.remove(&t);
+        }
+    }
+    heard.insert(tag, h);
+}
+
+/// Keep the radio and the devices heard up to date: an advert can stop,
+/// and Bluetooth come back on, without a word.
+async fn tick(shared: Arc<Shared>) {
+    let Some(bt) = &shared.bluetooth else {
+        return;
+    };
+    let mut tick = interval_at(Instant::now() + REFRESH, REFRESH);
+    loop {
+        tick.tick().await;
+        bt.heard
+            .lock()
+            .unwrap()
+            .retain(|_, h| h.at.elapsed() < HEARD_FOR);
+        refresh(&shared);
     }
 }
 
@@ -553,18 +640,24 @@ enum Incoming {
 }
 
 /// Act on a request for this device, unless one is being acted on, the
-/// device is busy or hidden, or a request just ended.
+/// device is busy, hidden or known-only, or a request ended lately.
 fn incoming(shared: &Arc<Shared>, req: Incoming) {
     let Some(bt) = &shared.bluetooth else {
         return;
     };
-    if shared.visible.lock().unwrap().is_none() || shared.slot.busy() {
+    // Read on its own, so the lock is let go before the slot is asked: the
+    // slot may take the frontend's lock, which is held while it asks
+    // whether this device is visible.
+    let visible = shared.visible.lock().unwrap().is_some();
+    // Nobody lists a known-only device over Bluetooth, so a request for
+    // one comes from a stranger.
+    if !visible || shared.mode() == NearbyMode::Known || shared.slot.busy() {
         return;
     }
     let mut st = bt.state.lock().unwrap();
     let running = st.incoming.as_ref().is_some_and(|t| !t.is_finished());
-    let quiet = st.quiet_until.is_some_and(|t| Instant::now() < t);
-    if running || quiet {
+    let resting = st.quiet_until.is_some_and(|t| Instant::now() < t);
+    if running || resting {
         return;
     }
     let Some(direct) = st.direct.clone() else {
@@ -580,17 +673,34 @@ fn incoming(shared: &Arc<Shared>, req: Incoming) {
                     answer_host(&shared, &direct, from, caps, since).await
                 }
             };
-            match held {
+            let used = match held {
                 Ok(held) => hold(&shared, held, since).await,
-                Err(e) => tracing::info!("no link for a request over Bluetooth: {e}"),
-            }
+                Err(e) => {
+                    tracing::info!("no link for a request over Bluetooth: {e}");
+                    false
+                }
+            };
             if let Some(bt) = &shared.bluetooth {
-                bt.state.lock().unwrap().quiet_until = Some(Instant::now() + QUIET);
+                let mut st = bt.state.lock().unwrap();
+                st.unused = if used { 0 } else { st.unused.saturating_add(1) };
+                st.quiet_until = Some(Instant::now() + quiet(st.unused));
             }
         }
     };
     let _rt = shared.rt.enter();
     st.incoming = Some(shared.rt.spawn(task).abort_handle());
+}
+
+/// How long requests are ignored after a network, with `unused` networks in
+/// a row gone unused: a little after one, and longer the more there are, so
+/// a device nearby that keeps asking can't keep one up.
+fn quiet(unused: u32) -> Duration {
+    match unused {
+        0 | 1 => QUIET,
+        2 => QUIET * 6,
+        3 => QUIET * 24,
+        _ => MOST_QUIET,
+    }
 }
 
 /// Host a network the asking device can join, and tell it with a `JOIN`
@@ -681,14 +791,17 @@ async fn started(shared: &Shared, since: u64, local: &[IpAddr], within: Duration
     false
 }
 
-/// Keep `held` while a transfer over it may start or runs, then take it down.
-async fn hold(shared: &Shared, held: Held, since: u64) {
-    if started(shared, since, &held.local_ips(), UNUSED).await {
+/// Keep `held` while a transfer over it may start or runs, then take it
+/// down. Whether a transfer used it.
+async fn hold(shared: &Shared, held: Held, since: u64) -> bool {
+    let used = started(shared, since, &held.local_ips(), UNUSED).await;
+    if used {
         while shared.slot.busy() {
             sleep(Duration::from_millis(500)).await;
         }
     }
     held.close().await;
+    used
 }
 
 // ---------------------------------------------------------------------------
@@ -837,6 +950,43 @@ mod tests {
     }
 
     #[test]
+    fn requests_wait_longer_the_more_networks_go_unused() {
+        assert_eq!(quiet(0), QUIET, "after one that was used");
+        assert_eq!(quiet(1), QUIET, "one unused is nothing yet");
+        assert!(quiet(2) > quiet(1));
+        assert!(quiet(3) > quiet(2));
+        assert_eq!(quiet(4), MOST_QUIET);
+        assert_eq!(quiet(u32::MAX), MOST_QUIET);
+    }
+
+    #[test]
+    fn a_full_list_makes_room_for_a_device_new_to_it() {
+        let t0 = Instant::now();
+        let heard_at = |at| Heard {
+            platform: Platform::Android,
+            caps: Caps::default(),
+            name: String::new(),
+            at,
+        };
+        let mut heard = HashMap::new();
+        for i in 0..presence::MAX_SEEN as u32 {
+            note_heard(
+                &mut heard,
+                i.to_be_bytes(),
+                heard_at(t0 + Duration::from_millis(u64::from(i))),
+            );
+        }
+        let new = u32::MAX.to_be_bytes();
+        note_heard(&mut heard, new, heard_at(t0 + Duration::from_secs(1)));
+        assert_eq!(heard.len(), presence::MAX_SEEN);
+        assert!(heard.contains_key(&new));
+        assert!(
+            !heard.contains_key(&0u32.to_be_bytes()),
+            "heard longest ago"
+        );
+    }
+
+    #[test]
     fn device_addresses_round_trip() {
         let mac = [0x16, 0xac, 0x60, 0x57, 0x35, 0x87];
         assert_eq!(parse_mac(&format_mac(&mac)), Some(mac));
@@ -853,7 +1003,7 @@ mod tests {
     use crate::direct::loopback::{LoopbackConfig, LoopbackProvider, loopback_caps};
     use crate::events::NoEvents;
     use crate::nearby::radio::Radio;
-    use crate::nearby::{NearbyConfig, NearbyService, Requests, SimpleSlot};
+    use crate::nearby::{BluetoothNote, NearbyConfig, NearbyService, Requests, SimpleSlot};
     use crate::transfer::{ReceiveOptions, SendRequest};
     use crate::transport::Options;
 
@@ -868,15 +1018,26 @@ mod tests {
         /// Why only some devices hear the advert, like a PC that writes it
         /// to the phones it hears.
         limited: Mutex<Option<String>>,
+        /// Why an advert is refused, like a phone whose Bluetooth can't
+        /// advertise.
+        refused: Mutex<Option<String>>,
+        /// Why the radio can't be used, like Bluetooth turned off.
+        off: Mutex<Option<String>>,
     }
 
     struct PretendRadio(Arc<Pretend>);
 
     impl Radio for PretendRadio {
         fn state(&self) -> RadioState {
-            RadioState::Ready
+            match self.0.off.lock().unwrap().clone() {
+                Some(why) => RadioState::Unavailable(why),
+                None => RadioState::Ready,
+            }
         }
         fn advertise(&self, data: Option<Vec<u8>>) -> Result<()> {
+            if let (Some(_), Some(why)) = (&data, self.0.refused.lock().unwrap().clone()) {
+                return Err(Error::Input(why));
+            }
             *self.0.advert.lock().unwrap() = data;
             Ok(())
         }
@@ -1109,5 +1270,102 @@ mod tests {
         assert_eq!(a.svc.bluetooth_problem(), None);
         a.svc.set_visible(false).unwrap();
         assert_eq!(a.svc.bluetooth_limited(), None, "hidden");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_note_says_who_can_find_a_visible_device() {
+        let air = Arc::new(Air::default());
+        let a = node(&air, port(), "Alice", fast());
+        let radio = Arc::clone(&air.0.lock().unwrap()[0]);
+        assert_eq!(a.svc.bluetooth_note(), None, "hidden");
+        a.svc.set_visible(true).unwrap();
+        assert_eq!(a.svc.bluetooth_note(), None, "found by everyone");
+        a.svc.set_visible(false).unwrap();
+
+        *radio.limited.lock().unwrap() = Some("can't advertise".into());
+        a.svc.set_visible(true).unwrap();
+        assert_eq!(
+            a.svc.bluetooth_note(),
+            Some(BluetoothNote::PhonesOnly("can't advertise".into()))
+        );
+        a.svc.set_visible(false).unwrap();
+        assert_eq!(a.svc.bluetooth_note(), None, "hidden again");
+
+        *radio.refused.lock().unwrap() = Some("Bluetooth advertising failed".into());
+        a.svc.set_visible(true).unwrap();
+        assert_eq!(
+            a.svc.bluetooth_note(),
+            Some(BluetoothNote::Unseen("Bluetooth advertising failed".into())),
+            "found by no one outweighs some"
+        );
+        a.svc.set_visible(false).unwrap();
+        assert_eq!(
+            a.svc.bluetooth_note(),
+            None,
+            "a problem isn't said while hidden"
+        );
+
+        // Gone by the next showing: it starts with a clean note.
+        *radio.refused.lock().unwrap() = None;
+        *radio.limited.lock().unwrap() = None;
+        a.svc.set_visible(true).unwrap();
+        assert_eq!(a.svc.bluetooth_note(), None, "the old problem is gone");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bluetooth_turned_off_is_said_and_noticed_coming_back() {
+        let air = Arc::new(Air::default());
+        let a = node(&air, port(), "Alice", fast());
+        let radio = Arc::clone(&air.0.lock().unwrap()[0]);
+        *radio.off.lock().unwrap() = Some("Bluetooth is off".into());
+        a.svc.set_visible(true).unwrap();
+        assert_eq!(
+            a.svc.bluetooth_note(),
+            Some(BluetoothNote::Unseen("Bluetooth is off".into()))
+        );
+        assert!(radio.advert.lock().unwrap().is_none());
+
+        // Nothing says Bluetooth is back on: the next look finds it.
+        *radio.off.lock().unwrap() = None;
+        timeout(REFRESH * 2, async {
+            while radio.advert.lock().unwrap().is_none() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("advertising again");
+        assert_eq!(a.svc.bluetooth_note(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_known_only_device_neither_advertises_nor_answers() {
+        let air = Arc::new(Air::default());
+        let a = node(&air, port(), "Alice", fast());
+        a.svc.set_mode(NearbyMode::Known).unwrap();
+        a.svc.set_visible(true).unwrap();
+        let radio = Arc::clone(&air.0.lock().unwrap()[0]);
+        assert!(radio.advert.lock().unwrap().is_none(), "no advert");
+        // A request heard anyway is let go.
+        incoming(
+            a.svc.shared(),
+            Incoming::Join(Network::PairedByName("Desk".into())),
+        );
+        let bt = a.svc.shared().bluetooth.as_ref().unwrap();
+        assert!(bt.state.lock().unwrap().incoming.is_none());
+        // Open to everyone, it advertises again.
+        a.svc.set_mode(NearbyMode::Everyone).unwrap();
+        assert!(radio.advert.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn the_note_reads_as_a_sentence() {
+        assert_eq!(
+            BluetoothNote::Unseen("Bluetooth is off".into()).to_string(),
+            "Devices that share no network with this one can't find it over Bluetooth: Bluetooth is off."
+        );
+        assert_eq!(
+            BluetoothNote::PhonesOnly("no advert".into()).to_string(),
+            "Of the devices that share no network with this one, only phones running Rusp can find it over Bluetooth: no advert."
+        );
     }
 }

@@ -256,6 +256,9 @@ struct MeView {
     visible: bool,
     /// Windows: the network is Public, so others can't send to this PC.
     public_network: bool,
+    /// Why devices that share no network can't all find this one over
+    /// Bluetooth, if so.
+    bluetooth: Option<String>,
     /// Why Nearby devices don't work at all, if they don't.
     unavailable: Option<String>,
 }
@@ -340,6 +343,10 @@ struct Inner {
     /// A nearby device holds the transfer slot while it connects.
     reserved: bool,
     public_network: bool,
+    /// What the Nearby service last said about being found over Bluetooth.
+    /// Kept here, as asking the service takes locks it may hold while it
+    /// asks the slot, which takes this one.
+    bluetooth_note: Option<String>,
     /// Android: held while this device is visible.
     #[cfg(target_os = "android")]
     visible_lock: Option<android::MulticastLock>,
@@ -414,6 +421,7 @@ fn snapshot(inner: &Inner) -> Snapshot {
             fingerprint: n.fingerprint(),
             visible: n.is_visible(),
             public_network: inner.public_network,
+            bluetooth: inner.bluetooth_note.clone(),
             unavailable: None,
         },
         None => MeView {

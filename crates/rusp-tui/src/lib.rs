@@ -18,7 +18,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use rusp_core::direct::DirectHandle;
 use rusp_core::events::DirectStage;
-use rusp_core::nearby::{NearbyConfig, Request, SimpleSlot};
+use rusp_core::nearby::{BluetoothNote, NearbyConfig, RadioHandle, Request, SimpleSlot};
 use rusp_core::transfer::Decision;
 use rusp_core::{
     Cancel, Code, CodeStyle, Event, Incoming, NearbyMode, NearbyService, Offer, Overrides,
@@ -33,12 +33,15 @@ use input::TextField;
 pub use rusp_core;
 
 /// Start the TUI. Blocks until the user quits. `direct` is this device's
-/// direct-link provider, used while "Direct connection" is on.
+/// direct-link provider, used while "Direct connection" is on; `radio` its
+/// Bluetooth LE radio, which makes the Receive screen visible to devices
+/// that share no network with this one.
 pub async fn run(
     settings: Settings,
     settings_path: Option<PathBuf>,
     overrides: Overrides,
     direct: Option<DirectHandle>,
+    radio: Option<RadioHandle>,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
     spawn_input_thread(tx.clone());
@@ -47,6 +50,7 @@ pub async fn run(
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let mut app = App::new(settings, settings_path, overrides, tx);
     app.direct = direct;
+    app.radio = radio;
     let result = app.run(&mut terminal, rx).await;
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
@@ -253,6 +257,10 @@ pub(crate) struct Transfer {
     stop: Cancel,
     /// When it was cancelled here, while it still ends.
     stopping: Option<Instant>,
+    /// The Nearby service a request came in on, hidden. Kept while this
+    /// screen is up: a direct link set up over Bluetooth for the transfer
+    /// goes with it.
+    nearby: Option<NearbyService>,
 }
 
 impl Transfer {
@@ -283,6 +291,7 @@ impl Transfer {
             task: None,
             stop: Cancel::new(),
             stopping: None,
+            nearby: None,
         }
     }
 
@@ -517,6 +526,8 @@ pub(crate) struct App {
     pub nearby: Option<(NearbyService, JoinHandle<()>)>,
     /// This device's direct-link provider, if it has one.
     direct: Option<DirectHandle>,
+    /// This device's Bluetooth LE radio, if it has one.
+    radio: Option<RadioHandle>,
     quit: bool,
 }
 
@@ -537,6 +548,7 @@ impl App {
             flash: None,
             nearby: None,
             direct: None,
+            radio: None,
             quit: false,
         }
     }
@@ -551,6 +563,13 @@ impl App {
         };
         let mut cfg = NearbyConfig::new(dir, &self.settings.device_name(), Platform::Cli);
         cfg.mode = self.settings.nearby;
+        // Devices that share no network find this one over Bluetooth, and
+        // reach it over a direct link while "Direct connection" is on.
+        cfg.radio = self.radio.clone();
+        cfg.direct = self
+            .settings
+            .with_direct(rusp_core::Options::default(), self.direct.as_ref())
+            .direct;
         let started = NearbyService::start(cfg, Arc::new(SimpleSlot::default())).and_then(
             |(service, requests)| service.set_visible(true).map(|()| (service, requests)),
         );
@@ -579,10 +598,10 @@ impl App {
     /// What the Receive screen says about devices nearby.
     pub fn nearby_note(&self) -> Option<String> {
         let (service, _) = self.nearby.as_ref()?;
-        Some(format!(
-            "Devices nearby see this one as {} ({}) and can send to it without a code.",
-            service.name(),
-            service.fingerprint()
+        Some(receive_note(
+            &service.name(),
+            &service.fingerprint(),
+            service.bluetooth_note(),
         ))
     }
 
@@ -659,7 +678,6 @@ impl App {
             // drops it, which tells the device this one is busy.
             Msg::Nearby(request) => {
                 if matches!(self.screen, Screen::Code { .. }) {
-                    self.hide_nearby();
                     self.screen = self.start_nearby_receive(*request);
                 }
             }
@@ -981,6 +999,14 @@ impl App {
     fn start_nearby_receive(&mut self, request: Request) -> Screen {
         let out_dir = self.settings.download_dir();
         let mut t = Transfer::new(false, String::new(), out_dir.clone());
+        // Hidden, but kept: dropping the service would take down a direct
+        // link the request came over.
+        if let Some((service, forward)) = self.nearby.take() {
+            forward.abort();
+            // Hiding can't fail.
+            let _ = service.set_visible(false);
+            t.nearby = Some(service);
+        }
         let peer = request.peer().clone();
         t.status = format!("{} wants to send you something…", peer.name);
         t.peer = Some(peer);
@@ -1016,6 +1042,19 @@ fn ask(
     }
 }
 
+/// What the Receive screen says while visible: how devices nearby see this
+/// one, and on its own line, who can't find it over Bluetooth.
+fn receive_note(name: &str, fingerprint: &str, bluetooth: Option<BluetoothNote>) -> String {
+    let mut note = format!(
+        "Devices nearby see this one as {name} ({fingerprint}) and can send to it without a code."
+    );
+    if let Some(bt) = bluetooth {
+        note.push('\n');
+        note.push_str(&bt.to_string());
+    }
+    note
+}
+
 pub(crate) fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         format!("1 {word}")
@@ -1043,6 +1082,26 @@ mod snapshots {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn the_receive_note_says_who_cant_find_this_device_over_bluetooth() {
+        let plain = receive_note("Desk", "K7QF", None);
+        assert_eq!(
+            plain,
+            "Devices nearby see this one as Desk (K7QF) and can send to it without a code."
+        );
+        let note = receive_note(
+            "Desk",
+            "K7QF",
+            Some(BluetoothNote::Unseen("Bluetooth advertising failed".into())),
+        );
+        assert_eq!(
+            note,
+            format!(
+                "{plain}\nDevices that share no network with this one can't find it over Bluetooth: Bluetooth advertising failed."
+            )
+        );
     }
 
     fn app() -> App {

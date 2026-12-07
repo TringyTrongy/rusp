@@ -317,6 +317,16 @@ impl Writes {
         }
     }
 
+    /// A Rusp advert other than a presence advert was heard from `addr`,
+    /// which keeps it tracked if it is.
+    pub(super) fn still_heard(&self, addr: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .peers
+            .still_heard(addr, Instant::now());
+    }
+
     /// Windows connected to `addr` again, holding the connection: what
     /// waits on it goes out now.
     fn reconnected(&self, addr: u64) {
@@ -570,7 +580,9 @@ struct Peers(HashMap<u64, Peer>);
 
 impl Peers {
     /// A Rusp advert was heard from `addr` at `now`. True for a phone not
-    /// tracked before.
+    /// tracked before. When full, the phone heard longest ago makes room,
+    /// one a write reaches last: many adverts at once can't keep a phone
+    /// out.
     fn heard(&mut self, addr: u64, random: Option<bool>, now: Instant) -> bool {
         if let Some(p) = self.0.get_mut(&addr) {
             p.seen = p.seen.max(now);
@@ -581,9 +593,15 @@ impl Peers {
         }
         if self.0.len() >= MAX_PEERS {
             self.forget(now);
-            if self.0.len() >= MAX_PEERS {
-                return false;
-            }
+        }
+        if self.0.len() >= MAX_PEERS
+            && let Some(stalest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, p)| (p.found, p.seen))
+                .map(|(&a, _)| a)
+        {
+            self.0.remove(&stalest);
         }
         self.0.insert(
             addr,
@@ -598,6 +616,13 @@ impl Peers {
             },
         );
         true
+    }
+
+    /// `addr` was heard again at `now`, if it is tracked.
+    fn still_heard(&mut self, addr: u64, now: Instant) {
+        if let Some(p) = self.0.get_mut(&addr) {
+            p.seen = p.seen.max(now);
+        }
     }
 
     /// Forget the phones neither heard nor reached for [`HEARD_FOR`]. True
@@ -1263,12 +1288,23 @@ mod tests {
         let t0 = Instant::now();
         let mut peers = Peers::default();
         for addr in 0..MAX_PEERS as u64 {
-            assert!(peers.heard(addr, None, t0));
+            assert!(peers.heard(addr, None, t0 + Duration::from_millis(addr)));
         }
-        assert!(!peers.heard(PHONE, None, t0 + EVERY), "full");
+        // Full: the one heard longest ago makes room, unless a write
+        // reaches it.
+        peers.wrote(0, 1, t0);
+        assert!(peers.heard(PHONE, None, t0 + EVERY));
+        assert_eq!(peers.0.len(), MAX_PEERS);
+        assert!(peers.0.contains_key(&0), "reached, so kept");
+        assert!(!peers.0.contains_key(&1), "heard longest ago");
+        // Heard asking for a link, it stays.
+        peers.still_heard(PHONE, t0 + HEARD_FOR);
+        peers.still_heard(OTHER, t0 + HEARD_FOR);
+        assert!(!peers.0.contains_key(&OTHER), "only one tracked stays");
         // Room is made from those no longer heard.
-        assert!(peers.heard(PHONE, None, t0 + HEARD_FOR));
-        assert_eq!(peers.addrs(), [PHONE]);
+        assert!(peers.heard(OTHER, None, t0 + EVERY + HEARD_FOR));
+        assert_eq!(peers.addrs().len(), 2);
+        assert!(peers.0.contains_key(&PHONE));
     }
 
     #[test]
