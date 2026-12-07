@@ -29,6 +29,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     .areas(f.area());
     draw_header(f, header, app);
     let note = app.nearby_note();
+    // Shown, or asked for but not available.
+    let qr = app
+        .qr_shown
+        .then(|| app.receive_qr().ok_or_else(|| app.why_no_qr()));
     let hints = match &mut app.screen {
         Screen::Home { sel } => {
             draw_home(f, body, *sel);
@@ -55,16 +59,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             "Enter send · Esc back"
         }
         Screen::Code { field, error } => {
-            draw_prompt(
-                f,
-                body,
-                " Receive ",
-                "Enter the code from the sender:",
-                field,
-                error.as_deref(),
-                note.as_deref(),
-            );
-            "Enter receive · Esc back · Ctrl+U clear"
+            draw_receive(f, body, field, error.as_deref(), note, qr);
+            "Enter receive · Ctrl+R QR code · Esc back · Ctrl+U clear"
         }
         Screen::Settings(form) => {
             draw_settings(f, body, form);
@@ -392,12 +388,100 @@ fn wrapped_lines(text: &str, width: usize) -> u16 {
     u16::try_from(lines).unwrap_or(u16::MAX)
 }
 
+/// The Receive screen: the code prompt, and the QR code that phones scan to
+/// send here beside it (or above it) when it is shown and fits. `qr` is
+/// `None` when not shown, and why not when asked for but unavailable.
+fn draw_receive(
+    f: &mut Frame,
+    area: Rect,
+    field: &TextField,
+    error: Option<&str>,
+    note: Option<String>,
+    qr: Option<Result<String, &str>>,
+) {
+    let mut notes: Vec<String> = note.into_iter().collect();
+    let mut rest = area;
+    match qr {
+        Some(Ok(text)) => {
+            let rows = crate::qr::rows(&text);
+            let size = qr_size(&rows);
+            // The prompt still needs room for its label, or a few rows below.
+            match place_qr(area, size, 36, 9) {
+                Some((qr_area, prompt_area)) => {
+                    let at = centered(qr_area, size.0, size.1 + 1);
+                    draw_qr(f, at, rows);
+                    if at.height > size.1 {
+                        let caption = Rect {
+                            y: at.y + size.1,
+                            height: 1,
+                            ..at
+                        };
+                        f.render_widget(Line::from("Scan to send").fg(MUTED).centered(), caption);
+                    }
+                    notes.push(
+                        "Scan with Rusp on a phone (Send, then Scan to send) to send here.".into(),
+                    );
+                    rest = prompt_area;
+                }
+                None => notes.push("Make the window bigger to show the QR code.".into()),
+            }
+        }
+        Some(Err(why)) => notes.push(why.into()),
+        None => {}
+    }
+    let note = (!notes.is_empty()).then(|| notes.join("\n"));
+    draw_prompt(
+        f,
+        rest,
+        " Receive ",
+        "Enter the code from the sender:",
+        field,
+        error,
+        note.as_deref(),
+    );
+}
+
+/// A QR code's width and height in cells.
+fn qr_size(rows: &[String]) -> (u16, u16) {
+    (
+        rows.first().map_or(0, |r| r.chars().count()) as u16,
+        rows.len() as u16,
+    )
+}
+
+/// Where a QR code of `size` cells goes in `area`: beside the rest, which
+/// needs `beside` columns, else above it, which needs `below` rows. The QR
+/// code's area and the rest's, or `None` when it doesn't fit.
+fn place_qr(area: Rect, (w, h): (u16, u16), beside: u16, below: u16) -> Option<(Rect, Rect)> {
+    let [qr, rest] = if area.width >= w + 3 + beside && area.height >= h {
+        Layout::horizontal([Constraint::Length(w + 3), Constraint::Min(0)]).areas(area)
+    } else if area.width >= w && area.height >= h + 1 + below {
+        Layout::vertical([Constraint::Length(h + 1), Constraint::Min(0)]).areas(area)
+    } else {
+        return None;
+    };
+    Some((qr, rest))
+}
+
+/// QR rows, dark on light whatever the terminal's colours.
+fn draw_qr(f: &mut Frame, area: Rect, rows: Vec<String>) {
+    let style = Style::new().fg(Color::Black).bg(Color::White);
+    let lines: Vec<Line> = rows
+        .into_iter()
+        .map(|r| Line::from(Span::styled(r, style)))
+        .collect();
+    f.render_widget(Paragraph::new(lines), area);
+}
+
 fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
     let box_area = centered(area, 78, (SettingsForm::ROWS as u16 + 1) * 2 + 4);
     let block = panel(" Settings ");
     let inner = block.inner(box_area).inner(Margin::new(1, 1));
     f.render_widget(block, box_area);
-    let rows = Layout::vertical([Constraint::Length(2); SettingsForm::ROWS + 1]).split(inner);
+    // Each row with its help below it, or alone in a short terminal.
+    let tall = usize::from(inner.height) >= (SettingsForm::ROWS + 1) * 2;
+    let row_h = if tall { 2 } else { 1 };
+    let rows = Layout::vertical([Constraint::Length(row_h); SettingsForm::ROWS + 1]).split(inner);
     let label_w = 18usize;
     let value_w = (inner.width as usize).saturating_sub(label_w + 2);
 
@@ -435,6 +519,11 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
             "Direct connection",
             None,
             "a PC on 2.4 GHz Wi-Fi asks before leaving it, for 250 MB+",
+        ),
+        (
+            "Receive QR",
+            None,
+            "phones scan it to send here; needs Nearby: everyone",
         ),
     ];
     for (i, (label, field, help)) in entries.iter().enumerate() {
@@ -479,6 +568,15 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
                 .to_string(),
                 None,
             ),
+            None if i == SettingsForm::RECEIVE_QR_ROW => (
+                (if form.receive_qr {
+                    "on (shown on Receive)"
+                } else {
+                    "off (Ctrl+R shows it on Receive)"
+                })
+                .to_string(),
+                None,
+            ),
             None => (form.codes.to_string(), None),
         };
         f.render_widget(
@@ -488,14 +586,16 @@ fn draw_settings(f: &mut Frame, area: Rect, form: &SettingsForm) {
             ]),
             row,
         );
-        f.render_widget(
-            Line::from(format!("{:w$}{help}", "", w = label_w)).fg(MUTED),
-            Rect {
-                y: row.y + 1,
-                height: 1,
-                ..row
-            },
-        );
+        if tall {
+            f.render_widget(
+                Line::from(format!("{:w$}{help}", "", w = label_w)).fg(MUTED),
+                Rect {
+                    y: row.y + 1,
+                    height: 1,
+                    ..row
+                },
+            );
+        }
         if selected
             && form.editing
             && let Some(c) = cursor
@@ -687,24 +787,8 @@ fn draw_transfer(f: &mut Frame, area: Rect, t: &Transfer, tick: usize) {
     if t.sending && !t.code.is_empty() && t.started.is_none() && t.outcome.is_none() {
         let invite = t.invite.as_ref().map(|i| i.expose());
         let qr = crate::qr::rows(&rusp_core::direct::qr_text(&t.code, invite));
-        let (w, h) = (
-            qr.first().map_or(0, |r| r.chars().count()) as u16,
-            qr.len() as u16,
-        );
-        let side_by_side = rest.width >= w + 3 + 24 && rest.height >= h;
-        let stacked = rest.width >= w && rest.height >= h + 2;
-        if side_by_side || stacked {
-            let [qr_area, log_area] = if side_by_side {
-                Layout::horizontal([Constraint::Length(w + 3), Constraint::Min(0)]).areas(rest)
-            } else {
-                Layout::vertical([Constraint::Length(h + 1), Constraint::Min(0)]).areas(rest)
-            };
-            let style = Style::new().fg(Color::Black).bg(Color::White);
-            let lines: Vec<Line> = qr
-                .into_iter()
-                .map(|r| Line::from(Span::styled(r, style)))
-                .collect();
-            f.render_widget(Paragraph::new(lines), qr_area);
+        if let Some((qr_area, log_area)) = place_qr(rest, qr_size(&qr), 24, 1) {
+            draw_qr(f, qr_area, qr);
             rest = log_area;
         }
     }

@@ -1,6 +1,7 @@
-//! QR codes, both ways: the sender's code drawn as one so a phone can scan it,
-//! and a camera scanner that reads one. Encoding and decoding both run here in
-//! WASM (qrcode and rqrr); the camera is the WebView's.
+//! QR codes, both ways: the sender's code, or the device to send to, drawn as
+//! one so a phone can scan it, and a camera scanner that reads one. Encoding
+//! and decoding both run here in WASM (qrcode and rqrr); the camera is the
+//! WebView's.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -42,33 +43,90 @@ pub fn looks_like_code(text: &str) -> bool {
 /// What QR text starts with when it also offers the sender's own network.
 const INVITE: &str = "RUSP1:";
 
-/// Scanned text as a code to receive with, and the sender's network to join
-/// first if the QR code offers one (`RUSP1:<code>:<invite>`; the backend
-/// checks the invite). `None` if it isn't a Rusp code.
-pub fn read_scan(text: &str) -> Option<(String, Option<String>)> {
+/// What QR text starts with when it names a device to send to.
+const SEND_TO: &str = "RUSPR1:";
+
+/// What a scanned QR code asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scan {
+    /// A code to receive with, and the sender's network to join first if
+    /// the QR code offers one.
+    Code(String, Option<String>),
+    /// A device to send to, as scanned: the backend reads it.
+    SendTo(String),
+    /// A Rusp QR code from a later version.
+    Newer,
+}
+
+/// What the screen that opened the scanner can use.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Want {
+    /// Receive: a sender's code.
+    Code,
+    /// Send: a device to send to.
+    SendTo,
+}
+
+impl Scan {
+    fn wanted(&self, want: Want) -> bool {
+        matches!(
+            (self, want),
+            (Scan::Code(..), Want::Code) | (Scan::SendTo(_), Want::SendTo)
+        )
+    }
+}
+
+fn starts_with(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+/// Text a later version of Rusp wrote: `RUSP2:…` or `RUSPR2:…`.
+fn newer(text: &str) -> bool {
+    let Some((head, _)) = text.split_once(':') else {
+        return false;
+    };
+    let head = head.to_ascii_uppercase();
+    let n = head
+        .strip_prefix("RUSPR")
+        .or_else(|| head.strip_prefix("RUSP"));
+    n.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n != "1")
+}
+
+/// Scanned text as what it asks for: a code to receive with, and the
+/// sender's network to join first if the QR code offers one
+/// (`RUSP1:<code>:<invite>`), or a device to send to (`RUSPR1:…`). The
+/// backend checks the rest. `None` if it isn't a Rusp code.
+pub fn read_scan(text: &str) -> Option<Scan> {
     let text = text.trim();
-    let invited = text
-        .get(..INVITE.len())
-        .filter(|p| p.eq_ignore_ascii_case(INVITE))
+    if starts_with(text, SEND_TO) {
+        return Some(Scan::SendTo(text.to_string()));
+    }
+    if newer(text) {
+        return Some(Scan::Newer);
+    }
+    let invited = Some(text)
+        .filter(|t| starts_with(t, INVITE))
         .and_then(|_| text[INVITE.len()..].rsplit_once(':'));
     let (code, invite) = match invited {
         Some((code, invite)) => (code, Some(invite.to_string())),
         None => (text, None),
     };
-    looks_like_code(code).then(|| (code.to_lowercase(), invite))
+    looks_like_code(code).then(|| Scan::Code(code.to_lowercase(), invite))
 }
 
-/// The sender's QR text as a QR code: an SVG, dark on the white card it sits
-/// on. A bare code works too.
+/// QR text as a QR code: an SVG, dark on the white card it sits on. A bare
+/// code works too. `label` says what it is to screen readers.
 #[component]
-pub fn CodeQr(text: String) -> impl IntoView {
+pub fn CodeQr(text: String, #[prop(optional, into)] label: Option<String>) -> impl IntoView {
     // Two modules of margin; the card's padding makes up the rest of the quiet zone.
     const MARGIN: usize = 2;
+    let label = label.unwrap_or_else(|| "QR code of the code".into());
     let qr = QrCode::with_error_correction_level(payload(&text), EcLevel::M).ok();
-    qr.map(|qr| qr_svg(&qr, MARGIN))
+    qr.map(|qr| qr_svg(&qr, MARGIN, label))
 }
 
-fn qr_svg(qr: &QrCode, margin: usize) -> impl IntoView + use<> {
+fn qr_svg(qr: &QrCode, margin: usize, label: String) -> impl IntoView + use<> {
     let width = qr.width();
     let colors = qr.to_colors();
     // One path, with each horizontal run of dark modules as a single rectangle.
@@ -101,19 +159,17 @@ fn qr_svg(qr: &QrCode, margin: usize) -> impl IntoView + use<> {
             viewBox=format!("0 0 {size} {size}")
             shape-rendering="crispEdges"
             role="img"
-            aria-label="QR code of the code"
+            aria-label=label
         >
             <path d=d />
         </svg>
     }
 }
 
-/// Full-screen camera view that reads a code from a QR code.
+/// Full-screen camera view that reads a QR code. Only what `want` asks for
+/// ends the scan; any other QR code says where it belongs.
 #[component]
-pub fn Scanner(
-    on_code: Callback<(String, Option<String>)>,
-    on_close: Callback<()>,
-) -> impl IntoView {
+pub fn Scanner(want: Want, on_scan: Callback<Scan>, on_close: Callback<()>) -> impl IntoView {
     let video = NodeRef::<leptos::html::Video>::new();
     let status = RwSignal::new("Point the camera at the QR code on the other device.".to_string());
     let failed = RwSignal::new(false);
@@ -164,20 +220,22 @@ pub fn Scanner(
                 status.set("This device can't read camera frames.".into());
                 return;
             };
-            let warned = std::cell::Cell::new(false);
             let handle = set_interval_with_handle(
                 move || {
                     let Some(text) = scan_frame(&el, &canvas, &ctx2d) else {
                         return;
                     };
-                    if let Some(scanned) = read_scan(&text) {
-                        stop();
-                        on_code.run(scanned);
-                    } else if !warned.replace(true) {
-                        status.set(
-                            "That QR code isn't a Rusp code. Point at the one shown in Rusp."
-                                .into(),
-                        );
+                    match read_scan(&text) {
+                        Some(scan) if scan.wanted(want) => {
+                            stop();
+                            on_scan.run(scan);
+                        }
+                        other => {
+                            let why = elsewhere(other.as_ref(), want);
+                            if status.with_untracked(|s| s != why) {
+                                status.set(why.into());
+                            }
+                        }
                     }
                 },
                 Duration::from_millis(200),
@@ -187,8 +245,12 @@ pub fn Scanner(
         });
     });
 
+    let title = match want {
+        Want::Code => "Scan the code",
+        Want::SendTo => "Scan to send",
+    };
     view! {
-        <div class="scanner" role="dialog" aria-modal="true" aria-label="Scan the code">
+        <div class="scanner" role="dialog" aria-modal="true" aria-label=title>
             <video node_ref=video class="scanner-video" autoplay playsinline prop:muted=true></video>
             <div class="scanner-frame" class:off=move || failed.get() aria-hidden="true">
                 <span class="corner tl"></span>
@@ -203,6 +265,20 @@ pub fn Scanner(
                 </button>
             </div>
         </div>
+    }
+}
+
+/// Why a QR code the scanner saw doesn't do here, and where it does.
+fn elsewhere(scan: Option<&Scan>, want: Want) -> &'static str {
+    match (scan, want) {
+        (Some(Scan::Newer), _) => "That QR code needs a newer version of Rusp.",
+        (Some(Scan::SendTo(_)), Want::Code) => {
+            "That QR code is for sending to the device showing it. Open Send, pick what to send, then scan it."
+        }
+        (Some(Scan::Code(..)), Want::SendTo) => {
+            "That QR code is for receiving files. Open Receive and scan it there."
+        }
+        _ => "That QR code isn't a Rusp code. Point at the one shown in Rusp.",
     }
 }
 
@@ -328,17 +404,56 @@ mod tests {
 
     #[test]
     fn reads_codes_and_invites() {
-        assert_eq!(read_scan(" 482913 "), Some(("482913".into(), None)));
+        assert_eq!(
+            read_scan(" 482913 "),
+            Some(Scan::Code("482913".into(), None))
+        );
         assert_eq!(
             read_scan("RUSP1:1303-OPEN-VOID-LIFE:AEAQCAI"),
-            Some(("1303-open-void-life".into(), Some("AEAQCAI".into())))
+            Some(Scan::Code(
+                "1303-open-void-life".into(),
+                Some("AEAQCAI".into())
+            ))
         );
         assert_eq!(
             read_scan("rusp1:482 913:AEAQCAI"),
-            Some(("482 913".into(), Some("AEAQCAI".into())))
+            Some(Scan::Code("482 913".into(), Some("AEAQCAI".into())))
         );
         assert_eq!(read_scan("RUSP1:not-a-code:AEAQCAI"), None);
         assert_eq!(read_scan("https://example.com/a-b-c"), None);
+    }
+
+    #[test]
+    fn tells_what_a_qr_code_is_for() {
+        assert_eq!(
+            read_scan(" RUSPR1:AEAQCAI "),
+            Some(Scan::SendTo("RUSPR1:AEAQCAI".into()))
+        );
+        assert_eq!(
+            read_scan("ruspr1:aeaqcai"),
+            Some(Scan::SendTo("ruspr1:aeaqcai".into()))
+        );
+        assert_eq!(read_scan("RUSPR2:AEAQCAI"), Some(Scan::Newer));
+        assert_eq!(read_scan("rusp12:482913"), Some(Scan::Newer));
+        assert_eq!(read_scan("RUSPX:482913"), None);
+
+        let code = read_scan("482913").unwrap();
+        let device = read_scan("RUSPR1:AEAQCAI").unwrap();
+        assert!(code.wanted(Want::Code) && !code.wanted(Want::SendTo));
+        assert!(device.wanted(Want::SendTo) && !device.wanted(Want::Code));
+        assert!(!Scan::Newer.wanted(Want::Code));
+        assert_eq!(
+            elsewhere(Some(&device), Want::Code),
+            "That QR code is for sending to the device showing it. Open Send, pick what to send, then scan it."
+        );
+        assert_eq!(
+            elsewhere(Some(&code), Want::SendTo),
+            "That QR code is for receiving files. Open Receive and scan it there."
+        );
+        assert_eq!(
+            elsewhere(None, Want::SendTo),
+            "That QR code isn't a Rusp code. Point at the one shown in Rusp."
+        );
     }
 
     #[test]
@@ -353,8 +468,16 @@ mod tests {
         let text = round_trip(&format!("RUSP1:4821-ABSTRACT-ZUCCHINI-CATEGORY:{invite}"));
         assert_eq!(
             read_scan(&text),
-            Some(("4821-abstract-zucchini-category".into(), Some(invite)))
+            Some(Scan::Code(
+                "4821-abstract-zucchini-category".into(),
+                Some(invite.clone())
+            ))
         );
+        // The longest QR code to send to: a device with a long name and
+        // four addresses, offering its network too.
+        let device = format!("RUSPR1:{}:{invite}", "A".repeat(167));
+        let text = round_trip(&device);
+        assert_eq!(read_scan(&text), Some(Scan::SendTo(device)));
     }
 
     fn round_trip(code: &str) -> String {

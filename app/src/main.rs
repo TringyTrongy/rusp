@@ -13,7 +13,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::icons::{Ico, Icon};
-use crate::qr::{CodeQr, Scanner};
+use crate::qr::{CodeQr, Scan, Scanner, Want};
 use crate::tauri::{NoArgs, call, run};
 
 // ---------------------------------------------------------------------------
@@ -95,6 +95,8 @@ struct Status {
     peer: Option<PeerView>,
     remember: bool,
     to: Option<String>,
+    /// Sent to a scanned QR code: send again goes there.
+    scanned: bool,
     message: String,
     via: Option<String>,
     route: Option<RouteView>,
@@ -153,6 +155,8 @@ struct SettingsView {
     nearby: NearbyMode,
     /// "Direct connection".
     direct: bool,
+    /// Show the QR code that phones scan to send here on Receive.
+    receive_qr: bool,
 }
 
 /// A device in the Nearby list.
@@ -179,6 +183,22 @@ struct MeView {
     /// Bluetooth, if so.
     bluetooth: Option<String>,
     unavailable: Option<String>,
+    /// The QR code that phones scan to send here, while everyone may send.
+    qr: Option<String>,
+    can_offer_network: bool,
+    /// When the network offered with the QR code goes, in milliseconds
+    /// since the Unix epoch.
+    offer_ends_at: Option<f64>,
+}
+
+/// Who a scanned QR code names.
+#[derive(Deserialize, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct TargetView {
+    name: String,
+    platform: String,
+    /// `"remembered"`, `"new"` or `"mismatch"`.
+    trust: String,
 }
 
 /// A remembered or blocked device.
@@ -437,6 +457,16 @@ fn platform_label(platform: &str) -> &'static str {
         "cli" => "Terminal",
         _ => "Device",
     }
+}
+
+/// What the Send screen holds, for "Send 3 files (1.2 GB) to …?".
+fn send_summary(picked: &[PickedView], text: &str) -> String {
+    offer_summary(&OfferView {
+        count: picked.iter().map(|p| p.count).sum(),
+        total: picked.iter().map(|p| p.size).sum(),
+        text: (!text.trim().is_empty()).then(String::new),
+        ..OfferView::default()
+    })
 }
 
 /// What an offer holds, for "… wants to send you 3 files (1.2 GB)".
@@ -893,6 +923,10 @@ fn SendView() -> impl IntoView {
     let text = ctx.draft;
     let picked = Memo::new(move |_| ctx.snap.with(|s| s.picked.clone()));
     let mobile = Memo::new(move |_| ctx.snap.with(|s| s.mobile));
+    // Scanning the QR code of a device to send to, then who that is.
+    let can_scan = Memo::new(move |_| ctx.snap.with(|s| s.mobile && s.me.unavailable.is_none()));
+    let scanning = RwSignal::new(false);
+    let scanned = RwSignal::new(None::<(String, TargetView)>);
 
     let send = move |_| {
         let t = text.get_untracked();
@@ -919,6 +953,42 @@ fn SendView() -> impl IntoView {
             SendTo {
                 instance,
                 text: Some(t),
+            },
+        );
+    });
+    let scan = move |_| {
+        if picked.with_untracked(Vec::is_empty) && text.with_untracked(|t| t.trim().is_empty()) {
+            ctx.notify("Add some files or type a message first.");
+            return;
+        }
+        scanning.set(true);
+    };
+    let on_scan = Callback::new(move |scan: Scan| {
+        scanning.set(false);
+        let Scan::SendTo(qr) = scan else {
+            return;
+        };
+        spawn_local(async move {
+            #[derive(Serialize)]
+            struct Args {
+                qr: String,
+            }
+            match call::<TargetView>("read_target", &Args { qr: qr.clone() }).await {
+                Ok(target) => scanned.set(Some((qr, target))),
+                Err(e) => ctx.notify(e),
+            }
+        });
+    });
+    let send_scanned = Callback::new(move |()| {
+        let Some((qr, _)) = scanned.get_untracked() else {
+            return;
+        };
+        scanned.set(None);
+        ctx.act(
+            "start_send_scanned",
+            SendScanned {
+                qr: Some(qr),
+                text: Some(text.get_untracked()),
             },
         );
     });
@@ -1025,10 +1095,39 @@ fn SendView() -> impl IntoView {
         </section>
         <Nearby send_to />
         <div class="dock">
+            <Show when=move || can_scan.get()>
+                <button class="btn secondary" on:click=scan>
+                    <Ico icon=Icon::Scan />
+                    "Scan to send"
+                </button>
+            </Show>
             <button class="btn primary" on:click=send>
                 "Send with code"
             </button>
         </div>
+        <Show when=move || scanning.get()>
+            <Scanner
+                want=Want::SendTo
+                on_scan
+                on_close=Callback::new(move |()| scanning.set(false))
+            />
+        </Show>
+        {move || {
+            scanned
+                .get()
+                .map(|(_, target)| {
+                    // Follows files added while the sheet is open, as those go too.
+                    let summary = Signal::derive(move || picked.with(|p| text.with(|t| send_summary(p, t))));
+                    view! {
+                        <SendToSheet
+                            target
+                            summary
+                            send=send_scanned
+                            close=Callback::new(move |()| scanned.set(None))
+                        />
+                    }
+                })
+        }}
     }
 }
 
@@ -1036,6 +1135,83 @@ fn SendView() -> impl IntoView {
 struct SendTo {
     instance: String,
     text: Option<String>,
+}
+
+/// Send to the device a scanned QR code names, or without `qr`, to the one
+/// the last such send went to.
+#[derive(Serialize)]
+struct SendScanned {
+    qr: Option<String>,
+    text: Option<String>,
+}
+
+/// "Send 3 files (1.2 GB) to Den PC?", asked after scanning a device's QR
+/// code, with how far to trust it.
+#[component]
+fn SendToSheet(
+    target: TargetView,
+    summary: Signal<String>,
+    send: Callback<()>,
+    close: Callback<()>,
+) -> impl IntoView {
+    let mismatch = target.trust == "mismatch";
+    let trust = match target.trust.as_str() {
+        "remembered" => {
+            view! {
+                <p class="trust ok">
+                    <Ico icon=Icon::Check />
+                    <span>"A device you remembered."</span>
+                </p>
+            }
+                .into_any()
+        }
+        "mismatch" => {
+            view! {
+                <p class="trust bad">
+                    <Ico icon=Icon::Alert />
+                    <span>
+                        {format!(
+                            "This isn't the {} you remembered. Send only if you know why it changed.",
+                            target.name,
+                        )}
+                    </span>
+                </p>
+            }
+                .into_any()
+        }
+        _ => {
+            view! { <p class="trust">"A new device. Check that both screens show the same number."</p> }
+                .into_any()
+        }
+    };
+    view! {
+        <div class="scrim" on:click=move |_| close.run(())>
+            <section
+                class="sheet ask"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="send-to-title"
+                on:click=|ev| ev.stop_propagation()
+            >
+                <h2 id="send-to-title">
+                    {
+                        let name = target.name.clone();
+                        move || format!("Send {} to {name}?", summary.get())
+                    }
+                </h2>
+                <p class="sheet-lead">{platform_label(&target.platform)}</p>
+                {trust}
+                <div class="sheet-actions">
+                    <button class="btn secondary" on:click=move |_| close.run(())>
+                        "Cancel"
+                    </button>
+                    <button class="btn primary" on:click=move |_| send.run(())>
+                        {if mismatch { "Send anyway" } else { "Send" }}
+                    </button>
+                </div>
+            </section>
+        </div>
+    }
 }
 
 /// Devices nearby with Rusp open; tapping one sends to it. Looks while it is
@@ -1282,14 +1458,18 @@ fn ReceiveView() -> impl IntoView {
         </section>
         <Show when=move || scanning.get()>
             <Scanner
-                on_code=Callback::new(move |(c, invite): (String, Option<String>)| {
+                want=Want::Code
+                on_scan=Callback::new(move |scan: Scan| {
                     scanning.set(false);
-                    code.set(c);
-                    receive(invite);
+                    if let Scan::Code(c, invite) = scan {
+                        code.set(c);
+                        receive(invite);
+                    }
                 })
                 on_close=Callback::new(move |()| scanning.set(false))
             />
         </Show>
+        <SendHereQr />
         <section class="section quiet">
             <div class="kvs">
                 <div class="kv">
@@ -1330,6 +1510,133 @@ fn ReceiveView() -> impl IntoView {
     }
 }
 
+/// The QR code that phones scan to send to this device: shown when Settings
+/// says so, or when asked for here. It needs everyone to be able to send.
+#[component]
+fn SendHereQr() -> impl IntoView {
+    let ctx = ctx();
+    let shown = RwSignal::new(ctx.snap.with_untracked(|s| s.settings.receive_qr));
+    let qr = Memo::new(move |_| ctx.snap.with(|s| s.me.qr.clone()));
+    let can_offer = Memo::new(move |_| ctx.snap.with(|s| s.me.can_offer_network));
+    let ends_at = Memo::new(move |_| ctx.snap.with(|s| s.me.offer_ends_at));
+    let starting = RwSignal::new(false);
+    let now = RwSignal::new(js_sys::Date::now());
+    let ticker =
+        set_interval_with_handle(move || now.set(js_sys::Date::now()), Duration::from_secs(1)).ok();
+    on_cleanup(move || {
+        if let Some(h) = ticker {
+            h.clear();
+        }
+        // An offered network goes with the screen, as does one still coming
+        // up; one a transfer runs over stays until the transfer ends.
+        let offered = ctx.snap.with_untracked(|s| s.me.offer_ends_at.is_some());
+        if offered || starting.get_untracked() {
+            ctx.act("stop_offering", NoArgs {});
+        }
+    });
+    let why_not = move || {
+        ctx.snap.with(|s| match &s.me.unavailable {
+            Some(e) => format!("Nearby devices are unavailable: {e}"),
+            None if s.settings.nearby != NearbyMode::Everyone => {
+                "To show a QR code, choose Everyone under Who can send to you in Settings.".into()
+            }
+            None => "The QR code shows once this device is visible nearby.".into(),
+        })
+    };
+    let offer = move |_| {
+        starting.set(true);
+        spawn_local(async move {
+            let res = run("offer_network", &NoArgs {}).await;
+            // Gone with the screen: leaving it stopped the network.
+            if starting.try_set(false).is_some() {
+                return;
+            }
+            if let Err(e) = res {
+                ctx.notify(e);
+            }
+        });
+    };
+    let minutes_left = move || {
+        ends_at
+            .get()
+            .map(|t| ((t - now.get()) / 60_000.0).ceil().max(1.0) as usize)
+    };
+
+    view! {
+        <section class="section">
+            <div class="section-head">
+                <h2>"Scan to send here"</h2>
+            </div>
+            {move || {
+                if !shown.get() {
+                    return view! {
+                        <p class="empty">"A phone with Rusp can scan a QR code to send to this device."</p>
+                        <div class="actions">
+                            <button class="btn secondary" on:click=move |_| shown.set(true)>
+                                "Show QR code"
+                            </button>
+                        </div>
+                    }
+                        .into_any();
+                }
+                match qr.get() {
+                    Some(text) => {
+                        view! {
+                            <figure class="qr-card large">
+                                <CodeQr text label="QR code to send to this device" />
+                            </figure>
+                            <p class="hint">"On the phone, open Rusp, choose Send, then Scan to send."</p>
+                            <PublicNetwork />
+                        }
+                            .into_any()
+                    }
+                    None => view! { <p class="empty">{why_not}</p> }.into_any(),
+                }
+            }}
+            <Show when=move || shown.get() && qr.with(Option::is_some)>
+                {move || {
+                    if ends_at.with(Option::is_some) {
+                        view! {
+                            <p class="hint num">
+                                {move || {
+                                    minutes_left()
+                                        .map(|m| {
+                                            format!(
+                                                "Phones can also join a direct network from this device for {}.",
+                                                plural(m, "more minute"),
+                                            )
+                                        })
+                                        .unwrap_or_default()
+                                }}
+                            </p>
+                            <div class="actions">
+                                <button class="btn ghost" on:click=move |_| ctx.act("stop_offering", NoArgs {})>
+                                    "Stop"
+                                </button>
+                            </div>
+                        }
+                            .into_any()
+                    } else if can_offer.get() {
+                        view! {
+                            <p class="hint">
+                                "No shared Wi-Fi? This device can bring up its own network for the phone."
+                            </p>
+                            <div class="actions">
+                                <button class="btn ghost" prop:disabled=move || starting.get() on:click=offer>
+                                    {move || if starting.get() { "Bringing up a network…" } else { "Bring up a network" }}
+                                </button>
+                            </div>
+                        }
+                            .into_any()
+                    } else {
+                        ().into_any()
+                    }
+                }}
+            </Show>
+        </section>
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
@@ -1348,6 +1655,7 @@ fn SettingsPanel() -> impl IntoView {
     let device_name = RwSignal::new(String::new());
     let nearby = RwSignal::new(NearbyMode::Everyone);
     let direct = RwSignal::new(true);
+    let receive_qr = RwSignal::new(false);
     let me = Memo::new(move |_| ctx.snap.with(|s| s.me.clone()));
     // Load (and reload after saving) from the backend.
     Effect::new(move |_| {
@@ -1359,6 +1667,7 @@ fn SettingsPanel() -> impl IntoView {
         device_name.set(s.device_name);
         nearby.set(s.nearby);
         direct.set(s.direct);
+        receive_qr.set(s.receive_qr);
         match s.code_style {
             CodeStyle::Digits => words.set(false),
             CodeStyle::Words(n) => {
@@ -1386,6 +1695,7 @@ fn SettingsPanel() -> impl IntoView {
             device_name: device_name.get_untracked(),
             nearby: nearby.get_untracked(),
             direct: direct.get_untracked(),
+            receive_qr: receive_qr.get_untracked(),
         };
         spawn_local(async move {
             match run("save_settings", &Args { settings }).await {
@@ -1459,6 +1769,18 @@ fn SettingsPanel() -> impl IntoView {
                 )}
                 {choice(NearbyMode::Off, "No one", "Hidden from devices nearby. You can still send to them, and use codes.")}
             </div>
+            <label class="switch qr-switch">
+                <input
+                    type="checkbox"
+                    prop:checked=move || receive_qr.get()
+                    on:change=move |ev| receive_qr.set(event_target_checked(&ev))
+                />
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="switch-text">
+                    <span class="switch-title">"Show a QR code on Receive"</span>
+                    <span class="switch-sub">"Phones scan it to send here. Needs Everyone above."</span>
+                </span>
+            </label>
             <p class="hint">
                 {move || {
                     if mobile.get() {
@@ -2293,7 +2615,9 @@ fn TransferView() -> impl IntoView {
             text: Option<String>,
         }
         let text = Some(ctx.draft.get_untracked());
-        match status.with_untracked(|s| s.to.clone()) {
+        let (to, scanned) = status.with_untracked(|s| (s.to.clone(), s.scanned));
+        match to {
+            _ if scanned => ctx.act("start_send_scanned", SendScanned { qr: None, text }),
             Some(instance) => ctx.act("start_send_to", SendTo { instance, text }),
             None => ctx.act("start_send", Args { text }),
         }
@@ -2637,5 +2961,21 @@ mod tests {
         );
         me.visible = false;
         assert_eq!(bluetooth_note(&me), None, "hidden");
+    }
+
+    #[test]
+    fn a_send_is_summed_up_for_the_question_before_it() {
+        let picked = |count, size| PickedView {
+            name: "a".into(),
+            size,
+            is_dir: count > 1,
+            count,
+        };
+        assert_eq!(send_summary(&[picked(1, 2048)], ""), "1 file (2.0 KB)");
+        assert_eq!(
+            send_summary(&[picked(1, 10), picked(3, 20)], " hi "),
+            "4 files (30 B) and a message"
+        );
+        assert_eq!(send_summary(&[], "hi"), "a message");
     }
 }

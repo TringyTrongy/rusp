@@ -10,7 +10,8 @@ use rusp_core::code::DEFAULT_WORDS;
 use rusp_core::direct::DirectHandle;
 use rusp_core::events::DirectStage;
 use rusp_core::identity::{KeyId, KnownDevice, KnownDevices};
-use rusp_core::nearby::{Device, NearbyConfig, Requests, SimpleSlot};
+use rusp_core::nearby::{Device, NearbyConfig, Requests, SimpleSlot, Target};
+use rusp_core::qr::Scanned;
 use rusp_core::relay::{Relay, RelayConfig};
 use rusp_core::transfer::Decision;
 use rusp_core::{
@@ -71,8 +72,9 @@ enum Command {
         /// Also show the code as a QR code, to scan with the Rusp app.
         #[arg(long)]
         qr: bool,
-        /// Send to a device nearby instead, without a code: its name, or the
-        /// start of a remembered device's fingerprint (see `rusp nearby`).
+        /// Send to a device nearby instead, without a code: its name, the
+        /// start of a remembered device's fingerprint (see `rusp nearby`), or
+        /// the text of the QR code it shows to receive.
         #[arg(long, value_name = "DEVICE", conflicts_with_all = ["code", "words", "qr"])]
         to: Option<String>,
     },
@@ -85,10 +87,17 @@ enum Command {
         /// without a code (also: `rusp listen`).
         #[arg(long, conflicts_with = "code")]
         nearby: bool,
+        /// Show a QR code that a phone scans to send here (implies --nearby).
+        #[arg(long, conflicts_with = "code")]
+        qr: bool,
+        /// Also bring up a Wi-Fi Direct network for a phone that shares no
+        /// network with this device, for up to 5 minutes.
+        #[arg(long, requires = "qr")]
+        offer_network: bool,
         /// Folder to save into (default: from config, else your Downloads folder).
         #[arg(short, long, value_name = "DIR")]
         out: Option<PathBuf>,
-        /// Accept without asking. With --nearby, only from remembered devices.
+        /// Accept without asking. With --nearby or --qr, only from remembered devices.
         #[arg(short, long)]
         yes: bool,
         /// Replace existing files instead of saving as "name (1).ext".
@@ -148,6 +157,11 @@ enum Command {
         /// 250 MB or more. Off keeps transfers on the local network or relay.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         direct: Option<bool>,
+        /// Show a QR code that phones scan to send here while this device
+        /// waits for devices nearby: `rusp listen`, `rusp receive --nearby`
+        /// and the terminal UI's Receive screen (needs --nearby everyone).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        receive_qr: Option<bool>,
     },
     /// Open the interactive terminal UI.
     Tui,
@@ -308,18 +322,27 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             to: None,
         }) => send(&net, paths, text, code, words, qr).await,
         Some(Command::Receive {
-            nearby: true,
+            nearby,
+            qr,
+            offer_network,
             out,
             yes,
             overwrite,
             ..
-        }) => receive_nearby(&net, out, yes, overwrite).await,
+        }) if nearby || qr => {
+            let wish = QrWish {
+                show: qr || settings.receive_qr,
+                asked: qr,
+                offer: offer_network,
+            };
+            receive_nearby(&net, out, yes, overwrite, wish).await
+        }
         Some(Command::Receive {
             code,
             out,
             yes,
             overwrite,
-            nearby: false,
+            ..
         }) => receive(&net, code, out, yes, overwrite).await,
         Some(Command::Nearby { wait }) => list_nearby(&settings, wait).await,
         Some(Command::Devices { action }) => devices(&settings, action),
@@ -344,6 +367,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             name,
             nearby,
             direct,
+            receive_qr,
         }) => config(
             settings,
             settings_path,
@@ -355,6 +379,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 name,
                 nearby,
                 direct,
+                receive_qr,
             },
         ),
     }
@@ -472,9 +497,10 @@ impl CliEvents {
             "Or scan this one, which also works when the devices share no network:".to_string(),
             String::new(),
         ];
-        for row in rusp_tui::qr::rows(&rusp_core::direct::qr_text(&code, Some(invite.expose()))) {
-            lines.push(format!("    {}", console::style(row).black().on_white()));
-        }
+        lines.extend(qr_lines(&rusp_core::direct::qr_text(
+            &code,
+            Some(invite.expose()),
+        )));
         lines.push(String::new());
         self.bar.suspend(|| {
             for line in lines {
@@ -499,9 +525,7 @@ impl CliEvents {
             // With the invite already in, if it came first.
             let invite = self.invite.lock().unwrap().clone();
             let text = rusp_core::direct::qr_text(code, invite.as_ref().map(|i| i.expose()));
-            for row in rusp_tui::qr::rows(&text) {
-                lines.push(format!("    {}", console::style(row).black().on_white()));
-            }
+            lines.extend(qr_lines(&text));
             lines.push(String::new());
         }
         self.bar.suspend(|| {
@@ -510,6 +534,14 @@ impl CliEvents {
             }
         });
     }
+}
+
+/// `text` as a QR code, indented, dark on light whatever the terminal's colours.
+fn qr_lines(text: &str) -> Vec<String> {
+    rusp_tui::qr::rows(text)
+        .into_iter()
+        .map(|row| format!("    {}", console::style(row).black().on_white()))
+        .collect()
 }
 
 /// Print a line above the progress bar. Unlike `ProgressBar::println`, this
@@ -729,9 +761,22 @@ async fn receive(
     let opts = net.options(true);
     let code = match code.or_else(|| std::env::var("RUSP_CODE").ok()) {
         Some(c) => c,
-        None => prompt("Enter the code: ")?,
+        None => {
+            if settings.receive_qr && settings.nearby == NearbyMode::Everyone {
+                eprintln!("To show the QR code phones scan to send here, run `rusp listen`.");
+            }
+            prompt("Enter the code: ")?
+        }
     };
-    let code = Code::parse(&code)?;
+    let code = match rusp_core::qr::read(&code) {
+        Scanned::SendTo(_) => bail!(
+            "That's a QR code for sending to that device: rusp send <files> --to {}",
+            code.trim()
+        ),
+        Scanned::Newer => bail!("That QR code needs a newer version of Rusp."),
+        Scanned::Code { code, .. } => Code::parse(&code)?,
+        Scanned::NotRusp => Code::parse(&code)?,
+    };
     let out_dir = out.unwrap_or_else(|| settings.download_dir());
     let ropts = ReceiveOptions {
         out_dir: out_dir.clone(),
@@ -997,6 +1042,11 @@ async fn send_to(
     if req.is_empty() {
         bail!("nothing to send: give some files or folders, or --text");
     }
+    match rusp_core::qr::read(to) {
+        Scanned::SendTo(t) => return send_scanned(net, &t, req).await,
+        Scanned::Newer => bail!("That QR code needs a newer version of Rusp."),
+        Scanned::Code { .. } | Scanned::NotRusp => {}
+    }
     let (service, _) = nearby_service(settings)?;
     eprintln!("Looking for {to}…");
     let devices = look(&service, Duration::from_millis(2500)).await;
@@ -1022,6 +1072,11 @@ async fn send_to(
     events.bar.finish_and_clear();
     let met = result?;
     eprintln!("Done.");
+    offer_to_remember(&service, &met)
+}
+
+/// After a transfer to a new device, ask whether to remember it.
+fn offer_to_remember(service: &NearbyService, met: &rusp_core::nearby::Met) -> anyhow::Result<()> {
     if met.peer.trust == Trust::New
         && std::io::stdin().is_terminal()
         && confirm(&format!(
@@ -1029,7 +1084,7 @@ async fn send_to(
             met.peer.name
         ))
     {
-        if service.remember(&met)? {
+        if service.remember(met)? {
             eprintln!("Remembered {}.", met.peer.name);
         } else {
             eprintln!("Another remembered device has that name; forget it first (`rusp devices`).");
@@ -1038,16 +1093,80 @@ async fn send_to(
     Ok(())
 }
 
+/// How far a scanned device is trusted, in a line.
+fn trust_line(name: &str, trust: Trust) -> String {
+    match trust {
+        Trust::Remembered => "A device you remembered.".into(),
+        Trust::New => "A new device. Check that both screens show the same number.".into(),
+        Trust::Mismatch => {
+            format!("This isn't the {name} you remembered. Send only if you know why it changed.")
+        }
+    }
+}
+
+/// Send to the device whose QR code's text was given.
+async fn send_scanned(net: &Net<'_>, t: &Target, req: SendRequest) -> anyhow::Result<()> {
+    let (service, _) = nearby_service(net.settings)?;
+    let info = service.describe(t);
+    if info.own {
+        bail!("That's this device's own QR code.");
+    }
+    eprintln!(
+        "Sending to {} ({}). {}",
+        info.name,
+        platform_name(info.platform),
+        trust_line(&info.name, info.trust)
+    );
+    if info.trust == Trust::Mismatch {
+        if !std::io::stdin().is_terminal() {
+            bail!("not sent: run this in a terminal to confirm");
+        }
+        if !confirm("Send anyway? [y/N] ") {
+            bail!("not sent");
+        }
+    }
+    let opts = net.options(false);
+    let events = CliEvents::new(false);
+    events
+        .bar
+        .set_message(format!("Looking for {}…", info.name));
+    let sending = service.send_to_target(t, req, &opts, &events);
+    let result = until_done(sending, &opts.cancel, &events.bar).await;
+    if let Err(rusp_core::Error::Cancelled) = result {
+        events.abandon();
+        bail!("cancelled");
+    }
+    events.bar.finish_and_clear();
+    let met = result?;
+    eprintln!("Done.");
+    offer_to_remember(&service, &met)
+}
+
+/// Whether `rusp receive` shows a QR code to send here, and offers a
+/// network with it.
+struct QrWish {
+    show: bool,
+    /// Asked for on the command line, not only in the settings.
+    asked: bool,
+    offer: bool,
+}
+
 async fn receive_nearby(
     net: &Net<'_>,
     out: Option<PathBuf>,
     yes: bool,
     overwrite: bool,
+    wish: QrWish,
 ) -> anyhow::Result<()> {
     let settings = net.settings;
     if settings.nearby == NearbyMode::Off {
         bail!(
             "receiving from devices nearby is off; turn it on with `rusp config --nearby everyone`"
+        );
+    }
+    if wish.asked && settings.nearby == NearbyMode::Known {
+        bail!(
+            "A QR code to receive needs `rusp config --nearby everyone`. Now only remembered devices can send."
         );
     }
     let out_dir = out.unwrap_or_else(|| settings.download_dir());
@@ -1079,9 +1198,62 @@ async fn receive_nearby(
             "Only devices you remembered can send (`rusp config --nearby everyone` lets anyone ask)."
         );
     }
+    // Phones that share no network with this one can still reach it.
+    let over_bluetooth = || service.bluetooth().is_some() && service.bluetooth_problem().is_none();
+    let mut offer = None;
+    if wish.offer {
+        eprintln!("Bringing up a network for phones…");
+        match service.offer_network(&net.options(false)).await {
+            Ok(o) => offer = Some(Box::pin(o.closed())),
+            Err(e) => {
+                eprintln!("No network for phones: {e}");
+                if over_bluetooth() {
+                    eprintln!("Phones reach it over Bluetooth instead.");
+                }
+            }
+        }
+    }
+    if wish.show
+        && let Some(text) = service.receive_qr()
+    {
+        let mut lines = vec![String::new()];
+        lines.extend(qr_lines(&text));
+        lines.push(String::new());
+        lines.push("Scan with Rusp on a phone (Send, then Scan to send) to send here.".into());
+        if offer.is_some() {
+            lines.push(
+                "This one also lets a phone join a direct network from this PC for 5 minutes."
+                    .into(),
+            );
+        }
+        for line in lines {
+            eprintln!("{line}");
+        }
+    }
     loop {
         let request = tokio::select! {
             r = requests.next() => r.context("Nearby devices stopped")?,
+            () = async { offer.as_mut().expect("offered").await }, if offer.is_some() => {
+                offer = None;
+                // The QR code above still offers the network that went.
+                let how = if over_bluetooth() {
+                    "on this network and over Bluetooth"
+                } else {
+                    "on this network"
+                };
+                match service.receive_qr() {
+                    Some(text) if wish.show => {
+                        eprintln!();
+                        for line in qr_lines(&text) {
+                            eprintln!("{line}");
+                        }
+                        eprintln!();
+                        eprintln!("The direct network is closed. Phones scan this QR code instead, {how}.");
+                    }
+                    _ => eprintln!("The direct network is closed. Phones reach this device {how}."),
+                }
+                continue;
+            }
             _ = tokio::signal::ctrl_c() => bail!("stopped"),
         };
         let events = CliEvents::new(false);
@@ -1341,6 +1513,7 @@ struct ConfigChanges {
     name: Option<String>,
     nearby: Option<NearbyMode>,
     direct: Option<bool>,
+    receive_qr: Option<bool>,
 }
 
 fn config(
@@ -1356,6 +1529,7 @@ fn config(
         name,
         nearby,
         direct,
+        receive_qr,
     } = c;
     let path = path.context("no config directory on this platform")?;
     let changed = net.relay.is_some()
@@ -1365,7 +1539,8 @@ fn config(
         || download_dir.is_some()
         || name.is_some()
         || nearby.is_some()
-        || direct.is_some();
+        || direct.is_some()
+        || receive_qr.is_some();
     if let Some(r) = net.relay {
         settings.relay = Some(r).filter(|r| !r.trim().is_empty());
     }
@@ -1390,6 +1565,9 @@ fn config(
     }
     if let Some(d) = direct {
         settings.direct = d;
+    }
+    if let Some(q) = receive_qr {
+        settings.receive_qr = q;
     }
     if changed {
         settings.save(&path)?;
@@ -1428,6 +1606,14 @@ fn config(
             "on (big transfers use a direct Wi-Fi link when faster)"
         } else {
             "off (local network or relay only)"
+        }
+    );
+    println!(
+        "receive qr     {}",
+        match (settings.receive_qr, settings.nearby) {
+            (false, _) => "off",
+            (true, NearbyMode::Everyone) => "on (phones scan it to send here)",
+            (true, _) => "on, but shown only with --nearby everyone",
         }
     );
     println!("config file    {}", path.display());
@@ -1607,6 +1793,54 @@ mod tests {
         p.check = None;
         p.knows_you = true;
         assert_eq!(describe_peer(&p), ["✓ Bob's Phone (Android, remembered)"]);
+    }
+
+    #[test]
+    fn a_qr_code_to_receive_is_asked_for_on_receive() {
+        let cli = Cli::try_parse_from(args("rusp receive --qr --offer-network -y")).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Receive {
+                qr: true,
+                offer_network: true,
+                nearby: false,
+                yes: true,
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(rewrite_args(args("rusp listen --qr"))).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Receive {
+                qr: true,
+                nearby: true,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(args("rusp receive --qr 482913")).is_err());
+        assert!(Cli::try_parse_from(args("rusp receive --offer-network")).is_err());
+        let cli = Cli::try_parse_from(args("rusp config --receive-qr on")).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Config {
+                receive_qr: Some(true),
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(args("rusp config --receive-qr sometimes")).is_err());
+    }
+
+    #[test]
+    fn a_scanned_device_is_trusted_as_far_as_it_was_remembered() {
+        assert_eq!(
+            trust_line("Bob's PC", Trust::Mismatch),
+            "This isn't the Bob's PC you remembered. Send only if you know why it changed."
+        );
+        assert_eq!(
+            trust_line("Bob's PC", Trust::Remembered),
+            "A device you remembered."
+        );
+        assert!(trust_line("Bob's PC", Trust::New).contains("same number"));
     }
 
     #[test]

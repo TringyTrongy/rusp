@@ -2746,3 +2746,207 @@ async fn a_qr_code_whose_network_cant_be_joined_still_works_as_a_code() {
     assert_eq!((sp.networks(), sp.teardowns()), (1, 1));
     assert_eq!(rp.networks(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// A network offered with a receiving device's QR code
+// ---------------------------------------------------------------------------
+
+struct Shown {
+    svc: rusp_core::nearby::NearbyService,
+    requests: rusp_core::nearby::Requests,
+    _dir: tempfile::TempDir,
+}
+
+/// A device on presence port `port` with `provider`, visible when `visible`.
+fn shown(name: &str, port: u16, provider: &Provider, visible: bool, offer_for: Duration) -> Shown {
+    use rusp_core::nearby::{Limits, NearbyConfig, NearbyService, SimpleSlot};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = NearbyConfig::new(dir.path(), name, Platform::Linux);
+    cfg.presence_port = port;
+    cfg.loopback = true;
+    cfg.direct = Some(provider.handle.clone());
+    cfg.limits = Limits {
+        cooldown: Duration::ZERO,
+        mute: Duration::ZERO,
+        offer_for,
+        // Never found on the local network, so only the offered network is left.
+        find_scanned: Duration::from_millis(1),
+        ..Limits::default()
+    };
+    let (svc, requests) = NearbyService::start(cfg, Arc::new(SimpleSlot::default())).unwrap();
+    svc.set_visible(visible).unwrap();
+    Shown {
+        svc,
+        requests,
+        _dir: dir,
+    }
+}
+
+fn offer_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(39_650);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn scanned(s: &Shown) -> rusp_core::nearby::Target {
+    let text = s.svc.receive_qr().expect("a QR code");
+    rusp_core::nearby::Target::decode(&text).expect("reads back")
+}
+
+async fn closed_within(offer: rusp_core::nearby::NetworkOffer, within: Duration) {
+    tokio::time::timeout(within, offer.closed())
+        .await
+        .expect("the network went");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_offered_with_the_qr_code_is_in_it_until_stopped() {
+    let rp = provider(config());
+    let pc = shown("PC", offer_port(), &rp, false, Duration::from_secs(300));
+    let ropts = opts(&rp, fast_timeouts());
+    let refused = pc.svc.offer_network(&ropts).await;
+    assert!(
+        matches!(&refused, Err(Error::Input(m)) if m == "Show the QR code first"),
+        "{:?}",
+        refused.err()
+    );
+    pc.svc.set_visible(true).unwrap();
+    assert!(pc.svc.can_offer_network());
+    assert!(!scanned(&pc).has_invite());
+
+    let offer = pc.svc.offer_network(&ropts).await.unwrap();
+    assert!(scanned(&pc).has_invite());
+    assert!(pc.svc.offering().is_some());
+    assert_eq!(rp.networks(), 1);
+    // Asking again keeps the one network.
+    let again = pc.svc.offer_network(&ropts).await.unwrap();
+    assert_eq!(rp.networks(), 1);
+
+    pc.svc.stop_offering();
+    closed_within(offer, Duration::from_secs(5)).await;
+    closed_within(again, Duration::from_secs(1)).await;
+    assert_eq!(rp.teardowns(), 1);
+    assert!(pc.svc.offering().is_none());
+    assert!(!scanned(&pc).has_invite());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offered_network_nobody_joins_goes_after_a_while() {
+    let rp = provider(config());
+    let pc = shown("PC", offer_port(), &rp, true, Duration::from_millis(300));
+    let offer = pc
+        .svc
+        .offer_network(&opts(&rp, fast_timeouts()))
+        .await
+        .unwrap();
+    closed_within(offer, Duration::from_secs(5)).await;
+    assert_eq!((rp.networks(), rp.teardowns()), (1, 1));
+    assert!(!scanned(&pc).has_invite());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_while_the_network_comes_up_keeps_it_from_staying() {
+    let mut c = config();
+    c.host_delay = Duration::from_millis(500);
+    let rp = provider(c);
+    let pc = shown("PC", offer_port(), &rp, true, Duration::from_secs(300));
+    let ropts = opts(&rp, fast_timeouts());
+    let offering = pc.svc.offer_network(&ropts);
+    let stopping = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        pc.svc.stop_offering();
+    };
+    let (offered, ()) = tokio::join!(offering, stopping);
+    assert!(offered.is_err());
+    assert_eq!((rp.networks(), rp.teardowns()), (1, 1));
+    assert!(pc.svc.offering().is_none());
+    assert!(!scanned(&pc).has_invite());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hiding_while_the_network_comes_up_keeps_it_from_staying() {
+    let mut c = config();
+    c.host_delay = Duration::from_millis(500);
+    let rp = provider(c);
+    let pc = shown("PC", offer_port(), &rp, true, Duration::from_secs(300));
+    let ropts = opts(&rp, fast_timeouts());
+    let offering = pc.svc.offer_network(&ropts);
+    let hiding = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        pc.svc.set_visible(false).unwrap();
+    };
+    let (offered, ()) = tokio::join!(offering, hiding);
+    assert!(offered.is_err());
+    assert_eq!((rp.networks(), rp.teardowns()), (1, 1));
+    assert!(pc.svc.offering().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hiding_takes_the_offered_network_down() {
+    let rp = provider(config());
+    let pc = shown("PC", offer_port(), &rp, true, Duration::from_secs(300));
+    let offer = pc
+        .svc
+        .offer_network(&opts(&rp, fast_timeouts()))
+        .await
+        .unwrap();
+    pc.svc.set_visible(false).unwrap();
+    closed_within(offer, Duration::from_secs(5)).await;
+    assert_eq!(rp.teardowns(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_sends_over_the_network_the_qr_code_offers() {
+    let (pp, rp) = (provider(config()), provider(config()));
+    let port = offer_port();
+    let mut pc = shown("PC", port, &rp, true, Duration::from_secs(300));
+    let phone = shown("Phone", port, &pp, false, Duration::from_secs(300));
+    let ropts = opts(&rp, fast_timeouts());
+    let offer = pc.svc.offer_network(&ropts).await.unwrap();
+    let t = scanned(&pc);
+    assert!(t.has_invite());
+
+    let dst = tempfile::tempdir().unwrap();
+    let events = Rec::default();
+    let req = SendRequest {
+        text: Some("over the offered network".into()),
+        ..SendRequest::default()
+    };
+    let popts = opts(&pp, fast_timeouts());
+    let sending = phone.svc.send_to_target(&t, req, &popts, &events);
+    let receiving = async {
+        let r = pc.requests.next().await.unwrap();
+        // Leaving the Receive screen now leaves the transfer alone.
+        pc.svc.stop_offering();
+        let out = ReceiveOptions {
+            out_dir: dst.path().to_path_buf(),
+            overwrite: false,
+        };
+        r.receive(&out, &ropts, &NoEvents, |_| async { true }).await
+    };
+    let (met, got) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(sending, receiving)
+    })
+    .await
+    .expect("done in time");
+    assert_eq!(met.unwrap().peer.name, "PC");
+    assert_eq!(
+        got.unwrap().text.as_deref(),
+        Some("over the offered network")
+    );
+    assert!(
+        events.events().iter().any(|e| matches!(
+            e,
+            Event::Connected {
+                via: Via::Direct { .. }
+            }
+        )),
+        "{:?}",
+        events.events()
+    );
+    assert!(events.saw(DirectStage::Joining));
+    assert_eq!(pp.ways(), vec![(HostKind::WfdGroup, JoinKind::P2pJoin)]);
+    // Both sides take the network down once the transfer is over.
+    closed_within(offer, Duration::from_secs(5)).await;
+    assert_eq!((rp.networks(), rp.teardowns()), (1, 1));
+    assert_eq!((pp.networks(), pp.teardowns()), (1, 1));
+}

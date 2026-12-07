@@ -32,6 +32,9 @@ pub struct Settings {
     /// between the two devices where they can. Off keeps every transfer on
     /// the local network or the relay.
     pub direct: bool,
+    /// Show a QR code that phones scan to send here while this device
+    /// waits for devices nearby.
+    pub receive_qr: bool,
 }
 
 /// One-off overrides from flags or environment variables; never saved.
@@ -54,6 +57,7 @@ impl fmt::Debug for Settings {
             .field("device_name", &self.device_name)
             .field("nearby", &self.nearby)
             .field("direct", &self.direct)
+            .field("receive_qr", &self.receive_qr)
             .finish()
     }
 }
@@ -80,6 +84,7 @@ impl Default for Settings {
             device_name: None,
             nearby: NearbyMode::Everyone,
             direct: true,
+            receive_qr: false,
         }
     }
 }
@@ -219,6 +224,7 @@ mod tests {
         }
         assert!(format!("{settings:?}").contains("relay.example.com:9009"));
         assert!(format!("{:?}", Settings::default()).contains("relay_password: None"));
+        assert!(format!("{:?}", Settings::default()).contains("receive_qr: false"));
     }
 
     #[test]
@@ -235,6 +241,7 @@ mod tests {
         assert!(!s.lan);
         assert_eq!(s.nearby, NearbyMode::Everyone);
         assert!(s.direct, "direct connection is on unless turned off");
+        assert!(!s.receive_qr, "no QR code to receive unless turned on");
         assert_eq!(s.device_name, None);
         assert!(!s.device_name().is_empty());
 
@@ -242,6 +249,7 @@ mod tests {
             device_name: Some("  Den PC\u{202e} ".into()),
             nearby: NearbyMode::Known,
             direct: false,
+            receive_qr: true,
             ..s
         };
         s.save(&path).unwrap();

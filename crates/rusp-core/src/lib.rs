@@ -24,6 +24,7 @@ pub mod identity;
 pub mod lan;
 pub mod nearby;
 pub mod protocol;
+pub mod qr;
 pub mod relay;
 pub mod route;
 pub mod session;

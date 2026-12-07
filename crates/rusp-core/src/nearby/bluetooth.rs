@@ -73,7 +73,6 @@ pub struct BleHint {
 
 #[derive(Default)]
 struct State {
-    direct: Option<DirectHandle>,
     /// Scans running, and sends waiting on an answer.
     listeners: usize,
     /// Reads what the radio hears.
@@ -110,24 +109,13 @@ pub(crate) struct Bluetooth {
 }
 
 impl Bluetooth {
-    pub(crate) fn new(radio: RadioHandle, direct: Option<DirectHandle>) -> Bluetooth {
+    pub(crate) fn new(radio: RadioHandle) -> Bluetooth {
         Bluetooth {
             radio,
             heard: Mutex::default(),
-            state: Mutex::new(State {
-                direct,
-                ..State::default()
-            }),
+            state: Mutex::default(),
             joins: broadcast::channel(4).0,
         }
-    }
-
-    pub(crate) fn set_direct(&self, direct: Option<DirectHandle>) {
-        self.state.lock().unwrap().direct = direct;
-    }
-
-    fn direct(&self) -> Option<DirectHandle> {
-        self.state.lock().unwrap().direct.clone()
     }
 
     /// Why this device can't be found over Bluetooth now, if it can't.
@@ -151,12 +139,17 @@ impl Bluetooth {
 }
 
 /// What this device can do towards a link set up over Bluetooth.
-fn own_caps(shared: &Shared, direct: Option<&DirectHandle>) -> Caps {
-    let mut caps = Caps {
+pub(super) fn own_caps(shared: &Shared, direct: Option<&DirectHandle>) -> Caps {
+    Caps {
         busy: shared.slot.busy(),
         known_only: shared.mode() == NearbyMode::Known,
-        ..Caps::default()
-    };
+        ..link_caps(direct)
+    }
+}
+
+/// The links `direct` can host and join, and nothing else.
+pub(super) fn link_caps(direct: Option<&DirectHandle>) -> Caps {
+    let mut caps = Caps::default();
     if let Some(d) = direct {
         let dc = d.0.caps();
         if dc.blocked.is_none() && !matches!(dc.perm, Perm::Denied) {
@@ -167,6 +160,20 @@ fn own_caps(shared: &Shared, direct: Option<&DirectHandle>) -> Caps {
         }
     }
     caps
+}
+
+/// What the device tagged `tag` said it can do, if it was heard lately.
+pub(super) fn heard_caps(shared: &Shared, tag: Tag) -> Option<Caps> {
+    let bt = shared.bluetooth.as_ref()?;
+    bt.heard.lock().unwrap().get(&tag).map(|h| h.caps)
+}
+
+/// Whether a network for a request over Bluetooth is up or being set up.
+pub(super) fn linking(shared: &Shared) -> bool {
+    shared.bluetooth.as_ref().is_some_and(|bt| {
+        let st = bt.state.lock().unwrap();
+        st.incoming.as_ref().is_some_and(|t| !t.is_finished())
+    })
 }
 
 fn own_tag(shared: &Shared) -> Tag {
@@ -185,13 +192,14 @@ pub(crate) fn refresh(shared: &Arc<Shared>) {
     let findable = visible && shared.mode() != NearbyMode::Known;
     let radio = bt.radio.0.state();
     let ready = radio == RadioState::Ready;
+    let direct = shared.direct();
     let mut st = bt.state.lock().unwrap();
     if ready && std::mem::take(&mut st.unready) {
         // Back on: a failure from now on says so anew.
         st.problem = None;
     }
     let presence = || {
-        let caps = own_caps(shared, st.direct.as_ref());
+        let caps = own_caps(shared, direct.as_ref());
         let name = if caps.known_only {
             String::new()
         } else {
@@ -640,7 +648,8 @@ enum Incoming {
 }
 
 /// Act on a request for this device, unless one is being acted on, the
-/// device is busy, hidden or known-only, or a request ended lately.
+/// device is busy, hidden, known-only or offering a network of its own,
+/// or a request ended lately.
 fn incoming(shared: &Arc<Shared>, req: Incoming) {
     let Some(bt) = &shared.bluetooth else {
         return;
@@ -651,18 +660,18 @@ fn incoming(shared: &Arc<Shared>, req: Incoming) {
     let visible = shared.visible.lock().unwrap().is_some();
     // Nobody lists a known-only device over Bluetooth, so a request for
     // one comes from a stranger.
-    if !visible || shared.mode() == NearbyMode::Known || shared.slot.busy() {
+    if !visible || shared.mode() == NearbyMode::Known || shared.offers() || shared.slot.busy() {
         return;
     }
+    let Some(direct) = shared.direct() else {
+        return;
+    };
     let mut st = bt.state.lock().unwrap();
     let running = st.incoming.as_ref().is_some_and(|t| !t.is_finished());
     let resting = st.quiet_until.is_some_and(|t| Instant::now() < t);
     if running || resting {
         return;
     }
-    let Some(direct) = st.direct.clone() else {
-        return;
-    };
     let task = {
         let shared = Arc::clone(shared);
         async move {
@@ -774,16 +783,27 @@ fn on_net(local: &[IpAddr], ip: IpAddr) -> bool {
 
 /// How many requests have taken the slot so far, to tell later whether a
 /// transfer started since.
-fn taken(shared: &Shared) -> u64 {
+pub(super) fn taken(shared: &Shared) -> u64 {
     shared.taken.lock().unwrap().count
 }
 
 /// Whether a transfer over the network on `local` took the slot after
+/// `since`.
+pub(super) fn took(shared: &Shared, since: u64, local: &[IpAddr]) -> bool {
+    shared.taken.lock().unwrap().since_on(since, local)
+}
+
+/// Whether a transfer over the network on `local` took the slot after
 /// `since`, waiting up to `within`.
-async fn started(shared: &Shared, since: u64, local: &[IpAddr], within: Duration) -> bool {
+pub(super) async fn started(
+    shared: &Shared,
+    since: u64,
+    local: &[IpAddr],
+    within: Duration,
+) -> bool {
     let until = Instant::now() + within;
     while Instant::now() < until {
-        if shared.taken.lock().unwrap().since_on(since, local) {
+        if took(shared, since, local) {
             return true;
         }
         sleep(Duration::from_millis(250)).await;
@@ -796,33 +816,39 @@ async fn started(shared: &Shared, since: u64, local: &[IpAddr], within: Duration
 async fn hold(shared: &Shared, held: Held, since: u64) -> bool {
     let used = started(shared, since, &held.local_ips(), UNUSED).await;
     if used {
-        while shared.slot.busy() {
-            sleep(Duration::from_millis(500)).await;
-        }
+        finished(shared).await;
     }
     held.close().await;
     used
+}
+
+/// Wait until the transfer that holds the slot ends.
+pub(super) async fn finished(shared: &Shared) {
+    while shared.slot.busy() {
+        sleep(Duration::from_millis(500)).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Asking
 // ---------------------------------------------------------------------------
 
-/// Set up a network with `device`, heard only over Bluetooth, and find it
-/// there. Returns it as presence lists it on that network, with the network.
+/// Set up a network with `name`, a device heard over Bluetooth or named by
+/// its QR code, and find it there. Returns it as presence lists it on that
+/// network, with the network.
 pub(crate) async fn reach(
     shared: &Arc<Shared>,
-    device: &Device,
+    name: &str,
+    hint: BleHint,
     events: &dyn EventSink,
 ) -> Result<(Device, Held)> {
-    let unreachable = || Error::Input(format!("{} can't be reached from here", device.name));
-    let (Some(bt), Some(hint)) = (&shared.bluetooth, device.ble) else {
+    let unreachable = || Error::Input(format!("{name} can't be reached from here"));
+    let Some(bt) = &shared.bluetooth else {
         return Err(unreachable());
     };
-    let Some(direct) = bt.direct() else {
+    let Some(direct) = shared.direct() else {
         return Err(Error::Input(format!(
-            "Turn on Direct connection to send to {} over Bluetooth",
-            device.name
+            "Turn on Direct connection to send to {name} over Bluetooth"
         )));
     };
     let own = own_caps(shared, Some(&direct));
@@ -871,7 +897,7 @@ pub(crate) async fn reach(
             .await
             .ok()
             .flatten()
-            .ok_or_else(|| Error::Input(format!("{} didn't answer", device.name)))?;
+            .ok_or_else(|| Error::Input(format!("{name} didn't answer")))?;
             drop(requesting);
             stage(DirectStage::Joining, "Joining the network");
             (join(&direct, &network).await?, None)
@@ -886,8 +912,7 @@ pub(crate) async fn reach(
         None => {
             held.close().await;
             Err(Error::Input(format!(
-                "{} didn't show up on the network",
-                device.name
+                "{name} didn't show up on the network"
             )))
         }
     }
@@ -895,7 +920,7 @@ pub(crate) async fn reach(
 
 /// Look for the device tagged `tag` at an address on the network `local`
 /// are this device's addresses on.
-async fn find_on(shared: &Arc<Shared>, tag: Tag, local: &[IpAddr]) -> Option<Device> {
+pub(super) async fn find_on(shared: &Arc<Shared>, tag: Tag, local: &[IpAddr]) -> Option<Device> {
     let (tx, mut rx) = watch::channel(Vec::new());
     let (_probes, probe_rx) = mpsc::unbounded_channel();
     let task = shared
