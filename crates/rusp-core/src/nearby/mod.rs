@@ -16,6 +16,7 @@ mod client;
 mod listener;
 pub mod presence;
 pub mod radio;
+mod target;
 
 use std::fmt;
 use std::io;
@@ -23,7 +24,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
@@ -31,8 +32,9 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::crypto::noise::Check;
-use crate::direct::DirectHandle;
-use crate::error::Result;
+use crate::direct::invite::{self, Invite};
+use crate::direct::{DirectHandle, Side};
+use crate::error::{Error, Result};
 use crate::events::{EventSink, PeerView, Trust};
 use crate::identity::{Identity, KeyId, KnownDevice, KnownDevices, PublicKey, sanitize_name};
 use crate::protocol::Platform;
@@ -43,6 +45,7 @@ pub use bluetooth::BleHint;
 pub use listener::{Request, Requests};
 use presence::{Announce, Instance};
 pub use radio::{Radio, RadioHandle, RadioState};
+pub use target::{PREFIX as RECEIVE_PREFIX, Target};
 
 /// The UDP port of presence packets.
 pub const PRESENCE_PORT: u16 = 9010;
@@ -87,6 +90,11 @@ pub struct Limits {
     pub cooldown: Duration,
     /// How long one declined three times in ten minutes is ignored.
     pub mute: Duration,
+    /// How long a sender looks on the local network for the device whose
+    /// QR code it scanned.
+    pub find_scanned: Duration,
+    /// How long a network offered with the QR code stays up unused.
+    pub offer_for: Duration,
 }
 
 impl Default for Limits {
@@ -99,6 +107,8 @@ impl Default for Limits {
             expire: Duration::from_secs(10),
             cooldown: Duration::from_secs(30),
             mute: Duration::from_secs(600),
+            find_scanned: Duration::from_secs(4),
+            offer_for: Duration::from_secs(300),
         }
     }
 }
@@ -217,6 +227,48 @@ pub struct Met {
     addr: IpAddr,
 }
 
+/// Who a scanned QR code names, as this device sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetInfo {
+    /// The remembered name, else what it calls itself.
+    pub name: String,
+    pub platform: Platform,
+    pub trust: Trust,
+    /// It is this device.
+    pub own: bool,
+}
+
+/// A network offered with the QR code. Ends when it is taken down.
+pub struct NetworkOffer(watch::Receiver<bool>);
+
+impl NetworkOffer {
+    /// Wait until the network is down.
+    pub async fn closed(mut self) {
+        let _ = self.0.wait_for(|closed| *closed).await;
+    }
+}
+
+/// How long a worked out QR code is shown before it is worked out again,
+/// for addresses that changed.
+const QR_FOR: Duration = Duration::from_secs(10);
+
+struct QrCache {
+    at: Instant,
+    text: String,
+    can_host: bool,
+}
+
+/// A network this device brought up for phones that scan its QR code.
+struct Offered {
+    invite: Invite,
+    until: Instant,
+    stop: Arc<Notify>,
+    /// Asked to stop: no longer shown or put in the QR code, though a
+    /// transfer over it may keep it up a while.
+    stopping: bool,
+    closed: watch::Receiver<bool>,
+}
+
 /// What a visible device is called and who may send to it.
 struct State {
     name: String,
@@ -254,6 +306,15 @@ pub(crate) struct Shared {
     bluetooth: Option<bluetooth::Bluetooth>,
     /// The requests that have taken the slot.
     taken: Mutex<bluetooth::Taken>,
+    /// What reaches devices that share no network with this one.
+    direct: Mutex<Option<DirectHandle>>,
+    /// The QR code to send here, as last worked out.
+    qr: Mutex<Option<QrCache>>,
+    offered: Mutex<Option<Offered>>,
+    /// A network for the QR code is being brought up.
+    offering: AtomicBool,
+    /// Stopping was asked for while the network was being brought up.
+    stop_asked: AtomicBool,
 }
 
 impl Shared {
@@ -268,6 +329,104 @@ impl Shared {
 
     fn mode(&self) -> NearbyMode {
         self.state.lock().unwrap().mode
+    }
+
+    fn direct(&self) -> Option<DirectHandle> {
+        self.direct.lock().unwrap().clone()
+    }
+
+    /// Work the QR code out afresh next time it is asked for.
+    fn forget_qr(&self) {
+        *self.qr.lock().unwrap() = None;
+    }
+
+    /// The QR code that phones scan to send here, and whether this device
+    /// can bring up a network for them. `None` unless the device is visible
+    /// to everyone.
+    fn receive_qr(&self) -> Option<(String, bool)> {
+        if !self.visible_to_everyone() {
+            return None;
+        }
+        if let Some(c) = &*self.qr.lock().unwrap()
+            && c.at.elapsed() < QR_FOR
+        {
+            return Some((c.text.clone(), c.can_host));
+        }
+        let links = bluetooth::link_caps(self.direct().as_ref());
+        let invite = self
+            .offered
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|o| !o.stopping)
+            .map(|o| o.invite.clone());
+        let target = Target {
+            key: *self.identity.public(),
+            platform: self.platform,
+            tag: advert::tag_of(&self.instance),
+            // Without a radio, nobody asks for a link over Bluetooth.
+            caps: if self.bluetooth.is_some() {
+                links
+            } else {
+                advert::Caps::default()
+            },
+            addrs: target::qr_addrs(self),
+            name: self.name(),
+            invite,
+        };
+        let text = target.encode();
+        let can_host = links.host_group || links.host_paired;
+        *self.qr.lock().unwrap() = Some(QrCache {
+            at: Instant::now(),
+            text: text.clone(),
+            can_host,
+        });
+        Some((text, can_host))
+    }
+
+    /// Whether the device is visible and anyone may send to it.
+    fn visible_to_everyone(&self) -> bool {
+        let everyone = {
+            let st = self.state.lock().unwrap();
+            st.wanted && st.mode == NearbyMode::Everyone
+        };
+        everyone && self.visible.lock().unwrap().is_some()
+    }
+
+    /// What to call the device `t` names.
+    fn target_name(&self, t: &Target) -> String {
+        let known = self.known();
+        match known.get(&t.key).filter(|d| d.remembered) {
+            Some(d) => d.display_name().to_string(),
+            None if t.name.is_empty() => "Unnamed device".into(),
+            None => t.name.clone(),
+        }
+    }
+
+    /// Take the offered network down, or keep one still being brought up
+    /// from staying.
+    fn stop_offering(&self) {
+        let mut offered = self.offered.lock().unwrap();
+        match offered.as_mut() {
+            Some(o) if !o.stopping => {
+                o.stopping = true;
+                o.stop.notify_one();
+            }
+            Some(_) => return,
+            None => {
+                if self.offering.load(Ordering::Acquire) {
+                    self.stop_asked.store(true, Ordering::Release);
+                }
+                return;
+            }
+        }
+        drop(offered);
+        self.forget_qr();
+    }
+
+    /// Whether a network for the QR code is up or being brought up.
+    fn offers(&self) -> bool {
+        self.offering.load(Ordering::Acquire) || self.offered.lock().unwrap().is_some()
     }
 
     /// The known devices as the file has them now: the CLI or the terminal
@@ -381,16 +540,24 @@ impl Shared {
     }
 
     fn hide_all(self: &Arc<Self>) {
+        self.stop_offering();
         self.hide();
         bluetooth::shut(self);
     }
 
     /// Be visible exactly when the frontend wants it and the mode allows it.
     fn apply(self: &Arc<Self>) -> io::Result<()> {
-        let on = {
+        let (on, everyone) = {
             let st = self.state.lock().unwrap();
-            st.wanted && st.mode != NearbyMode::Off
+            (
+                st.wanted && st.mode != NearbyMode::Off,
+                st.wanted && st.mode == NearbyMode::Everyone,
+            )
         };
+        self.forget_qr();
+        if !everyone {
+            self.stop_offering();
+        }
         if on {
             self.show()?;
             if let Some(v) = &*self.visible.lock().unwrap() {
@@ -452,10 +619,13 @@ impl NearbyService {
             announces: broadcast::channel(16).0,
             requests,
             visible: Mutex::new(None),
-            bluetooth: cfg
-                .radio
-                .map(|radio| bluetooth::Bluetooth::new(radio, cfg.direct)),
+            bluetooth: cfg.radio.map(bluetooth::Bluetooth::new),
             taken: Default::default(),
+            direct: Mutex::new(cfg.direct),
+            qr: Mutex::new(None),
+            offered: Mutex::new(None),
+            offering: AtomicBool::new(false),
+            stop_asked: AtomicBool::new(false),
         });
         Ok((NearbyService(Arc::new(Owner(shared))), Requests(rx)))
     }
@@ -533,10 +703,141 @@ impl NearbyService {
     /// The direct-link provider that reaches devices found over Bluetooth,
     /// while "Direct connection" is on.
     pub fn set_direct(&self, direct: Option<DirectHandle>) {
-        if let Some(bt) = &self.shared().bluetooth {
-            bt.set_direct(direct);
-        }
+        *self.shared().direct.lock().unwrap() = direct;
+        self.shared().forget_qr();
         bluetooth::refresh(self.shared());
+    }
+
+    /// The text of the QR code that phones scan to send here. `None` unless
+    /// the device is visible to everyone. Worked out again every few
+    /// seconds, so it is cheap to ask for often.
+    pub fn receive_qr(&self) -> Option<String> {
+        self.shared().receive_qr().map(|(text, _)| text)
+    }
+
+    /// Whether [`offer_network`](Self::offer_network) can bring up a network
+    /// now, as far as this device knows without asking anyone.
+    pub fn can_offer_network(&self) -> bool {
+        self.shared().receive_qr().is_some_and(|(_, can)| can)
+    }
+
+    /// Who a scanned QR code names, as this device knows it.
+    pub fn describe(&self, t: &Target) -> TargetInfo {
+        let shared = self.shared();
+        TargetInfo {
+            name: shared.target_name(t),
+            platform: t.platform,
+            trust: shared.trust(&t.key, &t.name),
+            own: t.key == *shared.identity.public(),
+        }
+    }
+
+    /// Send `req` to the device a scanned QR code names, wherever it can be
+    /// found: on the local network, on the network the QR code offers, or
+    /// over Bluetooth. The device must prove the key the QR code holds. As
+    /// with [`send_to`](Self::send_to), only the direct-link part of `opts`
+    /// and its cancel apply.
+    pub async fn send_to_target(
+        &self,
+        target: &Target,
+        req: SendRequest,
+        opts: &Options,
+        events: &dyn EventSink,
+    ) -> Result<Met> {
+        client::send_to_target(self.shared(), target, req, opts, events).await
+    }
+
+    /// Bring up a Wi-Fi Direct network and add how to join it to the QR
+    /// code, for a phone that shares no network with this device. It stays
+    /// up for [`Limits::offer_for`] unless a transfer over it starts, and
+    /// goes once that transfer ends. Only the direct-link part of `opts`
+    /// applies.
+    pub async fn offer_network(&self, opts: &Options) -> Result<NetworkOffer> {
+        let shared = self.shared();
+        if shared.receive_qr().is_none() {
+            return Err(Error::Input("Show the QR code first".into()));
+        }
+        match &*shared.offered.lock().unwrap() {
+            Some(o) if o.stopping => {
+                return Err(Error::Input(
+                    "The last network is still being taken down. Try again in a moment.".into(),
+                ));
+            }
+            Some(o) => return Ok(NetworkOffer(o.closed.clone())),
+            None => {}
+        }
+        if bluetooth::linking(shared) || shared.offering.swap(true, Ordering::AcqRel) {
+            return Err(Error::Input("Busy setting up another link".into()));
+        }
+        shared.stop_asked.store(false, Ordering::Release);
+        let Some((link, invite)) = invite::host_network(opts, Side::Receiver).await else {
+            shared.offering.store(false, Ordering::Release);
+            return Err(Error::Input(
+                "This device can't bring up a network right now.".into(),
+            ));
+        };
+        let held = bluetooth::Held::Hosted(link);
+        let since = bluetooth::taken(shared);
+        let stop = Arc::new(Notify::new());
+        let (closed_tx, closed) = watch::channel(false);
+        // Under the lock stopping takes, so a stop asked for while the
+        // network came up is either seen here or finds it stored.
+        let stored = {
+            let mut offered = shared.offered.lock().unwrap();
+            let stopped = shared.stop_asked.swap(false, Ordering::AcqRel);
+            let keep = !stopped && shared.visible_to_everyone();
+            if keep {
+                *offered = Some(Offered {
+                    invite,
+                    until: Instant::now() + shared.limits.offer_for,
+                    stop: Arc::clone(&stop),
+                    stopping: false,
+                    closed: closed.clone(),
+                });
+            }
+            shared.offering.store(false, Ordering::Release);
+            keep
+        };
+        if !stored {
+            held.close().await;
+            return Err(Error::Input("Stopped".into()));
+        }
+        shared.forget_qr();
+        let holding = {
+            let shared = Arc::clone(shared);
+            async move {
+                let (local, within) = (held.local_ips(), shared.limits.offer_for);
+                // Stopping takes it down at once, unless a transfer over it
+                // started: that keeps it until the transfer ends.
+                let started = tokio::select! {
+                    s = bluetooth::started(&shared, since, &local, within) => s,
+                    () = stop.notified() => bluetooth::took(&shared, since, &local),
+                };
+                if started {
+                    bluetooth::finished(&shared).await;
+                }
+                held.close().await;
+                *shared.offered.lock().unwrap() = None;
+                shared.forget_qr();
+                let _ = closed_tx.send(true);
+            }
+        };
+        shared.rt.spawn(holding);
+        Ok(NetworkOffer(closed))
+    }
+
+    /// Take down the network offered with the QR code, if there is one. A
+    /// transfer over it that started keeps it until the transfer ends.
+    pub fn stop_offering(&self) {
+        self.shared().stop_offering();
+    }
+
+    /// When the network offered with the QR code goes if no transfer
+    /// starts over it; `None` without one.
+    pub fn offering(&self) -> Option<SystemTime> {
+        let offered = self.shared().offered.lock().unwrap();
+        let until = offered.as_ref().filter(|o| !o.stopping)?.until;
+        Some(SystemTime::now() + until.saturating_duration_since(Instant::now()))
     }
 
     /// Why this device, though visible, can't be found over Bluetooth, such

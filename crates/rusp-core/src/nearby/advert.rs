@@ -89,7 +89,7 @@ pub struct Caps {
 }
 
 impl Caps {
-    fn to_byte(self) -> u8 {
+    pub(crate) fn to_byte(self) -> u8 {
         u8::from(self.busy)
             | u8::from(self.known_only) << 1
             | u8::from(self.host_group) << 2
@@ -98,7 +98,7 @@ impl Caps {
             | u8::from(self.join_paired) << 5
     }
 
-    fn from_byte(b: u8) -> Caps {
+    pub(crate) fn from_byte(b: u8) -> Caps {
         Caps {
             busy: b & 1 != 0,
             known_only: b & 2 != 0,

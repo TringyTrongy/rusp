@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusp_core::events::NoEvents;
+use rusp_core::identity::key_id;
 use rusp_core::nearby::presence::{Announce, Flags, Kind, Probe};
 use rusp_core::nearby::{
-    Device, Limits, NearbyConfig, NearbyMode, NearbyService, Requests, SimpleSlot, Slot,
+    Device, Limits, NearbyConfig, NearbyMode, NearbyService, RECEIVE_PREFIX, Requests, SimpleSlot,
+    Slot, Target,
 };
 use rusp_core::transfer::{Decision, Incoming, Source};
 use rusp_core::{
@@ -740,4 +742,240 @@ async fn a_device_that_stopped_listening_is_unreachable_by_name() {
         "{sent:?}"
     );
     assert_eq!(sent.unwrap_err().to_string(), "couldn't reach Bob's Phone");
+}
+
+// ---------------------------------------------------------------------------
+// Sending to a device whose QR code was scanned
+// ---------------------------------------------------------------------------
+
+/// A receiving device's QR code, written by hand: `key` at `addrs`.
+fn qr_for(key: &[u8; 32], addrs: &[Ipv4Addr], name: &str) -> String {
+    let mut b = vec![0, 3];
+    b.extend_from_slice(key);
+    b.extend_from_slice(&[0; 4]);
+    b.push(0);
+    b.push(addrs.len() as u8);
+    for a in addrs {
+        b.extend_from_slice(&a.octets());
+    }
+    b.extend_from_slice(name.as_bytes());
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::from(RECEIVE_PREFIX);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &x in &b {
+        acc = (acc << 8) | u32::from(x);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(alphabet[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(alphabet[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+/// `b` showing its QR code, read back.
+fn qr_of(b: &Node) -> Target {
+    let text = b.svc.receive_qr().expect("a QR code while visible");
+    Target::decode(&text).expect("a QR code that reads back")
+}
+
+/// Send `t` from `a` to `b` by its QR code, and what `b` got.
+async fn send_scanned(a: &Node, b: &mut Node, t: &Target, msg: &str) -> Option<String> {
+    let dst = tempfile::tempdir().unwrap();
+    let sending = a.svc.send_to_target(t, text(msg), opts(), &NoEvents);
+    let receiving = async {
+        let r = b.requests.next().await.unwrap();
+        r.receive(&ropts(&dst), opts(), &NoEvents, |_| async { true })
+            .await
+    };
+    let (met, got) = timeout(LONG, async { tokio::join!(sending, receiving) })
+        .await
+        .unwrap();
+    assert_eq!(met.unwrap().peer.name, b.svc.name());
+    got.unwrap().text
+}
+
+/// A node started from what another left in `dir`.
+fn node_in(dir: TempDir, name: &str, port: u16) -> Node {
+    let mut cfg = NearbyConfig::new(dir.path(), name, Platform::Linux);
+    cfg.presence_port = port;
+    cfg.loopback = true;
+    cfg.limits = Limits {
+        cooldown: Duration::ZERO,
+        mute: Duration::ZERO,
+        ..Limits::default()
+    };
+    let slot = Arc::new(SimpleSlot::default());
+    let (svc, requests) = NearbyService::start(cfg, slot.clone()).unwrap();
+    Node {
+        svc,
+        requests,
+        slot,
+        _dir: dir,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scanned_qr_code_finds_the_receiver_by_its_key() {
+    let p = port();
+    let a = node("Alice's Phone", p, |_| {});
+    let mut b = node("Bob's PC", p, |_| {});
+    b.svc.set_visible(true).unwrap();
+    let bob = qr_of(&b);
+    assert_eq!(bob.name(), "Bob's PC");
+    assert_eq!(bob.platform(), Platform::Linux);
+    assert!(!bob.has_invite());
+    let got = send_scanned(&a, &mut b, &bob, "scanned").await;
+    assert_eq!(got.as_deref(), Some("scanned"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_answers_for_another_key_is_refused() {
+    let p = port();
+    let a = node("Alice's Phone", p, |_| {});
+    let mut b = visible("Bob's PC", |_| {});
+    // Bob's listener, as his presence reply gives it.
+    let asking = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let probe = Probe {
+        nonce: [1; 16],
+        instance: [2; 16],
+    };
+    asking
+        .send_to(&probe.encode(), loopback(b.svc.presence_port()))
+        .await
+        .unwrap();
+    let mut buf = [0u8; 600];
+    let (n, _) = timeout(Duration::from_secs(5), asking.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let bob = Announce::parse(&buf[..n]).unwrap();
+    // A QR code for a key Bob doesn't have, and someone answering for it
+    // with Bob's listener.
+    let other = [3u8; 32];
+    let answering = UdpSocket::bind((Ipv4Addr::LOCALHOST, p)).await.unwrap();
+    let impostor = tokio::spawn(async move {
+        let mut buf = [0u8; 600];
+        loop {
+            let (n, from) = answering.recv_from(&mut buf).await.unwrap();
+            if let Some(probe) = Probe::parse(&buf[..n]) {
+                let reply = Announce {
+                    kind: Kind::Reply,
+                    nonce: probe.nonce,
+                    key_id: key_id(&other),
+                    ..bob.clone()
+                };
+                let _ = answering.send_to(&reply.encode(), from).await;
+            }
+        }
+    });
+    let t = Target::decode(&qr_for(&other, &[Ipv4Addr::LOCALHOST], "Bob's PC")).unwrap();
+    let sent = timeout(
+        LONG,
+        a.svc.send_to_target(&t, text("hi"), opts(), &NoEvents),
+    )
+    .await
+    .unwrap();
+    impostor.abort();
+    assert!(matches!(sent, Err(Error::IdentityChanged)), "{sent:?}");
+    assert!(
+        timeout(Duration::from_millis(500), b.requests.next())
+            .await
+            .is_err(),
+        "Bob is never asked"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_can_not_send_to_its_own_qr_code() {
+    let a = visible("Alice's PC", |_| {});
+    let own = qr_of(&a);
+    assert!(a.svc.describe(&own).own);
+    let sent = a
+        .svc
+        .send_to_target(&own, text("me"), opts(), &NoEvents)
+        .await;
+    assert!(
+        matches!(&sent, Err(Error::Input(m)) if m == "That's this device's own QR code."),
+        "{sent:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_qr_code_shows_only_while_everyone_may_send() {
+    let a = node("Alice's PC", port(), |_| {});
+    assert_eq!(a.svc.receive_qr(), None, "hidden");
+    a.svc.set_visible(true).unwrap();
+    let qr = a.svc.receive_qr().unwrap();
+    assert!(qr.starts_with("RUSPR1:"), "{qr}");
+    assert_eq!(
+        a.svc.receive_qr(),
+        Some(qr),
+        "the same while nothing changed"
+    );
+    assert!(!a.svc.can_offer_network(), "no direct links here");
+    a.svc.set_mode(NearbyMode::Known).unwrap();
+    assert_eq!(a.svc.receive_qr(), None, "only remembered devices may send");
+    a.svc.set_mode(NearbyMode::Off).unwrap();
+    assert_eq!(a.svc.receive_qr(), None, "nobody may send");
+    a.svc.set_mode(NearbyMode::Everyone).unwrap();
+    a.svc.set_name("Alice's Laptop");
+    assert_eq!(qr_of(&a).name(), "Alice's Laptop");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scanned_device_is_described_as_this_device_knows_it() {
+    let a = node("Alice's Phone", port(), |_| {});
+    let b = visible("Bob's PC", |_| {});
+    let bob = qr_of(&b);
+    let seen = a.svc.describe(&bob);
+    assert_eq!(seen.name, "Bob's PC");
+    assert_eq!(seen.platform, Platform::Linux);
+    assert_eq!(seen.trust, Trust::New);
+    assert!(!seen.own);
+
+    // Another device remembered under the same name.
+    let other = [3u8; 32];
+    a.svc
+        .update_known(|k| k.remember(&other, "Bob's PC", Platform::Linux, None))
+        .unwrap();
+    assert_eq!(a.svc.describe(&bob).trust, Trust::Mismatch);
+
+    a.svc.update_known(|k| k.forget(&other)).unwrap();
+    let key = *b.svc.identity().public();
+    a.svc
+        .update_known(|k| k.remember(&key, "Bob's PC", Platform::Linux, None))
+        .unwrap();
+    a.svc.update_known(|k| k.rename(&key, "Bob")).unwrap();
+    let seen = a.svc.describe(&bob);
+    assert_eq!(seen.trust, Trust::Remembered);
+    assert_eq!(seen.name, "Bob", "the name it was given here");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_qr_code_still_works_after_the_receiver_restarts() {
+    let p = port();
+    let a = node("Alice's Phone", p, |_| {});
+    let b = node("Bob's PC", p, |_| {});
+    b.svc.set_visible(true).unwrap();
+    let old = qr_of(&b);
+
+    // Bob's Rusp starts again: the same key, a new instance and listener.
+    let Node {
+        svc,
+        requests,
+        _dir: dir,
+        ..
+    } = b;
+    drop((svc, requests));
+    sleep(Duration::from_millis(300)).await;
+    let mut b = node_in(dir, "Bob's PC", p);
+    b.svc.set_visible(true).unwrap();
+    assert_ne!(qr_of(&b), old, "a new tag");
+
+    let got = send_scanned(&a, &mut b, &old, "after a restart").await;
+    assert_eq!(got.as_deref(), Some("after a restart"));
 }

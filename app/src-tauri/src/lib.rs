@@ -17,7 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusp_core::direct::{DirectHandle, Invite};
 use rusp_core::events::DirectStage;
-use rusp_core::nearby::{Device, NearbyMode, NearbyService, Prober};
+use rusp_core::nearby::{Device, NearbyMode, NearbyService, Prober, Target};
+use rusp_core::qr::Scanned;
 use rusp_core::route::Attempt;
 use rusp_core::transfer::Decision;
 use rusp_core::{
@@ -168,6 +169,8 @@ struct Status {
     to: Option<String>,
     /// Sending: remember the device once the transfer finishes.
     remember: bool,
+    /// Sending to the device a scanned QR code names: send again goes there.
+    scanned: bool,
     message: String,
     /// Where the data goes, by address, once the two sides are connected:
     /// "Local network · 192.168.0.14:52696" or "Direct link · 192.168.137.1".
@@ -215,6 +218,9 @@ struct SettingsView {
     /// "Direct connection".
     #[serde(default = "on")]
     direct: bool,
+    /// Show the QR code that phones scan to send here on Receive.
+    #[serde(default)]
+    receive_qr: bool,
 }
 
 fn on() -> bool {
@@ -258,6 +264,13 @@ struct MeView {
     public_network: bool,
     /// Why Nearby devices don't work at all, if they don't.
     unavailable: Option<String>,
+    /// The QR code that phones scan to send here, while everyone may send.
+    qr: Option<String>,
+    /// This device can bring up a network for a phone that shares none.
+    can_offer_network: bool,
+    /// When the network offered with the QR code goes, in milliseconds
+    /// since the Unix epoch.
+    offer_ends_at: Option<f64>,
 }
 
 /// A remembered or blocked device, in Settings.
@@ -337,6 +350,8 @@ struct Inner {
     devices: Vec<Device>,
     /// The device the last nearby send went to, to send to again.
     target: Option<Device>,
+    /// The device the last send to a scanned QR code went to.
+    scanned: Option<Target>,
     /// A nearby device holds the transfer slot while it connects.
     reserved: bool,
     public_network: bool,
@@ -401,12 +416,43 @@ fn direct_recover() {
 }
 
 fn now_ms() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    epoch_ms(SystemTime::now())
+}
+
+fn epoch_ms(t: SystemTime) -> f64 {
+    t.duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
-fn snapshot(inner: &Inner) -> Snapshot {
+/// The QR code that phones scan to send here, and the network offered with
+/// it. Worked out outside the state lock, since it asks the system.
+#[derive(Default)]
+struct ReceiveQr {
+    qr: Option<String>,
+    can_offer_network: bool,
+    offer_ends_at: Option<f64>,
+}
+
+impl ReceiveQr {
+    fn of(service: Option<&NearbyService>) -> ReceiveQr {
+        let Some(s) = service else {
+            return ReceiveQr::default();
+        };
+        ReceiveQr {
+            qr: s.receive_qr(),
+            can_offer_network: s.can_offer_network(),
+            offer_ends_at: s.offering().map(epoch_ms),
+        }
+    }
+
+    /// For the state `app` is in now.
+    fn now(app: &AppHandle) -> ReceiveQr {
+        let service = app.state::<AppState>().0.lock().unwrap().nearby.clone();
+        ReceiveQr::of(service.as_ref())
+    }
+}
+
+fn snapshot(inner: &Inner, qr: ReceiveQr) -> Snapshot {
     let s = &inner.settings;
     let me = match &inner.nearby {
         Some(n) => MeView {
@@ -415,6 +461,9 @@ fn snapshot(inner: &Inner) -> Snapshot {
             visible: n.is_visible(),
             public_network: inner.public_network,
             unavailable: None,
+            qr: qr.qr,
+            can_offer_network: qr.can_offer_network,
+            offer_ends_at: qr.offer_ends_at,
         },
         None => MeView {
             unavailable: inner.nearby_error.clone(),
@@ -450,6 +499,7 @@ fn snapshot(inner: &Inner) -> Snapshot {
             device_name: s.device_name.clone().unwrap_or_default(),
             nearby: s.nearby,
             direct: s.direct,
+            receive_qr: s.receive_qr,
         },
         mobile: MOBILE,
         devices: inner.devices.iter().map(DeviceView::from).collect(),
@@ -459,12 +509,13 @@ fn snapshot(inner: &Inner) -> Snapshot {
 }
 
 fn publish(app: &AppHandle) {
+    let qr = ReceiveQr::now(app);
     let state = app.state::<AppState>();
     let inner = state.0.lock().unwrap();
     // Under the lock, so the service sees changes in the order they happened.
     #[cfg(target_os = "android")]
     android::transfer_changed(app, inner.task.is_some().then_some(&inner.status));
-    let snap = snapshot(&inner);
+    let snap = snapshot(&inner, qr);
     drop(inner);
     let _ = app.emit("state", snap);
 }
@@ -892,8 +943,9 @@ fn add_picked(app: &AppHandle, items: Vec<Picked>) {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-fn get_snapshot(state: State<AppState>) -> Snapshot {
-    snapshot(&state.0.lock().unwrap())
+fn get_snapshot(app: AppHandle, state: State<AppState>) -> Snapshot {
+    let qr = ReceiveQr::now(&app);
+    snapshot(&state.0.lock().unwrap(), qr)
 }
 
 #[tauri::command]
@@ -1236,6 +1288,160 @@ async fn start_send_to(
     Ok(())
 }
 
+/// Who a scanned QR code names, for the question before sending.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetView {
+    name: String,
+    platform: Platform,
+    trust: Trust,
+}
+
+/// The device a scanned QR code names, or why it can't be sent to.
+fn target_of(qr: &str) -> Result<Target, &'static str> {
+    match rusp_core::qr::read(qr) {
+        Scanned::SendTo(t) => Ok(*t),
+        Scanned::Code { .. } => {
+            Err("That QR code is for receiving files. Open Receive and scan it there.")
+        }
+        Scanned::Newer => Err("That QR code needs a newer version of Rusp."),
+        Scanned::NotRusp => Err("That isn't a Rusp QR code."),
+    }
+}
+
+const OWN_QR: &str = "That's this device's own QR code.";
+
+/// The device a scanned QR code names, as this device knows it.
+#[tauri::command]
+fn read_target(state: State<AppState>, qr: String) -> Result<TargetView, String> {
+    let target = target_of(&qr)?;
+    let service = state.0.lock().unwrap().nearby.clone();
+    let info = service
+        .ok_or("Nearby devices are unavailable.")?
+        .describe(&target);
+    if info.own {
+        return Err(OWN_QR.into());
+    }
+    Ok(TargetView {
+        name: info.name,
+        platform: info.platform,
+        trust: info.trust,
+    })
+}
+
+/// Send the picked files and `text` to the device a scanned QR code names,
+/// or without `qr`, to the one the last such send went to.
+#[tauri::command]
+async fn start_send_scanned(
+    app: AppHandle,
+    qr: Option<String>,
+    text: Option<String>,
+) -> Result<(), String> {
+    let scanned = match &qr {
+        Some(qr) => Some(target_of(qr)?),
+        None => None,
+    };
+    let (target, service) = {
+        let state = app.state::<AppState>();
+        let inner = state.0.lock().unwrap();
+        let target = scanned
+            .or_else(|| inner.scanned.clone())
+            .ok_or("Scan the QR code again.")?;
+        let service = inner
+            .nearby
+            .clone()
+            .ok_or("Nearby devices are unavailable.")?;
+        (target, service)
+    };
+    let info = service.describe(&target);
+    if info.own {
+        return Err(OWN_QR.into());
+    }
+    let req = build_request(&app, text).await?;
+    let state = app.state::<AppState>();
+    let mut inner = state.0.lock().unwrap();
+    if nearby::busy(&inner) {
+        return Err(RUNNING.into());
+    }
+    let generation = inner.begin();
+    let opts = inner.options();
+    inner.scanned = Some(target.clone().without_invite());
+    inner.status = Status {
+        phase: Phase::Waiting,
+        sending: true,
+        scanned: true,
+        message: format!("Looking for {}…", info.name),
+        peer: Some(PeerView {
+            name: info.name,
+            platform: info.platform,
+            trust: info.trust,
+            check: None,
+            knows_you: false,
+            calls_itself: None,
+        }),
+        ..Default::default()
+    };
+    let app2 = app.clone();
+    inner.task = Some(tauri::async_runtime::spawn(async move {
+        // Looking on the local network needs it.
+        #[cfg(target_os = "android")]
+        let _lock = android::MulticastLock::acquire();
+        let sink_app = app2.clone();
+        let sink = move |e: Event| update(&sink_app, generation, |inner| apply_event(inner, e));
+        let r = service.send_to_target(&target, req, &opts, &sink).await;
+        if let Ok(met) = &r {
+            let remember = app2.state::<AppState>().0.lock().unwrap().status.remember;
+            if remember && let Err(e) = service.remember(met) {
+                tracing::warn!("could not remember {}: {e}", met.peer.name);
+            }
+        }
+        finish(&app2, generation, r.map(|_| None));
+    }));
+    drop(inner);
+    publish(&app);
+    Ok(())
+}
+
+/// Bring up a network for a phone that shares none with this device, and
+/// add how to join it to the QR code.
+#[tauri::command]
+async fn offer_network(app: AppHandle) -> Result<(), String> {
+    let (service, opts) = {
+        let state = app.state::<AppState>();
+        let inner = state.0.lock().unwrap();
+        let service = inner
+            .nearby
+            .clone()
+            .ok_or("Nearby devices are unavailable.")?;
+        // Not inner.options(): that would take over a running transfer's
+        // Cancel button.
+        let opts = inner
+            .settings
+            .with_direct(inner.settings.options(), inner.direct.as_ref());
+        (service, opts)
+    };
+    let offer = service
+        .offer_network(&opts)
+        .await
+        .map_err(|e| e.to_string())?;
+    publish(&app);
+    tauri::async_runtime::spawn(async move {
+        offer.closed().await;
+        publish(&app);
+    });
+    Ok(())
+}
+
+/// Take down the network offered with the QR code.
+#[tauri::command]
+fn stop_offering(app: AppHandle) {
+    let service = app.state::<AppState>().0.lock().unwrap().nearby.clone();
+    if let Some(service) = service {
+        service.stop_offering();
+    }
+    publish(&app);
+}
+
 /// The freshest entry for the device with id `instance`: by id, else (its
 /// Nearby service got a new id when it restarted) by key, else the one the
 /// last transfer went to.
@@ -1427,6 +1633,7 @@ fn save_settings(
                 .filter(|n| !n.is_empty()),
             nearby: settings.nearby,
             direct: settings.direct,
+            receive_qr: settings.receive_qr,
         };
         if !MOBILE {
             new.download_dir = opt(&settings.download_dir).map(PathBuf::from);
@@ -1632,6 +1839,10 @@ pub fn run() {
             remove_picked,
             start_send,
             start_send_to,
+            start_send_scanned,
+            read_target,
+            offer_network,
+            stop_offering,
             start_receive,
             respond,
             answer_direct,
@@ -1766,13 +1977,50 @@ mod tests {
         assert_eq!(inner.status.message, "Waiting for Bob's Phone to accept…");
         let peer = inner.status.peer.as_ref().unwrap();
         assert_eq!(peer.check.as_deref(), Some("418 207"));
-        let json = serde_json::to_value(snapshot(&inner)).unwrap();
+        let json = serde_json::to_value(snapshot(&inner, ReceiveQr::default())).unwrap();
         assert_eq!(json["status"]["peer"]["trust"], "new");
         assert_eq!(json["status"]["peer"]["platform"], "android");
         assert_eq!(json["status"]["peer"]["check"], "418 207");
         assert_eq!(json["status"]["peer"]["knowsYou"], true);
         assert_eq!(json["settings"]["nearby"], "everyone");
         assert!(json["devices"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_qr_code_for_sending_names_a_device() {
+        assert_eq!(
+            target_of("RUSP1:1234-red-fox").err(),
+            Some("That QR code is for receiving files. Open Receive and scan it there.")
+        );
+        assert_eq!(
+            target_of("1234-red-fox").err(),
+            Some("That QR code is for receiving files. Open Receive and scan it there.")
+        );
+        assert_eq!(
+            target_of("RUSPR9:ABC").err(),
+            Some("That QR code needs a newer version of Rusp.")
+        );
+        for other in ["https://example.com", "RUSPR1:", "RUSPR1:NOTATARGET"] {
+            assert_eq!(
+                target_of(other).err(),
+                Some("That isn't a Rusp QR code."),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_receive_qr_setting_reaches_the_page() {
+        let mut inner = Inner::default();
+        inner.settings.receive_qr = true;
+        let json = serde_json::to_value(snapshot(&inner, ReceiveQr::default())).unwrap();
+        assert_eq!(json["settings"]["receiveQr"], true);
+        assert_eq!(json["status"]["scanned"], false);
+        // Settings from a page that doesn't know it yet.
+        let old =
+            r#"{"relay":"","relayPassword":"","lan":true,"downloadDir":"","codeStyle":"digits"}"#;
+        let view: SettingsView = serde_json::from_str(old).unwrap();
+        assert!(!view.receive_qr);
     }
 
     #[test]
@@ -1837,7 +2085,7 @@ mod tests {
                 reply,
             },
         );
-        let json = serde_json::to_value(snapshot(&inner)).unwrap();
+        let json = serde_json::to_value(snapshot(&inner, ReceiveQr::default())).unwrap();
         assert_eq!(json["status"]["consent"]["peer"], "Bob's Phone");
         assert_eq!(json["status"]["consent"]["minutes"], 2);
         assert_eq!(json["status"]["route"]["kind"], "setting_up");

@@ -995,7 +995,7 @@ where
     Fut::Output: Into<Decision>,
 {
     let Some(joined) = unless_cancelled(&opts.cancel, async {
-        Ok(invite::join(opts, invite, events).await)
+        Ok(invite::join(opts, invite, Side::Sender, events).await)
     })
     .await?
     else {

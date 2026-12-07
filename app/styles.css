@@ -518,6 +518,11 @@ button.route-chip.direct:hover {
     0 4px 10px rgba(0, 0, 0, 0.3);
 }
 
+/* The QR code phones scan to send here holds more, so it is drawn bigger. */
+.qr-card.large {
+  width: clamp(180px, 60vw, 240px);
+}
+
 .qr {
   display: block;
   width: 100%;
@@ -1691,7 +1696,8 @@ input[readonly] {
   }
 }
 
-.switch.direct-switch {
+.switch.direct-switch,
+.switch.qr-switch {
   margin-top: 16px;
 }
 

@@ -247,6 +247,12 @@ pub(crate) struct Iface {
     netmask: Ipv4Addr,
 }
 
+impl Iface {
+    pub(crate) fn ip(&self) -> Ipv4Addr {
+        self.ip
+    }
+}
+
 pub(crate) fn interfaces(loopback: bool) -> Vec<Iface> {
     let mut out: Vec<Iface> = if_addrs::get_if_addrs()
         .unwrap_or_default()

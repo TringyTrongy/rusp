@@ -26,8 +26,8 @@ use std::time::Duration;
 use tokio::time::timeout;
 
 use super::{
-    Band, DirectPlan, HostKind, HostedLink, JoinKind, JoinedLink, LinkCredentials, LinkInfo, Perm,
-    Secret, Side,
+    Band, DirectCaps, DirectPlan, HostKind, HostedLink, JoinKind, JoinedLink, LinkCredentials,
+    LinkInfo, Perm, Secret, Side,
 };
 use crate::events::{DirectStage, Event, EventSink, Via};
 use crate::transport::Options;
@@ -136,11 +136,13 @@ impl Invite {
         }
     }
 
-    pub(crate) fn plan(&self) -> DirectPlan {
+    /// The link this invite sets up, with `host` the side that brought the
+    /// network up.
+    pub(crate) fn plan(&self, host: Side) -> DirectPlan {
         let (band, freq_mhz) = band_of(self.freq_mhz);
         DirectPlan {
             generation: 0,
-            host: Side::Sender,
+            host,
             host_kind: self.host_kind,
             join_kind: self.join_kind(),
             band,
@@ -195,14 +197,34 @@ pub fn read_qr(text: &str) -> (String, Option<Invite>) {
 /// [`Event::Invite`]. `None` when this device can't host one right now; the
 /// code works as always then.
 pub(crate) async fn host(opts: &Options, events: &dyn EventSink) -> Option<Box<dyn HostedLink>> {
-    let provider = &opts.direct.as_ref().filter(|_| opts.invite)?.0;
+    if !opts.invite {
+        return None;
+    }
+    let (link, invite) = host_network(opts, Side::Sender).await?;
+    events.emit(Event::Invite {
+        invite: invite.encode(),
+    });
+    Some(link)
+}
+
+fn host_kind(caps: &DirectCaps) -> Option<HostKind> {
+    [HostKind::WfdGroup, HostKind::WinGroup]
+        .into_iter()
+        .find(|k| caps.host.contains(k))
+}
+
+/// Bring up a network that a QR code invites the other device onto, with
+/// `host` the side this device is. `None` when it can't right now.
+pub(crate) async fn host_network(
+    opts: &Options,
+    host: Side,
+) -> Option<(Box<dyn HostedLink>, Invite)> {
+    let provider = &opts.direct.as_ref()?.0;
     let caps = provider.caps();
     if caps.blocked.is_some() {
         return None;
     }
-    let host_kind = [HostKind::WfdGroup, HostKind::WinGroup]
-        .into_iter()
-        .find(|k| caps.host.contains(k))?;
+    let host_kind = host_kind(&caps)?;
     let perm = match caps.perm {
         Perm::Askable => provider.request_permission().await,
         p => p,
@@ -220,7 +242,7 @@ pub(crate) async fn host(opts: &Options, events: &dyn EventSink) -> Option<Box<d
     };
     let plan = DirectPlan {
         band: Band::FiveGhz,
-        ..invite.plan()
+        ..invite.plan(host)
     };
     let creds = LinkCredentials::generate(&plan);
     invite.ssid = creds.ssid.clone();
@@ -241,18 +263,16 @@ pub(crate) async fn host(opts: &Options, events: &dyn EventSink) -> Option<Box<d
         invite.owner_name = Some(owner.name).filter(|n| !n.is_empty());
         invite.owner_addr = owner.addr;
     }
-    events.emit(Event::Invite {
-        invite: invite.encode(),
-    });
-    Some(link)
+    Some((link, invite))
 }
 
-/// Receiver: join the network a scanned QR code offers. `None` when this
-/// device can't join it, or joining failed, which is reported; the code is
-/// tried as always then.
+/// Join the network a scanned QR code offers, which `host` brought up.
+/// `None` when this device can't join it, or joining failed, which is
+/// reported; the other ways are tried as always then.
 pub(crate) async fn join(
     opts: &Options,
     invite: &Invite,
+    host: Side,
     events: &dyn EventSink,
 ) -> Option<Box<dyn JoinedLink>> {
     let provider = &opts.direct.as_ref()?.0;
@@ -268,7 +288,7 @@ pub(crate) async fn join(
         failed(blocked);
         return None;
     }
-    let plan = invite.plan();
+    let plan = invite.plan(host);
     if !caps.join.contains(&plan.join_kind) {
         failed("this device can't join that network".into());
         return None;
@@ -290,7 +310,7 @@ pub(crate) async fn join(
     }
     events.emit(Event::Direct {
         stage: DirectStage::Joining,
-        detail: "Joining the sender's network".into(),
+        detail: "Joining the other device's network".into(),
         reason: None,
     });
     let creds = invite.credentials();
@@ -347,7 +367,7 @@ fn band_of(freq: Option<u32>) -> (Band, Option<u32>) {
     }
 }
 
-fn put_str(b: &mut Vec<u8>, s: &str) {
+pub(crate) fn put_str(b: &mut Vec<u8>, s: &str) {
     let s = &s.as_bytes()[..s.len().min(255)];
     b.push(s.len() as u8);
     b.extend_from_slice(s);
@@ -362,30 +382,35 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
     parts.next().is_none().then_some(mac)
 }
 
-struct Reader<'a>(&'a mut [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a mut [u8]);
 
 impl Reader<'_> {
-    fn u8(&mut self) -> Option<u8> {
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         let (first, rest) = std::mem::take(&mut self.0).split_first_mut()?;
         self.0 = rest;
         Some(*first)
     }
 
-    fn str(&mut self) -> Option<String> {
-        let n = usize::from(self.u8()?);
+    /// The next `n` bytes.
+    pub(crate) fn take(&mut self, n: usize) -> Option<&[u8]> {
         if self.0.len() < n {
             return None;
         }
         let (s, rest) = std::mem::take(&mut self.0).split_at_mut(n);
         self.0 = rest;
-        String::from_utf8(s.to_vec()).ok()
+        Some(s)
+    }
+
+    pub(crate) fn str(&mut self) -> Option<String> {
+        let n = usize::from(self.u8()?);
+        String::from_utf8(self.take(n)?.to_vec()).ok()
     }
 }
 
 const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 /// RFC 4648 base32 without padding.
-fn base32(data: &[u8]) -> String {
+pub(crate) fn base32(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
     let (mut acc, mut bits) = (0u32, 0u32);
     for &b in data {
@@ -402,7 +427,7 @@ fn base32(data: &[u8]) -> String {
     out
 }
 
-fn unbase32(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unbase32(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 5 / 8);
     let (mut acc, mut bits) = (0u32, 0u32);
     for c in text.bytes() {
@@ -468,18 +493,27 @@ mod tests {
     #[test]
     fn the_joiner_gets_the_hosts_network_and_way_in() {
         let a = android();
-        assert_eq!(a.plan().join_kind, JoinKind::P2pJoin);
+        assert_eq!(a.plan(Side::Sender).join_kind, JoinKind::P2pJoin);
         let creds = a.credentials();
         assert_eq!(creds.band, Band::FiveGhz);
         assert_eq!(creds.freq_mhz, Some(5745));
         assert_eq!(creds.passphrase, a.passphrase);
 
         let w = windows();
-        assert_eq!(w.plan().join_kind, JoinKind::P2pPair);
-        assert_eq!(w.plan().band, Band::Auto);
+        assert_eq!(w.plan(Side::Sender).join_kind, JoinKind::P2pPair);
+        assert_eq!(w.plan(Side::Sender).band, Band::Auto);
         let creds = w.credentials();
         assert_eq!(creds.owner_addr.as_deref(), Some("16:ac:60:57:35:87"));
         assert_eq!(creds.owner_name.as_deref(), Some("zephdows"));
+    }
+
+    #[test]
+    fn a_receivers_network_is_hosted_by_the_receiver() {
+        let plan = android().plan(Side::Receiver);
+        assert_eq!(plan.host, Side::Receiver);
+        assert_eq!(plan.join_kind, JoinKind::P2pJoin);
+        assert_eq!(plan.freq_mhz, Some(5745));
+        assert_eq!(android().plan(Side::Sender).host, Side::Sender);
     }
 
     #[test]

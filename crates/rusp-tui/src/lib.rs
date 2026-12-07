@@ -120,6 +120,7 @@ pub(crate) struct SettingsForm {
     pub name: TextField,
     pub nearby: NearbyMode,
     pub direct: bool,
+    pub receive_qr: bool,
     pub sel: usize,
     pub editing: bool,
     pub message: Option<String>,
@@ -141,11 +142,12 @@ const CODE_STYLES: [CodeStyle; 8] = [
 const NEARBY_MODES: [NearbyMode; 3] = [NearbyMode::Everyone, NearbyMode::Known, NearbyMode::Off];
 
 impl SettingsForm {
-    pub const ROWS: usize = 8;
+    pub const ROWS: usize = 9;
     pub const LAN_ROW: usize = 2;
     pub const CODES_ROW: usize = 4;
     pub const NEARBY_ROW: usize = 6;
     pub const DIRECT_ROW: usize = 7;
+    pub const RECEIVE_QR_ROW: usize = 8;
 
     fn new(s: &Settings) -> Self {
         Self {
@@ -157,6 +159,7 @@ impl SettingsForm {
             name: TextField::new(s.device_name.clone().unwrap_or_default()),
             nearby: s.nearby,
             direct: s.direct,
+            receive_qr: s.receive_qr,
             sel: 0,
             editing: false,
             message: None,
@@ -205,6 +208,7 @@ impl SettingsForm {
                 .filter(|n| !n.is_empty()),
             nearby: self.nearby,
             direct: self.direct,
+            receive_qr: self.receive_qr,
         }
     }
 }
@@ -515,6 +519,8 @@ pub(crate) struct App {
     pub flash: Option<String>,
     /// Visible to devices nearby, while the Receive screen is open.
     pub nearby: Option<(NearbyService, JoinHandle<()>)>,
+    /// The Receive screen shows the QR code that phones scan to send here.
+    pub qr_shown: bool,
     /// This device's direct-link provider, if it has one.
     direct: Option<DirectHandle>,
     quit: bool,
@@ -536,8 +542,25 @@ impl App {
             tick: 0,
             flash: None,
             nearby: None,
+            qr_shown: false,
             direct: None,
             quit: false,
+        }
+    }
+
+    /// The QR code that phones scan to send here, while visible to everyone.
+    pub fn receive_qr(&self) -> Option<String> {
+        self.nearby.as_ref()?.0.receive_qr()
+    }
+
+    /// Why there is no QR code to send here.
+    pub fn why_no_qr(&self) -> &'static str {
+        if self.settings.nearby != NearbyMode::Everyone {
+            "A QR code needs Nearby: everyone in Settings."
+        } else if self.nearby.is_none() {
+            "Devices nearby can't see this one, so there is no QR code."
+        } else {
+            "The QR code shows once this device is visible nearby."
         }
     }
 
@@ -814,6 +837,9 @@ impl App {
                     }
                     Err(e) => *error = Some(e.to_string()),
                 },
+                KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.qr_shown = !self.qr_shown
+                }
                 _ => {
                     field.handle(k);
                     *error = None;
@@ -848,6 +874,11 @@ impl App {
                             if form.sel == SettingsForm::DIRECT_ROW =>
                         {
                             form.direct = !form.direct
+                        }
+                        KeyCode::Enter | KeyCode::Char(' ')
+                            if form.sel == SettingsForm::RECEIVE_QR_ROW =>
+                        {
+                            form.receive_qr = !form.receive_qr
                         }
                         KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right
                             if form.sel == SettingsForm::CODES_ROW =>
@@ -922,8 +953,14 @@ impl App {
         }
         if let Some(s) = next {
             match s {
-                Screen::Code { .. } => self.show_nearby(),
-                _ => self.hide_nearby(),
+                Screen::Code { .. } => {
+                    self.show_nearby();
+                    self.qr_shown = self.settings.receive_qr;
+                }
+                _ => {
+                    self.hide_nearby();
+                    self.qr_shown = false;
+                }
             }
             self.screen = s;
         }
@@ -1406,6 +1443,118 @@ mod snapshots {
         assert!(!form.to_settings().direct);
         let shown = render(&mut a);
         assert!(shown.contains("Direct connection"), "{shown}");
+    }
+
+    #[test]
+    fn receive_qr_row_toggles_and_saves() {
+        let mut form = SettingsForm::new(&Settings::default());
+        assert!(!form.receive_qr, "off unless turned on");
+        let mut a = app();
+        form.sel = SettingsForm::RECEIVE_QR_ROW;
+        a.screen = Screen::Settings(form);
+        a.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        let Screen::Settings(form) = &a.screen else {
+            panic!("left the settings")
+        };
+        assert!(form.to_settings().receive_qr);
+        let shown = render(&mut a);
+        assert!(shown.contains("Receive QR"), "{shown}");
+    }
+
+    fn render_at(app: &mut App, width: u16, height: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                row + "\n"
+            })
+            .collect()
+    }
+
+    /// The Receive screen, visible to devices nearby as a service kept in `dir`.
+    fn receiving(dir: &std::path::Path, mode: NearbyMode) -> App {
+        let mut a = app();
+        a.settings.nearby = mode;
+        let mut cfg = NearbyConfig::new(dir, "Den PC", Platform::Cli);
+        cfg.mode = mode;
+        cfg.presence_port = 0;
+        let (service, _) = NearbyService::start(cfg, Arc::new(SimpleSlot::default())).unwrap();
+        service.set_visible(true).unwrap();
+        a.nearby = Some((service, tokio::spawn(async {})));
+        a.screen = Screen::Code {
+            field: TextField::default(),
+            error: None,
+        };
+        a
+    }
+
+    #[tokio::test]
+    async fn the_receive_screen_shows_the_qr_code_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = receiving(dir.path(), NearbyMode::Everyone);
+        let plain = render(&mut a);
+        assert!(!plain.contains('▀'), "{plain}");
+        assert!(plain.contains("Ctrl+R QR code"), "{plain}");
+
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        a.on_key(ctrl_r);
+        assert!(a.qr_shown);
+        let shown = render_at(&mut a, 100, 40);
+        assert!(shown.contains('▀') || shown.contains('▄'), "{shown}");
+        assert!(shown.contains("Scan to send"), "{shown}");
+        assert!(
+            shown.contains("to send here."),
+            "the whole note shows: {shown}"
+        );
+        println!("{shown}");
+
+        let narrow = render_at(&mut a, 60, 20);
+        assert!(
+            narrow.contains("Make the window bigger to show the QR code."),
+            "{narrow}"
+        );
+        a.on_key(ctrl_r);
+        assert!(!render_at(&mut a, 100, 40).contains('▀'));
+    }
+
+    #[tokio::test]
+    async fn the_qr_code_needs_everyone_to_be_able_to_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = receiving(dir.path(), NearbyMode::Known);
+        a.qr_shown = true;
+        let shown = render_at(&mut a, 100, 40);
+        assert!(
+            shown.contains("A QR code needs Nearby: everyone in Settings."),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn without_the_nearby_service_the_qr_code_says_so_rather_than_the_setting() {
+        let mut a = app();
+        a.settings.nearby = NearbyMode::Everyone;
+        a.qr_shown = true;
+        a.screen = Screen::Code {
+            field: TextField::default(),
+            error: None,
+        };
+        let shown = render_at(&mut a, 100, 40);
+        assert!(!shown.contains("everyone in Settings"), "{shown}");
+        assert!(shown.contains("can't see this one"), "{shown}");
+    }
+
+    #[test]
+    fn the_qr_code_shows_on_receive_when_the_setting_says() {
+        let mut a = app();
+        a.settings.receive_qr = true;
+        a.settings.nearby = NearbyMode::Off;
+        a.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(matches!(a.screen, Screen::Code { .. }));
+        assert!(a.qr_shown);
+        a.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!a.qr_shown);
     }
 
     #[test]
