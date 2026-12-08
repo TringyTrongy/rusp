@@ -795,7 +795,9 @@ impl Link {
     /// `writes`.
     fn open(target: Target, writes: &Arc<Writes>, held: bool) -> Result<Link, Failure> {
         let start = Instant::now();
-        let device = Link::device(target)?;
+        let device = Link::device(target).inspect_err(|e| {
+            tracing::debug!(addr = %format_addr(target.addr), random = ?target.random, "opening the phone failed: {e}");
+        })?;
         let got_device = start.elapsed();
         // Held before the lookup, so the lookup and every write after it
         // share one connection.
@@ -808,6 +810,11 @@ impl Link {
         let (service, characteristic) = match find(&device, lookup) {
             Ok(found) => found,
             Err(e) => {
+                tracing::debug!(
+                    addr = %format_addr(target.addr),
+                    ?lookup,
+                    "looking up the rusp service failed: {e}"
+                );
                 if let Some(s) = &session {
                     let _ = s.Close();
                 }
@@ -1000,7 +1007,9 @@ fn find(
     if let Lookup::CachedFirst = lookup {
         match find_in(device, BluetoothCacheMode::Cached) {
             // The phone's service may have come since the cache was filled.
-            Err(Failure::NoService | Failure::Failed(_)) => {}
+            Err(e @ (Failure::NoService | Failure::Failed(_))) => {
+                tracing::debug!("cached lookup failed, going over the air: {e}");
+            }
             found => return found,
         }
     }
