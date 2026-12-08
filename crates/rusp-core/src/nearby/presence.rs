@@ -305,11 +305,7 @@ fn targets(shared: &Shared, ifaces: &[Iface]) -> Vec<(SocketAddr, Option<Ipv4Add
     let mut out = vec![(SocketAddr::from((Ipv4Addr::BROADCAST, port)), None)];
     for i in ifaces {
         if i.ip.is_loopback() {
-            // Two services in one test share the port, and some systems
-            // hand a unicast to only one of them; loopback's broadcast
-            // reaches both.
             out.push(((Ipv4Addr::LOCALHOST, port).into(), None));
-            out.push(((i.broadcast, port).into(), None));
         } else {
             out.push(((i.broadcast, port).into(), None));
             out.push(((GROUP, port).into(), Some(i.ip)));
@@ -471,7 +467,7 @@ pub(crate) async fn respond(
     let mut poll = interval(POLL_INTERFACES);
     let mut hellos = schedule(&HELLO_AT);
     let mut limit = ReplyLimit::new();
-    let mut answered: VecDeque<Nonce> = VecDeque::new();
+    let mut answered: VecDeque<(Nonce, IpAddr)> = VecDeque::new();
     let mut buf = vec![0u8; MAX_PACKET + 1];
     loop {
         let next_hello = hellos.front().copied();
@@ -538,15 +534,19 @@ fn on_packet(
     p: &[u8],
     from: SocketAddr,
     limit: &mut ReplyLimit,
-    answered: &mut VecDeque<Nonce>,
+    answered: &mut VecDeque<(Nonce, IpAddr)>,
 ) -> Option<Nonce> {
     if !shared.admits(from.ip()) {
         return None;
     }
     if let Some(probe) = Probe::parse(p) {
-        // One answer per probe, however many ways it arrived.
+        // One answer per probe on each network it came over, however many
+        // ways it arrived there: a prober on two networks sends each
+        // probe out on both, and may be looking for this device on the
+        // one whose copy arrives second.
+        let key = (probe.nonce, from.ip());
         if probe.instance == shared.instance
-            || answered.contains(&probe.nonce)
+            || answered.contains(&key)
             || !limit.allow(from.ip(), Instant::now())
         {
             return None;
@@ -554,7 +554,7 @@ fn on_packet(
         if answered.len() == RECENT {
             answered.pop_front();
         }
-        answered.push_back(probe.nonce);
+        answered.push_back(key);
         return Some(probe.nonce);
     }
     if let Some(a) = Announce::parse(p)
@@ -805,6 +805,35 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_probe_is_answered_once_on_each_network_it_comes_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg =
+            crate::nearby::NearbyConfig::new(dir.path(), "Den PC", crate::protocol::Platform::Cli);
+        cfg.presence_port = 0;
+        let (svc, _requests) = crate::nearby::NearbyService::start(
+            cfg,
+            Arc::new(crate::nearby::SimpleSlot::default()),
+        )
+        .unwrap();
+        let shared = svc.shared();
+        let probe = Probe {
+            nonce: [7; 16],
+            instance: [9; 16],
+        }
+        .encode();
+        let (mut limit, mut answered) = (ReplyLimit::new(), VecDeque::new());
+        let mut answer = |ip: [u8; 4]| {
+            on_packet(shared, &probe, (ip, 5000).into(), &mut limit, &mut answered).is_some()
+        };
+        // Over the Wi-Fi first, by broadcast and then by multicast...
+        assert!(answer([192, 168, 0, 14]));
+        assert!(!answer([192, 168, 0, 14]));
+        // ...and over the direct network, where the prober wants it.
+        assert!(answer([192, 168, 49, 1]));
+        assert!(!answer([192, 168, 49, 1]));
+    }
 
     #[test]
     fn replies_go_out_from_the_address_on_the_peers_subnet() {
