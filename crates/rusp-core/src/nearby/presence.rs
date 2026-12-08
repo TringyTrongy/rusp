@@ -251,6 +251,11 @@ impl Iface {
     pub(crate) fn ip(&self) -> Ipv4Addr {
         self.ip
     }
+
+    #[cfg(test)]
+    pub(crate) fn broadcast(&self) -> Ipv4Addr {
+        self.broadcast
+    }
 }
 
 pub(crate) fn interfaces(loopback: bool) -> Vec<Iface> {

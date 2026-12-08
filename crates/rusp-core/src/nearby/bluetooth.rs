@@ -1179,6 +1179,28 @@ mod tests {
         .expect("heard over the radio")
     }
 
+    /// Whether a broadcast sent on this machine comes back to it, as the
+    /// two services of a test need to find each other on the network
+    /// after Bluetooth brings them together. Some CI runners drop it.
+    fn broadcast_loops_back() -> bool {
+        use std::net::{Ipv4Addr, UdpSocket};
+        let Ok(rx) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+            return false;
+        };
+        let Ok(tx) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+            return false;
+        };
+        let port = rx.local_addr().unwrap().port();
+        let _ = tx.set_broadcast(true);
+        let _ = rx.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut to = vec![Ipv4Addr::BROADCAST];
+        to.extend(presence::interfaces(false).iter().map(|i| i.broadcast()));
+        for ip in to {
+            let _ = tx.send_to(b"rusp", (ip, port));
+        }
+        rx.recv(&mut [0; 8]).is_ok()
+    }
+
     async fn send_over_bluetooth(a: Node, mut b: Node) -> (Node, Node) {
         let _scan = a.svc.scan();
         let bob = heard(&a, &b).await;
@@ -1220,6 +1242,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tapping_device_hosts_and_the_other_joins() {
+        if !broadcast_loops_back() {
+            eprintln!("skipped: broadcasts don't come back to this machine");
+            return;
+        }
         let air = Arc::new(Air::default());
         let _air = Arc::clone(&air).run();
         let port = port();
@@ -1235,6 +1261,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_device_that_cant_host_asks_the_other_to() {
+        if !broadcast_loops_back() {
+            eprintln!("skipped: broadcasts don't come back to this machine");
+            return;
+        }
         let air = Arc::new(Air::default());
         let _air = Arc::clone(&air).run();
         let port = port();

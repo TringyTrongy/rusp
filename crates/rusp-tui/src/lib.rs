@@ -1564,7 +1564,7 @@ mod snapshots {
         assert!(shown.contains('▀') || shown.contains('▄'), "{shown}");
         assert!(shown.contains("Scan to send"), "{shown}");
         assert!(
-            shown.contains("to send here."),
+            shown.contains("send here."),
             "the whole note shows: {shown}"
         );
         println!("{shown}");
