@@ -1026,7 +1026,6 @@ mod tests {
     use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
     use crate::direct::loopback::{LoopbackConfig, LoopbackProvider, loopback_caps};
-    use crate::events::NoEvents;
     use crate::nearby::radio::Radio;
     use crate::nearby::{BluetoothNote, NearbyConfig, NearbyService, Requests, SimpleSlot};
     use crate::transfer::{ReceiveOptions, SendRequest};
@@ -1179,28 +1178,6 @@ mod tests {
         .expect("heard over the radio")
     }
 
-    /// Whether a broadcast sent on this machine comes back to it, as the
-    /// two services of a test need to find each other on the network
-    /// after Bluetooth brings them together. Some CI runners drop it.
-    fn broadcast_loops_back() -> bool {
-        use std::net::{Ipv4Addr, UdpSocket};
-        let Ok(rx) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-            return false;
-        };
-        let Ok(tx) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-            return false;
-        };
-        let port = rx.local_addr().unwrap().port();
-        let _ = tx.set_broadcast(true);
-        let _ = rx.set_read_timeout(Some(Duration::from_millis(500)));
-        let mut to = vec![Ipv4Addr::BROADCAST];
-        to.extend(presence::interfaces(false).iter().map(|i| i.broadcast()));
-        for ip in to {
-            let _ = tx.send_to(b"rusp", (ip, port));
-        }
-        rx.recv(&mut [0; 8]).is_ok()
-    }
-
     async fn send_over_bluetooth(a: Node, mut b: Node) -> (Node, Node) {
         let _scan = a.svc.scan();
         let bob = heard(&a, &b).await;
@@ -1210,21 +1187,34 @@ mod tests {
             ..SendRequest::default()
         };
         let opts = Options::default();
-        let sending = a.svc.send_to(&bob, req, &opts, &NoEvents);
+        // What each side got as far as, for when it doesn't finish.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let start = std::time::Instant::now();
+        let saw = |who: &'static str| {
+            let log = Arc::clone(&log);
+            move |e: Event| {
+                let ms = start.elapsed().as_millis();
+                log.lock().unwrap().push(format!("{ms:>6} ms {who}: {e:?}"));
+            }
+        };
+        let (alice, bob_saw) = (saw("Alice"), saw("Bob"));
+        let sending = a.svc.send_to(&bob, req, &opts, &alice);
         let receiving = async {
             let r = b.requests.next().await.unwrap();
             let ropts = ReceiveOptions {
                 out_dir: dst.path().into(),
                 overwrite: false,
             };
-            r.receive(&ropts, &opts, &NoEvents, |_| async { true })
-                .await
+            r.receive(&ropts, &opts, &bob_saw, |_| async { true }).await
         };
         let (sent, got) = timeout(Duration::from_secs(30), async {
             tokio::join!(sending, receiving)
         })
         .await
-        .expect("done in time");
+        .unwrap_or_else(|_| {
+            let log = log.lock().unwrap().join("\n");
+            panic!("not done in time, after:\n{log}")
+        });
         sent.unwrap();
         assert_eq!(got.unwrap().text.as_deref(), Some("over the air"));
         (a, b)
@@ -1242,10 +1232,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tapping_device_hosts_and_the_other_joins() {
-        if !broadcast_loops_back() {
-            eprintln!("skipped: broadcasts don't come back to this machine");
-            return;
-        }
         let air = Arc::new(Air::default());
         let _air = Arc::clone(&air).run();
         let port = port();
@@ -1261,10 +1247,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_device_that_cant_host_asks_the_other_to() {
-        if !broadcast_loops_back() {
-            eprintln!("skipped: broadcasts don't come back to this machine");
-            return;
-        }
         let air = Arc::new(Air::default());
         let _air = Arc::clone(&air).run();
         let port = port();
