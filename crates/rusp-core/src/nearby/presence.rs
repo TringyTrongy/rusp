@@ -305,7 +305,11 @@ fn targets(shared: &Shared, ifaces: &[Iface]) -> Vec<(SocketAddr, Option<Ipv4Add
     let mut out = vec![(SocketAddr::from((Ipv4Addr::BROADCAST, port)), None)];
     for i in ifaces {
         if i.ip.is_loopback() {
+            // Two services in one test share the port, and some systems
+            // hand a unicast to only one of them; loopback's broadcast
+            // reaches both.
             out.push(((Ipv4Addr::LOCALHOST, port).into(), None));
+            out.push(((i.broadcast, port).into(), None));
         } else {
             out.push(((i.broadcast, port).into(), None));
             out.push(((GROUP, port).into(), Some(i.ip)));
