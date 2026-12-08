@@ -1345,7 +1345,7 @@ mod snapshots {
         let mut a = app();
         let mut t = Transfer::new(false, String::new(), PathBuf::from("/home/me/Downloads"));
         t.on_event(Event::Peer(PeerView {
-            name: "Viswe's Phone".into(),
+            name: "TringyTrongy's Phone".into(),
             platform: Platform::Android,
             trust: Trust::New,
             check: Some("418 207".into()),
@@ -1363,7 +1363,7 @@ mod snapshots {
         t.decision = Some(tx);
         a.screen = Screen::Transfer(Box::new(t));
         let shown = render(&mut a);
-        assert!(shown.contains("Viswe's Phone"), "{shown}");
+        assert!(shown.contains("TringyTrongy's Phone"), "{shown}");
         assert!(shown.contains("418 207"), "{shown}");
         println!("{shown}");
 
@@ -1455,7 +1455,7 @@ mod snapshots {
         });
         assert_eq!(t.route.label().as_deref(), Some("Setting up direct link…"));
         t.on_event(Event::DirectConsent {
-            peer_name: "Viswe's Phone".into(),
+            peer_name: "TringyTrongy's Phone".into(),
             minutes: 1,
             wait_secs: 30,
             reply,
@@ -1463,7 +1463,7 @@ mod snapshots {
         a.screen = Screen::Transfer(Box::new(t));
         let shown = render(&mut a);
         assert!(shown.contains("Speed up this transfer?"), "{shown}");
-        assert!(shown.contains("Viswe's Phone"), "{shown}");
+        assert!(shown.contains("TringyTrongy's Phone"), "{shown}");
         println!("{shown}");
 
         a.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));

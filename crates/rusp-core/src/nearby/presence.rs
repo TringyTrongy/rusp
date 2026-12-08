@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -324,12 +324,38 @@ fn targets(shared: &Shared, ifaces: &[Iface]) -> Vec<(SocketAddr, Option<Ipv4Add
     out
 }
 
-async fn send_all(sock: &UdpSocket, packet: &[u8], targets: &[(SocketAddr, Option<Ipv4Addr>)]) {
+/// Send `packet` to each target now, without waiting for the socket.
+fn send_all(sock: SockRef<'_>, packet: &[u8], targets: &[(SocketAddr, Option<Ipv4Addr>)]) {
     for (to, via) in targets {
         if let Some(ip) = via {
-            let _ = SockRef::from(sock).set_multicast_if_v4(ip);
+            let _ = sock.set_multicast_if_v4(ip);
         }
-        let _ = sock.send_to(packet, to).await;
+        let _ = sock.send_to(packet, &(*to).into());
+    }
+}
+
+/// Open while a device is visible. Its responder sends with the gate held,
+/// and hiding closes it before saying bye, so nothing the device says comes
+/// after its bye: not a reply still waiting out its jitter, nor a hello from
+/// a responder that hasn't stopped yet.
+pub(crate) struct Gate(Mutex<bool>);
+
+impl Gate {
+    pub(crate) fn new() -> Gate {
+        Gate(Mutex::new(true))
+    }
+
+    /// Run `send` unless the gate is closed.
+    fn send(&self, send: impl FnOnce()) {
+        let open = self.0.lock().unwrap();
+        if *open {
+            send();
+        }
+    }
+
+    /// Close the gate, once whatever is being sent through it has gone.
+    pub(crate) fn close(&self) {
+        *self.0.lock().unwrap() = false;
     }
 }
 
@@ -428,12 +454,13 @@ fn schedule(at_ms: &[u64]) -> VecDeque<Instant> {
 
 /// A visible device's side: answer probes, pass on what other devices
 /// announce, and say hello on appearing, when the network changes and when
-/// woken through `hello`.
+/// woken through `hello`. Says nothing once `gate` is closed.
 pub(crate) async fn respond(
     shared: Arc<Shared>,
     sock: UdpSocket,
     tcp_port: u16,
     hello: Arc<Notify>,
+    gate: Arc<Gate>,
 ) {
     let sock = Arc::new(sock);
     let mut ifaces: Vec<Iface> = Vec::new();
@@ -455,18 +482,21 @@ pub(crate) async fn respond(
                     let sock = Arc::clone(&sock);
                     let local = local_for(&ifaces, from.ip());
                     let jitter = rand::random::<u64>() % (REPLY_JITTER_MS + 1);
+                    let gate = Arc::clone(&gate);
                     tokio::spawn(async move {
                         sleep(Duration::from_millis(jitter)).await;
                         // From this device's address on the prober's
                         // network, so the reply comes from where its
                         // listener can be reached.
-                        if let Some(ip) = local
-                            && let Ok(out) = UdpSocket::bind((ip, 0)).await
-                            && out.send_to(&packet, from).await.is_ok()
-                        {
-                            return;
-                        }
-                        let _ = sock.send_to(&packet, from).await;
+                        let out = local.and_then(|ip| std::net::UdpSocket::bind((ip, 0)).ok());
+                        gate.send(|| {
+                            if let Some(out) = out
+                                && out.send_to(&packet, from).is_ok()
+                            {
+                                return;
+                            }
+                            let _ = SockRef::from(&*sock).send_to(&packet, &from.into());
+                        });
                     });
                 }
                 // Windows reports ICMP "port unreachable" from earlier sends as errors here.
@@ -490,7 +520,8 @@ pub(crate) async fn respond(
             () = sleep_until(next_hello.unwrap_or_else(Instant::now)), if next_hello.is_some() => {
                 hellos.pop_front();
                 let packet = announce(&shared, Kind::Hello, [0; 16], tcp_port).encode();
-                send_all(&sock, &packet, &targets(&shared, &ifaces)).await;
+                let targets = targets(&shared, &ifaces);
+                gate.send(|| send_all(SockRef::from(&*sock), &packet, &targets));
             }
         }
     }
@@ -542,12 +573,7 @@ pub(crate) fn say_bye(shared: &Shared, tcp_port: u16) {
     let packet = announce(shared, Kind::Bye, [0; 16], tcp_port).encode();
     let targets = targets(shared, &interfaces(shared.loopback));
     for _ in 0..2 {
-        for (to, via) in &targets {
-            if let Some(ip) = via {
-                let _ = SockRef::from(&sock).set_multicast_if_v4(ip);
-            }
-            let _ = sock.send_to(&packet, to);
-        }
+        send_all(SockRef::from(&sock), &packet, &targets);
     }
 }
 
@@ -557,6 +583,50 @@ struct Seen {
     /// Addresses it answered from, latest first.
     addrs: Vec<IpAddr>,
     last: Instant,
+}
+
+/// The probes a scan sent lately, and who said bye since.
+#[derive(Default)]
+struct Asked {
+    /// Each probe's nonce and number, oldest first.
+    sent: VecDeque<(Nonce, u64)>,
+    /// Probes sent so far.
+    count: u64,
+    /// Devices that said bye, and how many probes had gone out by then.
+    left: HashMap<Instance, u64>,
+}
+
+impl Asked {
+    /// A new probe from this device.
+    fn probe(&mut self, instance: Instance) -> Vec<u8> {
+        let nonce: Nonce = rand::random();
+        if self.sent.len() == RECENT {
+            self.sent.pop_front();
+        }
+        self.sent.push_back((nonce, self.count));
+        self.count += 1;
+        Probe { nonce, instance }.encode()
+    }
+
+    /// Whether `reply` answers one of these probes, sent after its device
+    /// last said bye. The answer to an earlier one left before the bye did,
+    /// even when it is read after it.
+    fn answered(&self, reply: &Announce) -> bool {
+        self.sent
+            .iter()
+            .find(|(nonce, _)| *nonce == reply.nonce)
+            .is_some_and(|(_, n)| self.left.get(&reply.instance).is_none_or(|bye| n >= bye))
+    }
+
+    /// Note that `instance` said bye. Kept only while a probe from before it
+    /// could still be answered, and for a bounded number of devices.
+    fn bye(&mut self, instance: Instance) {
+        let oldest = self.sent.front().map_or(self.count, |(_, n)| *n);
+        self.left.retain(|_, bye| *bye > oldest);
+        if self.count > oldest && self.left.len() < MAX_SEEN {
+            self.left.insert(instance, self.count);
+        }
+    }
 }
 
 fn probe_at(round: usize) -> Duration {
@@ -587,16 +657,7 @@ pub(crate) async fn scan(
     let mut seen: HashMap<Instance, Seen> = HashMap::new();
     // As of the last list: the ones a stranger's announcements never push out.
     let mut remembered: HashSet<Instance> = HashSet::new();
-    let mut sent: VecDeque<Nonce> = VecDeque::new();
-    let instance = shared.instance;
-    let probe = move |sent: &mut VecDeque<Nonce>| {
-        let nonce: Nonce = rand::random();
-        if sent.len() == RECENT {
-            sent.pop_front();
-        }
-        sent.push_back(nonce);
-        Probe { nonce, instance }.encode()
-    };
+    let mut asked = Asked::default();
     let started = Instant::now();
     let mut round = 0;
     let mut sweep = interval(SHOW_EVERY);
@@ -605,11 +666,12 @@ pub(crate) async fn scan(
         tokio::select! {
             () = sleep_until(started + probe_at(round)) => {
                 round += 1;
-                let packet = probe(&mut sent);
-                send_all(&sock, &packet, &targets(&shared, &interfaces(shared.loopback))).await;
+                let packet = asked.probe(shared.instance);
+                let targets = targets(&shared, &interfaces(shared.loopback));
+                send_all(SockRef::from(&sock), &packet, &targets);
             }
             Some(to) = probes.recv() => {
-                let packet = probe(&mut sent);
+                let packet = asked.probe(shared.instance);
                 let _ = sock.send_to(&packet, to).await;
             }
             r = sock.recv_from(&mut buf) => match r {
@@ -617,7 +679,7 @@ pub(crate) async fn scan(
                     if shared.admits(from.ip())
                         && let Some(a) = Announce::parse(&buf[..n])
                         && a.kind == Kind::Reply
-                        && sent.contains(&a.nonce)
+                        && asked.answered(&a)
                     {
                         note(&mut seen, &remembered, a, from.ip());
                     }
@@ -627,6 +689,7 @@ pub(crate) async fn scan(
             r = announces.recv() => match r {
                 Ok((a, _)) if a.kind == Kind::Bye => {
                     seen.remove(&a.instance);
+                    asked.bye(a.instance);
                 }
                 Ok((a, ip)) => note(&mut seen, &remembered, a, ip),
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -778,7 +841,7 @@ mod tests {
                 direct: true,
             },
             key_id: [3; 8],
-            name: "Viswe's PC".into(),
+            name: "TringyTrongy's PC".into(),
         }
     }
 
@@ -795,10 +858,10 @@ mod tests {
 
         let a = announce();
         let bytes = a.encode();
-        assert_eq!(bytes.len(), 55 + 10);
+        assert_eq!(bytes.len(), 55 + 17);
         assert_eq!(&bytes[..10], b"RUSPNB1!\x01\x01");
         assert_eq!(&bytes[42..46], &[0x9c, 0xbb, 2, 0b101]);
-        assert_eq!(bytes[54], 10);
+        assert_eq!(bytes[54], 17);
         assert_eq!(Announce::parse(&bytes), Some(a));
     }
 
@@ -898,6 +961,50 @@ mod tests {
         let all: HashSet<Instance> = seen.keys().copied().collect();
         note(&mut seen, &all, with(5000), ip);
         assert!(!seen.contains_key(&with(5000).instance));
+    }
+
+    #[test]
+    fn an_answer_sent_before_a_bye_doesnt_bring_the_device_back() {
+        let mut asked = Asked::default();
+        let reply = |probe: Vec<u8>| Announce {
+            nonce: Probe::parse(&probe).unwrap().nonce,
+            ..announce()
+        };
+        let first = reply(asked.probe([5; 16]));
+        assert!(asked.answered(&first));
+        // Read after the bye, though sent before it: it doesn't count.
+        asked.bye(first.instance);
+        assert!(!asked.answered(&first));
+        // Another device's answer to the same probe still counts.
+        let other = Announce {
+            instance: [6; 16],
+            ..first.clone()
+        };
+        assert!(asked.answered(&other));
+        // Visible again, the device answers the next probe.
+        let second = reply(asked.probe([5; 16]));
+        assert!(asked.answered(&second));
+        // An answer to no probe of ours never counts.
+        assert!(!asked.answered(&announce()));
+    }
+
+    #[test]
+    fn byes_are_kept_only_while_they_matter() {
+        let mut asked = Asked::default();
+        // Before any probe, there is nothing a bye could rule out.
+        asked.bye([1; 16]);
+        assert!(asked.left.is_empty());
+        asked.probe([5; 16]);
+        for i in 0..1000u32 {
+            asked.bye(u128::from(i).to_be_bytes());
+        }
+        assert_eq!(asked.left.len(), MAX_SEEN);
+        // Once every probe from before them is forgotten, so are they.
+        for _ in 0..RECENT {
+            asked.probe([5; 16]);
+        }
+        asked.bye([2; 16]);
+        assert_eq!(asked.left.len(), 1);
     }
 
     #[test]

@@ -1398,7 +1398,7 @@ pub(crate) async fn run_sender(
             () = until(ping_at) => {
                 next_ping = Instant::now() + timeouts.ping;
                 if let Some(o) = &original_out {
-                    let _ = o.send_msg(&Msg::Ping).await;
+                    o.try_send_msg(&Msg::Ping);
                 }
             }
             () = until(quiet_at) => {
@@ -1630,7 +1630,7 @@ pub(crate) async fn run_receiver(up: &Upgrade<'_>, start: Start) -> Infallible {
             () = until(ping_at) => {
                 next_ping = Instant::now() + up.timeouts.ping;
                 if let Some(o) = &original_out {
-                    let _ = o.send_msg(&Msg::Ping).await;
+                    o.try_send_msg(&Msg::Ping);
                 }
             }
         }

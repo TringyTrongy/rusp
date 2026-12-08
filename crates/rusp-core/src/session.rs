@@ -271,6 +271,15 @@ impl Outgoing {
         self.send(self.message(msg)?).await
     }
 
+    /// Queue `msg` only if the writer has room for it now, for a message
+    /// such as a ping that is no use once it would have to wait: a link
+    /// that stopped taking writes must not hold up whoever pings it.
+    /// Whether it was queued.
+    pub(crate) fn try_send_msg(&self, msg: &Msg) -> bool {
+        self.message(msg)
+            .is_ok_and(|out| self.tx.try_send(out).is_ok())
+    }
+
     /// Wait until everything queued so far is written.
     pub(crate) async fn flush(&self) -> Result<()> {
         let (done, flushed) = oneshot::channel();
@@ -2025,6 +2034,35 @@ mod tests {
                 .expect("waited for a receiver with no link left to answer on");
             assert_eq!(stopped_with(sent), Some(io::ErrorKind::ConnectionReset));
         }
+    }
+
+    #[tokio::test]
+    async fn pinging_a_link_that_takes_no_writes_never_waits() {
+        let code = Code::parse("1234-alpha-bravo-charlie").unwrap();
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let c2 = code.clone();
+        let r = tokio::spawn(async move { SecureChannel::handshake(b, &c2, Role::Receiver).await });
+        let s = SecureChannel::handshake(a, &code, Role::Sender)
+            .await
+            .unwrap();
+        // The other end is never read, so the writer is stuck on this frame
+        // and its queue soon fills.
+        let _r = r.await.unwrap().unwrap();
+        let (_, out) = Link::new(s, Via::Lan("test".into())).into_parts();
+        out.agree(Features::CANCEL);
+        out.send(Out::Data(vec![0; 1 << 20])).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        let queued = timeout(Duration::from_secs(5), async {
+            (0..2 * OUT_QUEUE + 2)
+                .filter(|_| out.try_send_msg(&Msg::Ping))
+                .count()
+        })
+        .await
+        .expect("a ping waited for the stuck writer");
+        assert_eq!(queued, OUT_QUEUE, "only as many as the queue holds");
+        // An ordinary send would have waited.
+        let waited = timeout(Duration::from_millis(200), out.send_msg(&Msg::Ping)).await;
+        assert!(waited.is_err());
     }
 
     #[tokio::test]

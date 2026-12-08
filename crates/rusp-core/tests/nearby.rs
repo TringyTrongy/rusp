@@ -131,6 +131,9 @@ impl Recorder {
 }
 
 const LONG: Duration = Duration::from_secs(20);
+/// For moving a few MiB. A debug build encrypts at only a few MB/s, so on a
+/// busy machine that alone can take longer than [`LONG`].
+const SLOW: Duration = Duration::from_secs(60);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_services_find_each_other_and_never_themselves() {
@@ -687,7 +690,7 @@ async fn a_large_offer_from_a_stranger_is_refused_before_asking() {
         })
         .await
     };
-    let (sent, got) = timeout(LONG, async { tokio::join!(send, recv) })
+    let (sent, got) = timeout(SLOW, async { tokio::join!(send, recv) })
         .await
         .unwrap();
     assert!(sent.is_err());
@@ -708,7 +711,7 @@ async fn a_large_offer_from_a_stranger_is_refused_before_asking() {
         r.receive(&ropts(&dst), opts(), &NoEvents, |_| async { true })
             .await
     };
-    let (sent, got) = timeout(LONG, async { tokio::join!(send, recv) })
+    let (sent, got) = timeout(SLOW, async { tokio::join!(send, recv) })
         .await
         .unwrap();
     sent.unwrap();

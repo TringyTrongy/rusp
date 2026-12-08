@@ -7,6 +7,8 @@ on:
 jobs:
   test:
     strategy:
+      # A failure on one system shouldn't hide how the others did.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}

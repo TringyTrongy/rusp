@@ -1952,18 +1952,18 @@ mod tests {
 
         // A device nearby is named.
         st.peer = Some(PeerView {
-            name: "Viswe's PC".into(),
+            name: "TringyTrongy's PC".into(),
             platform: Platform::Windows,
             trust: Trust::New,
             check: Some("418 207".into()),
             knows_you: false,
             calls_itself: None,
         });
-        assert_eq!(notice(&st).title, "From Viswe's PC");
+        assert_eq!(notice(&st).title, "From TringyTrongy's PC");
         st.phase = Phase::Waiting;
         st.sending = true;
         st.code = None;
-        assert_eq!(notice(&st).title, "Sending to Viswe's PC");
+        assert_eq!(notice(&st).title, "Sending to TringyTrongy's PC");
     }
 
     #[test]

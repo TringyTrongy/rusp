@@ -3,12 +3,17 @@
 //! "Direct connection" sets a link up once at least 32 MiB remain, so every
 //! end-to-end test sends a file a little over that. The original link is
 //! throttled so the much faster direct link (loopback TCP) wins the race and
-//! migration lands well inside the file. Nothing here needs Wi-Fi.
+//! migration lands well inside the file. Where the plans themselves are
+//! under test, the file itself trickles in and stops short until a link is
+//! being connected, so however slow the machine, a second plan finds the
+//! same bytes to go and the plans' messages find no file data queued ahead
+//! of them. Nothing here needs Wi-Fi.
 
 use std::fmt;
+use std::io::{PipeReader, PipeWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rusp_core::crypto::{Role, SecureChannel};
@@ -23,8 +28,8 @@ use rusp_core::direct::{
 use rusp_core::events::{DirectStage, Event, EventSink, NoEvents};
 use rusp_core::protocol::{KIND_DATA, KIND_MSG, Msg, Platform};
 use rusp_core::{
-    Code, Error, Link, Options, ReceiveOptions, ReceiveSummary, Route, RouteKind, SendRequest, Via,
-    receive_session, send_session,
+    Code, Error, Link, Options, ReceiveOptions, ReceiveSummary, Route, RouteKind, SendRequest,
+    Source, Via, receive_session, send_session,
 };
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::time::sleep;
@@ -32,6 +37,16 @@ use tokio::time::sleep;
 const MB: u64 = 1 << 20;
 /// Just over the 32 MiB that "Force direct connection" needs.
 const BIG: usize = 33 * MB as usize;
+/// What a held file lets through before a direct link is being connected:
+/// little enough that a second plan still finds 32 MiB of [`BIG`] to go.
+const HELD_AFTER: usize = 512 << 10;
+/// How fast a held file trickles until the transfer is on a direct link:
+/// so slowly that the speed check never finds the direct link slower.
+const TRICKLE: usize = 8 << 10;
+const TRICKLE_EVERY: Duration = Duration::from_millis(50);
+/// How long a held file waits to be let through before it ends early, so
+/// an upgrade that never gets there fails its test rather than hanging it.
+const HOLD_LIMIT: Duration = Duration::from_secs(60);
 /// Throttle that lets migration land early but keeps the whole transfer quick.
 const L0: u64 = 16 * MB;
 
@@ -317,6 +332,154 @@ fn files(bytes: &[u8]) -> Files {
     }
 }
 
+/// How a held file lets its bytes through.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Flow {
+    /// [`TRICKLE`] bytes every [`TRICKLE_EVERY`], up to [`HELD_AFTER`].
+    #[default]
+    Held,
+    /// The same trickle, with no stop.
+    Trickle,
+    /// The rest at once.
+    Open,
+}
+
+/// Lets a held file's bytes through as the upgrade goes, rather than as
+/// fast as the machine goes.
+#[derive(Default)]
+struct Valve {
+    flow: Mutex<Flow>,
+    turned: Condvar,
+}
+
+impl Valve {
+    /// Let more through. The flow never goes back.
+    fn turn(&self, to: Flow) {
+        let mut flow = self.flow.lock().unwrap();
+        if to > *flow {
+            *flow = to;
+            self.turned.notify_all();
+        }
+    }
+
+    /// The flow once it is past `from`, or once `wait` is over.
+    fn past(&self, from: Flow, wait: Duration) -> Flow {
+        let flow = self.flow.lock().unwrap();
+        *self
+            .turned
+            .wait_timeout_while(flow, wait, |f| *f <= from)
+            .unwrap()
+            .0
+    }
+}
+
+/// Write `bytes` into `pipe` as `valve` lets them through, or stop early
+/// once [`HOLD_LIMIT`] is over.
+fn feed(mut pipe: PipeWriter, bytes: &[u8], valve: &Valve) {
+    let give_up = Instant::now() + HOLD_LIMIT;
+    let (mut sent, mut flow) = (0, Flow::Held);
+    while sent < bytes.len() && Instant::now() < give_up {
+        let n = match flow {
+            Flow::Held => TRICKLE.min(HELD_AFTER.saturating_sub(sent)),
+            Flow::Trickle => TRICKLE,
+            Flow::Open => bytes.len(),
+        };
+        let end = (sent + n).min(bytes.len());
+        if pipe.write_all(&bytes[sent..end]).is_err() {
+            return; // The sender closed the file.
+        }
+        sent = end;
+        let wait = if flow == Flow::Held && sent >= HELD_AFTER {
+            give_up.saturating_duration_since(Instant::now())
+        } else {
+            TRICKLE_EVERY
+        };
+        flow = valve.past(flow, wait);
+    }
+}
+
+/// The reading end of a pipe as a file, as some Android providers hand out.
+#[cfg(unix)]
+fn pipe_file(pipe: PipeReader) -> std::fs::File {
+    std::os::fd::OwnedFd::from(pipe).into()
+}
+
+#[cfg(windows)]
+fn pipe_file(pipe: PipeReader) -> std::fs::File {
+    std::os::windows::io::OwnedHandle::from(pipe).into()
+}
+
+/// [`files`], but the sender reads the file from a pipe that lets the bytes
+/// through as `valve` says. Opened again, to go back to an earlier point,
+/// it is the plain file: by then the transfer was on a direct link, which
+/// opened the valve.
+fn held_files(bytes: &[u8], valve: &Arc<Valve>) -> Files {
+    let mut files = files(bytes);
+    let path = files.src.path().join("blob.bin");
+    let size = bytes.len() as u64;
+    let bytes = Arc::new(bytes.to_vec());
+    let valve = Arc::clone(valve);
+    let piped = AtomicBool::new(false);
+    let source = Source::opener(move || {
+        if piped.swap(true, Ordering::SeqCst) {
+            return std::fs::File::open(&path);
+        }
+        let (reader, writer) = std::io::pipe()?;
+        let (bytes, valve) = (Arc::clone(&bytes), Arc::clone(&valve));
+        std::thread::spawn(move || feed(writer, &bytes, &valve));
+        Ok(pipe_file(reader))
+    });
+    files.req = SendRequest::default();
+    files.req.add_file("blob.bin", size, source).unwrap();
+    files
+}
+
+/// Passes events on, and turns a held file's valve as the upgrade goes: the
+/// trickle goes on past its stop once a direct link is being connected, so
+/// the sender can move the transfer onto it, and the rest flows once it
+/// did, or once the coordinator's `attempts` attempts all failed.
+struct Steer<'a> {
+    events: &'a dyn EventSink,
+    valve: Arc<Valve>,
+    /// `None` for the side that doesn't coordinate.
+    attempts: Option<usize>,
+    failed: AtomicUsize,
+}
+
+impl Steer<'_> {
+    fn new<'a>(
+        events: &'a dyn EventSink,
+        valve: &Arc<Valve>,
+        attempts: Option<usize>,
+    ) -> Steer<'a> {
+        Steer {
+            events,
+            valve: Arc::clone(valve),
+            attempts,
+            failed: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl EventSink for Steer<'_> {
+    fn emit(&self, event: Event) {
+        if let Event::Direct { stage, .. } = &event {
+            match stage {
+                DirectStage::Connecting => self.valve.turn(Flow::Trickle),
+                DirectStage::Switched => self.valve.turn(Flow::Open),
+                DirectStage::Failed => {
+                    let failed = self.failed.fetch_add(1, Ordering::SeqCst) + 1;
+                    if self.attempts.is_some_and(|a| failed >= a) {
+                        self.valve.turn(Flow::Open);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.events.emit(event);
+    }
+}
+
 /// Send `bytes` from a throttled original link between peers authenticated
 /// as `trust` says, with the given providers and timeouts on each side.
 async fn run(
@@ -331,7 +494,7 @@ async fn run(
     let (ls, lr) = links(l0_bps, trust).await;
     run_over(
         (ls, lr),
-        bytes,
+        files(bytes),
         send_opts,
         recv_opts,
         send_events,
@@ -340,10 +503,10 @@ async fn run(
     .await
 }
 
-/// Send `bytes` over the original links given.
+/// Send `files` over the original links given.
 async fn run_over(
     (ls, lr): (Link, Link),
-    bytes: &[u8],
+    files: Files,
     send_opts: &Options,
     recv_opts: &Options,
     send_events: &dyn EventSink,
@@ -354,7 +517,7 @@ async fn run_over(
         ropts,
         src,
         dst,
-    } = files(bytes);
+    } = files;
     let sending = send_session(ls, req, send_opts, send_events);
     let receiving = receive_session(lr, &ropts, recv_opts, recv_events, |_| async { true });
     let (sent, received) = tokio::join!(sending, receiving);
@@ -662,18 +825,28 @@ async fn a_quick_transfer_tears_a_half_built_link_down() {
     // un-throttled transfer finishes on L0 first, and the half-built network
     // is torn down.
     let bytes = data(BIG, 7);
+    // Nothing gives up on the attempt before the transfer ends, however slow
+    // the machine. Were the join to time out while 32 MiB were still to go,
+    // the next plan, with the roles swapped, could rightly move the transfer.
+    let never = Duration::from_secs(300);
+    let timeouts = Timeouts {
+        host: never,
+        join: never,
+        upgrade: never,
+        ..fast_timeouts()
+    };
     let mut rc = config();
     rc.host_delay = Duration::from_millis(20);
     let mut sc = config();
-    sc.join_delay = Duration::from_secs(30);
+    sc.join_delay = never;
     let s = provider(sc);
     let r = provider(rc);
     let send_events = Rec::default();
     let out = transfer(
         None,
         &bytes,
-        &opts(&s, fast_timeouts()),
-        &opts(&r, fast_timeouts()),
+        &opts(&s, timeouts.clone()),
+        &opts(&r, timeouts),
         &send_events,
         &NoEvents,
     )
@@ -1399,6 +1572,9 @@ struct Pc {
     quiet: bool,
     /// The phone's group comes up on 2.4 GHz, whatever the plan asked for.
     phone_on_24: bool,
+    /// The attempts the coordinator makes. Once they all failed the file
+    /// flows on the original link.
+    attempts: usize,
 }
 
 impl Pc {
@@ -1411,6 +1587,7 @@ impl Pc {
             no_host: false,
             quiet: false,
             phone_on_24: false,
+            attempts: MAX_ATTEMPTS,
         }
     }
 }
@@ -1426,9 +1603,9 @@ struct Moved {
     cut: bool,
 }
 
-/// Send a file between a phone and a PC, one way or the other, over an
-/// original link that breaks when the PC leaves its Wi-Fi: on the PC's side
-/// with an error (or quietly), on the phone's by going quiet.
+/// Send a held file between a phone and a PC, one way or the other, over
+/// an original link that breaks when the PC leaves its Wi-Fi: on the PC's
+/// side with an error (or quietly), on the phone's by going quiet.
 async fn phone_and_pc(pc_sends: bool, setup: Pc, timeouts: Timeouts) -> Moved {
     let _turn = turn().await;
     let bytes = data(BIG, 20);
@@ -1490,25 +1667,28 @@ async fn phone_and_pc(pc_sends: bool, setup: Pc, timeouts: Timeouts) -> Moved {
     let pc_events = Answers::new(setup.answer);
     let phone_events = Answers::new(Some(true));
     let (pc_opts, phone_opts) = (opts(&pc, timeouts.clone()), opts(&phone, timeouts));
+    let valve = Arc::new(Valve::default());
+    let files = held_files(&bytes, &valve);
+    let attempts = Some(setup.attempts);
     let out = tokio::time::timeout(Duration::from_secs(60), async {
         if pc_sends {
             run_over(
                 links,
-                &bytes,
+                files,
                 &pc_opts,
                 &phone_opts,
-                &pc_events,
-                &phone_events,
+                &Steer::new(&pc_events, &valve, None),
+                &Steer::new(&phone_events, &valve, attempts),
             )
             .await
         } else {
             run_over(
                 links,
-                &bytes,
+                files,
                 &phone_opts,
                 &pc_opts,
-                &phone_events,
-                &pc_events,
+                &Steer::new(&phone_events, &valve, None),
+                &Steer::new(&pc_events, &valve, attempts),
             )
             .await
         }
@@ -1609,6 +1789,7 @@ async fn nobody_answering_counts_as_not_now() {
 async fn not_now_with_nothing_else_stays_on_the_original_link() {
     let setup = Pc {
         no_host: true,
+        attempts: 1,
         ..Pc::on(Band::FiveGhz, Some(false))
     };
     let m = phone_and_pc(true, setup, fast_timeouts()).await;
@@ -1889,13 +2070,14 @@ async fn no_output_leaks_the_passphrase() {
             ..config()
         });
         let (send_events, recv_events) = (Rec::default(), Rec::default());
-        let out = transfer(
-            Some(L0),
-            &bytes,
+        let valve = Arc::new(Valve::default());
+        let out = run_over(
+            links(Some(L0), PeerTrust::Code).await,
+            held_files(&bytes, &valve),
             &opts(&s, fast_timeouts()),
             &opts(&r, fast_timeouts()),
-            &send_events,
-            &recv_events,
+            &Steer::new(&send_events, &valve, None),
+            &Steer::new(&recv_events, &valve, Some(MAX_ATTEMPTS)),
         )
         .await;
         out.arrived_matches(&bytes);
