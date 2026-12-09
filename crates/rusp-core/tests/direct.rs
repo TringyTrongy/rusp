@@ -765,37 +765,42 @@ async fn a_link_handshake_failure_keeps_the_transfer_on_l0() {
 async fn a_slower_direct_link_migrates_back() {
     let _turn = turn().await;
     let bytes = data(BIG, 6);
-    // The direct link is throttled far below the original, a margin wide enough
-    // that the speed check fires even on a heavily loaded CI where measured
-    // rates sag. The long upgrade delays build well over the half-window of
-    // history the check needs. The stall window sits above the slow link's
-    // frame gap, so the check (at 600 ms) reacts first; were it ever to stall
-    // instead, the fallback also lands the transfer back on the original link.
+    // The speed check compares what the sender handed each link, so the
+    // direct link looks faster than its throttle by its first second's
+    // allowance and by what the socket buffers take in. Over a 2 s check at
+    // 64 KiB/s that comes to well under 200 KB/s, while the original link
+    // runs at 4 MB/s or, on a machine too slow for that, still above 1 MB/s:
+    // markedly slower whatever the machine. At 4 MB/s the file takes over
+    // 8 s on the original link, so the upgrade has that long to get there.
+    // The upgrade delays give the 1 s of history the check needs first.
     let timeouts = Timeouts {
-        speed_check: Duration::from_millis(600),
-        stall: Duration::from_secs(4),
+        speed_check: Duration::from_secs(2),
+        // A 128 KiB frame takes 2 s on the slow link: no stall, so the
+        // speed check is what moves the transfer back.
+        stall: Duration::from_secs(8),
         ping: Duration::from_secs(5),
-        standby: Duration::from_secs(8),
-        // The move-back `Migrate{0}` travels on the slow link, so give the
-        // link's flush-and-close window room to drain it before teardown.
-        link: Duration::from_secs(6),
+        standby: Duration::from_secs(10),
+        // The move-back `Migrate{0}` queues behind what the slow link still
+        // holds, so give the link's flush-and-close window room to drain it
+        // before teardown.
+        link: Duration::from_secs(10),
         ..fast_timeouts()
     };
     let mut sc = config();
-    sc.host_delay = Duration::from_millis(400);
-    sc.join_delay = Duration::from_millis(400);
+    sc.host_delay = Duration::from_millis(600);
+    sc.join_delay = Duration::from_millis(600);
     sc.fault = Fault {
-        throttle_bps: Some(256 * 1024),
+        throttle_bps: Some(64 * 1024),
         ..Fault::default()
     };
     let mut rc = config();
-    rc.host_delay = Duration::from_millis(400);
-    rc.join_delay = Duration::from_millis(400);
+    rc.host_delay = Duration::from_millis(600);
+    rc.join_delay = Duration::from_millis(600);
     let s = provider(sc);
     let r = provider(rc);
     let send_events = Rec::default();
     let out = transfer(
-        Some(8 * MB),
+        Some(4 * MB),
         &bytes,
         &opts(&s, timeouts.clone()),
         &opts(&r, timeouts),
@@ -1666,6 +1671,13 @@ async fn phone_and_pc(pc_sends: bool, setup: Pc, timeouts: Timeouts) -> Moved {
 
     let pc_events = Answers::new(setup.answer);
     let phone_events = Answers::new(Some(true));
+    // Once the PC leaves its Wi-Fi the direct link is the only one left, so a
+    // stall on it ends the transfer rather than falling back. Nothing here is
+    // about stalls: a busy machine's pause between two frames mustn't count.
+    let timeouts = Timeouts {
+        stall: Duration::from_secs(10),
+        ..timeouts
+    };
     let (pc_opts, phone_opts) = (opts(&pc, timeouts.clone()), opts(&phone, timeouts));
     let valve = Arc::new(Valve::default());
     let files = held_files(&bytes, &valve);
